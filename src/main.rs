@@ -1,4 +1,4 @@
-mod app_menu;
+// mod app_menu; (preserved for recreation with new tweaks)
 mod theme;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -345,16 +345,10 @@ struct CurvedSidebar {
     active_pill_h: f32,
     active_pill_opacity: f32,
     active_pill_target_opacity: f32,
-
-    // 2(vertically) by 7(horizontally) Application Menu
-    app_menu: app_menu::AppMenuState,
-    font_engine: Option<app_menu::FontEngine>,
-    menu_retract_at: Option<Instant>,
-    menu_manually_closed: bool,
 }
 
 const TAB_WIDTH: f32 = 52.0;
-const SURFACE_WIDTH: u32 = 460;
+const SURFACE_WIDTH: u32 = 60;
 const HANDLE_WIDTH: f32 = 5.0;
 const HANDLE_HEIGHT: f32 = 34.0;
 const TRIGGER_HIT_WIDTH: f32 = 6.0;
@@ -627,9 +621,6 @@ impl CurvedSidebar {
         let old_hover = self.hovered_item;
         self.hovered_item = None;
 
-        let (tab_y, _, _) = self.compute_layout();
-        let menu_hover_changed = self.app_menu.update_hover(TAB_WIDTH, tab_y, self.cursor_pos);
-
         if self.revealed_progress > 0.5 {
             if let Some((cx, cy)) = self.cursor_pos {
                 let cx = cx as f32;
@@ -661,29 +652,6 @@ impl CurvedSidebar {
             }
         }
 
-        // Check if cursor is over the menu icon or inside the 2x7 menu card
-        let bounds = self.app_menu.menu_bounds(TAB_WIDTH, tab_y);
-        let cursor_in_menu = self.cursor_pos.map_or(false, |(cx, cy)| {
-            app_menu::rect_contains(&bounds, cx as f32, cy as f32)
-        });
-
-        if self.hovered_item == Some(0) || cursor_in_menu {
-            if self.hovered_item == Some(0) && self.menu_manually_closed {
-                // User explicitly toggled menu closed on item 0; keep closed
-            } else {
-                self.app_menu.target_progress = 1.0;
-                self.menu_retract_at = None;
-                self.retract_at = None;
-            }
-        } else if self.app_menu.target_progress > 0.0 {
-            self.menu_manually_closed = false;
-            if self.menu_retract_at.is_none() {
-                self.menu_retract_at = Some(Instant::now() + Duration::from_millis(200));
-            }
-        } else {
-            self.menu_manually_closed = false;
-        }
-
         if let Some(idx) = self.hovered_item {
             let target_y = self.item_rect(idx).top();
             self.hover_pill_target_y = target_y;
@@ -697,7 +665,7 @@ impl CurvedSidebar {
             self.hover_pill_target_opacity = 0.0;
         }
 
-        old_hover != self.hovered_item || menu_hover_changed
+        old_hover != self.hovered_item
     }
 
     fn step_hover_animation(&mut self) -> bool {
@@ -1102,19 +1070,6 @@ impl CurvedSidebar {
                 let total_h = (tab_height + FILLET_SIZE * 2.0) as i32;
                 let active_w = (TAB_WIDTH + 6.0) as i32;
                 region.add(0, start_y, active_w, total_h);
-
-                // Add 2x7 Application Menu region if visible or opening
-                if self.app_menu.progress > 0.01 || self.app_menu.target_progress > 0.0 {
-                    let bounds = self.app_menu.menu_bounds(TAB_WIDTH, tab_y);
-                    let menu_x = active_w;
-                    let menu_w = (bounds.right() as i32 - menu_x).max(0);
-                    region.add(
-                        menu_x,
-                        bounds.top() as i32,
-                        menu_w,
-                        bounds.height() as i32,
-                    );
-                }
             }
             if let Some(ref layer) = self.layer {
                 layer.wl_surface().set_input_region(Some(region.wl_region()));
@@ -1123,28 +1078,11 @@ impl CurvedSidebar {
     }
 
     pub fn check_retract(&mut self, qh: &QueueHandle<Self>) -> bool {
-        // Prevent retracting sidebar only if cursor is actually inside the window
-        if self.cursor_pos.is_some() && (self.app_menu.target_progress > 0.0 || self.app_menu.progress > 0.05) {
-            self.retract_at = None;
-        }
-
         if let Some(deadline) = self.retract_at {
             if Instant::now() >= deadline {
                 self.retract_at = None;
                 if self.target_progress != 0.0 {
                     self.target_progress = 0.0;
-                    self.app_menu.target_progress = 0.0;
-                    self.request_animation_step(qh);
-                    return true;
-                }
-            }
-        }
-
-        if let Some(deadline) = self.menu_retract_at {
-            if Instant::now() >= deadline {
-                self.menu_retract_at = None;
-                if self.app_menu.target_progress != 0.0 {
-                    self.app_menu.target_progress = 0.0;
                     self.request_animation_step(qh);
                     return true;
                 }
@@ -1360,17 +1298,13 @@ impl CurvedSidebar {
         // 7. Active app highlight fluid stretch transition
         let active_animating = self.step_active_highlight_animation();
 
-        // 8. 2x7 Application Menu slideout & mechanical keypress scale animation
-        let menu_animating = self.app_menu.step_animation();
-
         self.animating = reveal_animating
             || hover_animating
             || height_animating
             || fade_animating
             || div2_animating
             || key_animating
-            || active_animating
-            || menu_animating;
+            || active_animating;
 
         self.update_hover();
         self.update_input_region();
@@ -1392,10 +1326,6 @@ impl CurvedSidebar {
             return;
         }
         self.needs_redraw = false;
-
-        if self.app_menu.progress > 0.005 {
-            self.app_menu.ensure_icons_cached(|icon| load_app_pixmap(icon));
-        }
 
         let (tab_y, tab_height, _) = self.compute_layout();
         let palette = self.palette.clone();
@@ -1859,18 +1789,6 @@ impl CurvedSidebar {
                 let cached = self.icon_cache.get(&icon).and_then(|opt| opt.as_ref());
                 Self::draw_app_icon(&mut pixmap, &icon, cached, cx, cy, icon_highlighted, effective_alpha, press_scale);
             }
-
-            // 4. Render 2x7 Application Menu shelf if revealed/active
-            if self.app_menu.progress > 0.005 {
-                self.app_menu.render(
-                    &mut pixmap,
-                    TAB_WIDTH,
-                    tab_y,
-                    &palette,
-                    self.font_engine.as_ref(),
-                    item_alpha,
-                );
-            }
         }
 
         let layer = self.layer.as_ref().unwrap();
@@ -2237,20 +2155,13 @@ impl PointerHandler for CurvedSidebar {
                     self.cursor_pos = None;
                     self.hovered_item = None;
                     self.pressed_item = None;
-                    self.app_menu.hovered_app = None;
-                    self.app_menu.pressed_app = None;
-                    self.menu_manually_closed = false;
                     self.hover_pill_target_opacity = 0.0;
-                    self.app_menu.hover_pill_target_opacity = 0.0;
                     for state in self.key_press_states.values_mut() {
                         state.is_pointer_held = false;
                         if state.frames_in_down >= 8 {
                             state.phase = 2;
                         }
                     }
-
-                    // On pointer leaving sidebar area, close the games menu shelf
-                    self.app_menu.target_progress = 0.0;
 
                     if self.target_progress == 1.0 || self.revealed_progress > 0.05 {
                         // Set 2-second grace period before sliding back in
@@ -2273,9 +2184,6 @@ impl PointerHandler for CurvedSidebar {
                             || (self.hover_pill_y - self.hover_pill_target_y).abs() > 0.2
                             || (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() > 0.01
                             || (self.hover_pill_h - ITEM_SIZE).abs() > 0.2
-                            || (self.app_menu.hover_pill_x - self.app_menu.hover_pill_target_x).abs() > 0.2
-                            || (self.app_menu.hover_pill_y - self.app_menu.hover_pill_target_y).abs() > 0.2
-                            || (self.app_menu.hover_pill_opacity - self.app_menu.hover_pill_target_opacity).abs() > 0.01
                             || !self.key_press_states.is_empty();
 
                         if need_anim {
@@ -2291,27 +2199,7 @@ impl PointerHandler for CurvedSidebar {
                 }
                 Press { button, .. } => {
                     if button == 0x110 {
-                        // 1. Check if an app in the 2x7 Application Menu was clicked
-                        if let Some(app_idx) = self.app_menu.hovered_app {
-                            if let Some(app) = self.app_menu.apps.get(app_idx).cloned() {
-                                println!("[SIDEBAR] Launching menu app: {} ({:?})", app.name, app.exec);
-                                self.app_menu.pressed_app = None;
-                                launch_app(&app.exec);
-                                self.app_menu.target_progress = 0.0;
-                                self.app_menu.hover_pill_target_opacity = 0.0;
-                                self.target_progress = 0.0; // Immediately retract sidebar into bezel
-                                self.cursor_pos = None;
-                                self.hovered_item = None;
-                                self.app_menu.hovered_app = None;
-                                self.retract_at = None;
-                                self.menu_retract_at = None;
-                                self.menu_manually_closed = false;
-                                self.request_animation_step(qh);
-                                return;
-                            }
-                        }
-
-                        // 2. Left click on dock item
+                        // Left click on dock item
                         self.pressed_item = self.hovered_item;
                         if let Some(idx) = self.pressed_item {
                             let item = self.items[idx].clone();
@@ -2330,13 +2218,10 @@ impl PointerHandler for CurvedSidebar {
                             );
 
                             if item.is_menu {
-                                if self.app_menu.target_progress > 0.0 {
-                                    self.app_menu.target_progress = 0.0;
-                                    self.menu_manually_closed = true;
-                                } else {
-                                    self.app_menu.target_progress = 1.0;
-                                    self.menu_manually_closed = false;
-                                }
+                                println!("[SIDEBAR] Toggling KDE Application Launcher Menu...");
+                                let mut cmd = std::process::Command::new("qdbus6");
+                                cmd.args(["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.activateLauncherMenu"]);
+                                spawn_detached(cmd);
                             } else if !item.windows.is_empty() {
                                 if item.windows.len() == 1 {
                                     let wid = item.windows[0].wid.clone();
@@ -2427,7 +2312,6 @@ impl PointerHandler for CurvedSidebar {
                 Release { button, .. } => {
                     if button == 0x110 {
                         self.pressed_item = None;
-                        self.app_menu.pressed_app = None;
                         for state in self.key_press_states.values_mut() {
                             state.is_pointer_held = false;
                             if state.frames_in_down >= 8 {
@@ -2595,14 +2479,7 @@ fn main() {
         active_pill_h: ITEM_SIZE,
         active_pill_opacity: 0.0,
         active_pill_target_opacity: 0.0,
-        app_menu: app_menu::AppMenuState::new(),
-        font_engine: app_menu::FontEngine::load(),
-        menu_retract_at: None,
-        menu_manually_closed: false,
     };
-
-    // Pre-cache icons for menu apps
-    sidebar.app_menu.ensure_icons_cached(|icon| load_app_pixmap(icon));
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
     event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
@@ -2639,14 +2516,6 @@ fn main() {
         let timeout = if sidebar.animating {
             16
         } else if let Some(deadline) = sidebar.retract_at {
-            let now = Instant::now();
-            if now >= deadline {
-                0
-            } else {
-                let remaining = deadline.duration_since(now).as_millis() as i32;
-                remaining.clamp(1, 250)
-            }
-        } else if let Some(deadline) = sidebar.menu_retract_at {
             let now = Instant::now();
             if now >= deadline {
                 0
