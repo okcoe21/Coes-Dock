@@ -1,0 +1,2842 @@
+mod app_menu;
+mod theme;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::num::NonZeroU32;
+use std::os::fd::{AsFd, AsRawFd};
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use serde::Deserialize;
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
+    delegate_registry,
+    output::{OutputHandler, OutputState},
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        wlr_layer::{
+            Anchor, KeyboardInteractivity, Layer, LayerShell, LayerShellHandler, LayerSurface,
+            LayerSurfaceConfigure,
+        },
+        WaylandSurface,
+    },
+    shm::{slot::SlotPool, Shm, ShmHandler},
+};
+use theme::{extract_wallpaper_palette, get_kde_wallpaper, NeobrutalistPalette};
+use tiny_skia::{
+    FillRule, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect, Stroke, Transform,
+};
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, QueueHandle,
+};
+
+#[derive(Deserialize, Debug)]
+struct KScreenOutput {
+    name: String,
+    #[serde(default)]
+    priority: u32,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    connected: bool,
+}
+
+#[derive(Deserialize, Debug)]
+struct KScreenConfig {
+    #[serde(default)]
+    outputs: Vec<KScreenOutput>,
+}
+
+#[derive(Deserialize, Debug)]
+struct KWinSection {
+    name: String,
+    #[serde(default)]
+    data: serde_json::Value,
+}
+
+#[derive(Deserialize, Debug)]
+struct KWinSetupItem {
+    #[serde(default)]
+    outputs: Vec<KWinOutputItem>,
+}
+
+#[derive(Deserialize, Debug)]
+struct KWinOutputItem {
+    #[serde(rename = "outputIndex", default)]
+    output_index: usize,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    priority: u32,
+    #[serde(default)]
+    position: Option<KWinPos>,
+}
+
+#[derive(Deserialize, Debug, Default)]
+struct KWinPos {
+    #[serde(default)]
+    x: i32,
+    #[serde(default)]
+    y: i32,
+}
+
+pub fn parse_kwin_primary_output(json_str: &str, known_outputs: Option<&[String]>) -> Option<String> {
+    let sections: Vec<KWinSection> = serde_json::from_str(json_str).ok()?;
+
+    // 1. Extract connector names from "outputs" section
+    let outputs_section = sections.iter().find(|s| s.name == "outputs")?;
+    let connector_names: Vec<String> = outputs_section
+        .data
+        .as_array()?
+        .iter()
+        .map(|item| {
+            item.get("connectorName")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        })
+        .collect();
+
+    if connector_names.is_empty() {
+        return None;
+    }
+
+    // 2. Extract setups from "setups" section
+    let setups_section = sections.iter().find(|s| s.name == "setups")?;
+    let setups: Vec<KWinSetupItem> = serde_json::from_value(setups_section.data.clone()).ok()?;
+    if setups.is_empty() {
+        return None;
+    }
+
+    // 3. Find matching setup (preferring setups where all enabled outputs match known_outputs)
+    let best_setup = if let Some(known) = known_outputs {
+        if !known.is_empty() {
+            setups.iter().max_by_key(|setup| {
+                let enabled_count = setup.outputs.iter().filter(|o| o.enabled).count();
+                let match_count = setup
+                    .outputs
+                    .iter()
+                    .filter(|o| {
+                        o.enabled
+                            && o.output_index < connector_names.len()
+                            && known.contains(&connector_names[o.output_index])
+                    })
+                    .count();
+                if match_count == known.len() && enabled_count == known.len() {
+                    match_count * 100
+                } else {
+                    match_count
+                }
+            })
+        } else {
+            setups.first()
+        }
+    } else {
+        setups.first()
+    };
+
+    let setup = best_setup.or_else(|| setups.first())?;
+
+    // 4. In chosen setup, find the enabled output with priority: 1, lowest priority > 0, or position (0, 0)
+    let enabled_outputs: Vec<&KWinOutputItem> = setup.outputs.iter().filter(|o| o.enabled).collect();
+    if enabled_outputs.is_empty() {
+        return None;
+    }
+
+    let primary_item = enabled_outputs
+        .iter()
+        .find(|o| o.priority == 1)
+        .copied()
+        .or_else(|| {
+            enabled_outputs
+                .iter()
+                .filter(|o| o.priority > 0)
+                .min_by_key(|o| o.priority)
+                .copied()
+        })
+        .or_else(|| {
+            enabled_outputs
+                .iter()
+                .find(|o| o.position.as_ref().map_or(false, |p| p.x == 0 && p.y == 0))
+                .copied()
+        })
+        .or_else(|| enabled_outputs.first().copied())?;
+
+    if primary_item.output_index < connector_names.len() {
+        let name = &connector_names[primary_item.output_index];
+        if !name.is_empty() {
+            return Some(name.clone());
+        }
+    }
+
+    None
+}
+
+fn get_primary_output_name(known_outputs: Option<&[String]>) -> Option<String> {
+    // 1. Read KWin's persistent output configuration file first (0ms, no subprocess, no D-Bus)
+    if let Some(home) = std::env::var_os("HOME") {
+        let path = PathBuf::from(home).join(".config/kwinoutputconfig.json");
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            if let Some(primary) = parse_kwin_primary_output(&content, known_outputs) {
+                return Some(primary);
+            }
+        }
+    }
+
+    // 2. Fallback to kscreen-doctor -j
+    let output = std::process::Command::new("kscreen-doctor")
+        .arg("-j")
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let config: KScreenConfig = serde_json::from_slice(&output.stdout).ok()?;
+
+    let primary = config
+        .outputs
+        .iter()
+        .filter(|o| o.enabled && o.connected)
+        .min_by_key(|o| o.priority)?;
+
+    Some(primary.name.clone())
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct RawWindow {
+    pub wid: String,
+    pub class: String,
+    pub active: bool,
+    pub title: String,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Debug)]
+struct DockItem {
+    id: String,
+    name: String,
+    icon: String,
+    command: Vec<String>,
+    match_classes: Vec<String>,
+    is_menu: bool,
+    is_pinned: bool,
+    is_running: bool,
+    is_active: bool,
+    windows: Vec<RawWindow>,
+    entry_progress: f32,
+}
+
+impl DockItem {
+    fn new_pinned(
+        id: &str,
+        name: &str,
+        icon: &str,
+        command: &[&str],
+        match_classes: &[&str],
+        is_menu: bool,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            name: name.to_string(),
+            icon: icon.to_string(),
+            command: command.iter().map(|s| s.to_string()).collect(),
+            match_classes: match_classes.iter().map(|s| s.to_string()).collect(),
+            is_menu,
+            is_pinned: true,
+            is_running: false,
+            is_active: false,
+            windows: vec![],
+            entry_progress: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct KeyPressState {
+    scale: f32,
+    velocity: f32,
+    phase: u8, // 1 = downstroke, 2 = upstroke bounce
+    is_pointer_held: bool,
+    frames_in_down: u32,
+}
+
+struct CurvedSidebar {
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    compositor_state: CompositorState,
+    layer_shell: LayerShell,
+    shm: Shm,
+
+    exit: bool,
+    configured: bool,
+    pool: SlotPool,
+    width: u32,
+    height: u32,
+    layer: Option<LayerSurface>,
+    current_output_name: Option<String>,
+    last_output_check: Instant,
+    last_kwin_mtime: Option<std::time::SystemTime>,
+    bound_to_primary: bool,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+
+    // Theme & Wallpaper State
+    palette: NeobrutalistPalette,
+    current_wallpaper: Option<PathBuf>,
+    last_wallpaper_check: Instant,
+    last_wallpaper_mtime: Option<std::time::SystemTime>,
+
+    // Animation & Retractable State
+    revealed_progress: f32, // 0.0 (retracted handle) -> 1.0 (fully open)
+    revealed_velocity: f32,
+    target_progress: f32,
+    retract_at: Option<Instant>, // Delay timer before hiding on hover leave
+    animating: bool,
+    frame_pending: bool,
+    needs_redraw: bool,
+    last_frame_instant: Instant,
+
+    // Dock height & bounce animation
+    current_tab_height: f32,
+    target_tab_height: f32,
+    tab_height_velocity: f32,
+    divider2_opacity: f32,
+
+    // Window tracking receiver
+    window_rx: Receiver<Vec<RawWindow>>,
+
+    // Interaction state
+    cursor_pos: Option<(f64, f64)>,
+    hovered_item: Option<usize>,
+    pressed_item: Option<usize>,
+
+    // Keypress bounce animation state
+    key_press_states: HashMap<String, KeyPressState>,
+    last_focused_wids: HashMap<String, String>,
+
+    // Items & Icon Cache
+    pinned_items: Vec<DockItem>,
+    unpinned_items: Vec<DockItem>,
+    items: Vec<DockItem>,
+    icon_cache: HashMap<String, Option<tiny_skia::Pixmap>>,
+
+    // Crawling hover pill animation state
+    hover_pill_y: f32,
+    hover_pill_target_y: f32,
+    hover_pill_h: f32,
+    hover_pill_opacity: f32,
+    hover_pill_target_opacity: f32,
+
+    // Fluid active app highlight stretch transition state
+    active_pill_y: f32,
+    active_pill_target_y: f32,
+    active_pill_h: f32,
+    active_pill_opacity: f32,
+    active_pill_target_opacity: f32,
+
+    // 2(vertically) by 7(horizontally) Application Menu
+    app_menu: app_menu::AppMenuState,
+    font_engine: Option<app_menu::FontEngine>,
+    menu_retract_at: Option<Instant>,
+    menu_manually_closed: bool,
+}
+
+const TAB_WIDTH: f32 = 52.0;
+const SURFACE_WIDTH: u32 = 460;
+const HANDLE_WIDTH: f32 = 5.0;
+const HANDLE_HEIGHT: f32 = 34.0;
+const TRIGGER_HIT_WIDTH: f32 = 6.0;
+const FILLET_SIZE: f32 = 22.0;
+const ITEM_SIZE: f32 = 36.0;
+const ITEM_GAP: f32 = 6.0;
+const BORDER_WIDTH: f32 = 1.8;
+const RETRACT_DELAY_MS: u64 = 2000;
+
+fn spawn_detached(mut cmd: std::process::Command) {
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => {
+            eprintln!("[SIDEBAR] Failed to spawn process: {e}");
+        }
+    }
+}
+
+fn launch_app(cmd: &[String]) {
+    if cmd.is_empty() {
+        return;
+    }
+    println!("[SIDEBAR] Spawning application: {:?}", cmd);
+    let unit_name = format!(
+        "app-dock-{}-{}",
+        cmd[0].replace('/', "_"),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+
+    let mut command = std::process::Command::new("systemd-run");
+    command.args(["--user", "--slice=app.slice", "--unit", &unit_name]);
+    command.args(cmd);
+
+    match command.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => {
+            eprintln!("[SIDEBAR] systemd-run failed ({e}), falling back to direct spawn...");
+            let mut direct = std::process::Command::new(&cmd[0]);
+            direct.args(&cmd[1..]);
+            spawn_detached(direct);
+        }
+    }
+}
+
+fn matches_pinned(window_class: &str, match_classes: &[String]) -> bool {
+    let c = window_class.to_lowercase();
+    // Steam games are independent
+    if match_classes.iter().any(|m| m == "steam") && c.starts_with("steam_app_") {
+        return false;
+    }
+    // Dolphin emulator should not match dolphin file manager
+    if match_classes.iter().any(|m| m == "dolphin") && c.contains("emu") {
+        return false;
+    }
+
+    match_classes.iter().any(|m| {
+        let target = m.to_lowercase();
+        c == target
+            || c == format!("org.kde.{target}")
+            || c == format!("org.gnome.{target}")
+            || c.ends_with(&format!(".{target}"))
+            || c.starts_with(&format!("{target}-"))
+            || c.starts_with(&format!("{target}."))
+    })
+}
+
+fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
+    let direct = PathBuf::from(app_class);
+    if direct.is_file() {
+        return Some(direct);
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/coes".to_string());
+    let lower = app_class.to_lowercase();
+    let candidates = [
+        app_class.to_string(),
+        lower.clone(),
+        lower.replace("org.kde.", ""),
+        lower.replace("org.gnome.", ""),
+        format!("org.kde.{}", lower),
+        lower.split('-').next().unwrap_or(&lower).to_string(),
+        lower.split('.').last().unwrap_or(&lower).to_string(),
+    ];
+
+    let icon_dirs = [
+        format!("{home}/.local/share/icons"),
+        format!("{home}/.local/share/icons/hicolor/256x256/apps"),
+        format!("{home}/.local/share/icons/hicolor/128x128/apps"),
+        format!("{home}/.local/share/icons/hicolor/64x64/apps"),
+        format!("{home}/.local/share/icons/hicolor/48x48/apps"),
+        format!("{home}/.local/share/icons/hicolor/32x32/apps"),
+        format!("{home}/.config/heroic/icons"),
+        "/usr/share/icons/hicolor/48x48/apps".to_string(),
+        "/usr/share/icons/breeze/apps/48".to_string(),
+        "/usr/share/icons/breeze-dark/apps/48".to_string(),
+        "/usr/share/icons/hicolor/scalable/apps".to_string(),
+        "/usr/share/icons/hicolor/32x32/apps".to_string(),
+        "/usr/share/icons/hicolor/64x64/apps".to_string(),
+        "/usr/share/icons/hicolor/128x128/apps".to_string(),
+        "/usr/share/icons/hicolor/256x256/apps".to_string(),
+        "/usr/share/pixmaps".to_string(),
+    ];
+
+    for name in &candidates {
+        for dir in &icon_dirs {
+            for ext in &[".png", ".svg", ".jpg", ".jpeg", ".ico"] {
+                let p = PathBuf::from(dir).join(format!("{name}{ext}"));
+                if p.exists() {
+                    return Some(p);
+                }
+                let direct_p = PathBuf::from(dir).join(name);
+                if direct_p.exists() && direct_p.is_file() {
+                    return Some(direct_p);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_app_pixmap(app_class: &str) -> Option<tiny_skia::Pixmap> {
+    let path = find_app_icon_path(app_class)?;
+    let ext = path.extension()?.to_str()?.to_lowercase();
+
+    if ext == "svg" {
+        if let Ok(data) = std::fs::read(&path) {
+            let opt = resvg::usvg::Options::default();
+            if let Ok(tree) = resvg::usvg::Tree::from_data(&data, &opt) {
+                let target_w = 28;
+                let target_h = 28;
+                let mut pixmap = tiny_skia::Pixmap::new(target_w, target_h)?;
+                let sx = target_w as f32 / tree.size().width();
+                let sy = target_h as f32 / tree.size().height();
+                let transform = Transform::from_scale(sx, sy);
+                resvg::render(&tree, transform, &mut pixmap.as_mut());
+                return Some(pixmap);
+            }
+        }
+    } else if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "ico" {
+        let decoded = if let Ok(reader) = image::ImageReader::open(&path) {
+            reader.with_guessed_format().ok().and_then(|r| r.decode().ok())
+        } else {
+            None
+        };
+
+        if let Some(img) = decoded {
+            let resized = img.resize_exact(28, 28, image::imageops::FilterType::Triangle).to_rgba8();
+            let mut pixmap = tiny_skia::Pixmap::new(28, 28)?;
+            for (x, y, pixel) in resized.enumerate_pixels() {
+                let p = PremultipliedColorU8::from_rgba(pixel[0], pixel[1], pixel[2], pixel[3])
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                pixmap.pixels_mut()[(y * 28 + x) as usize] = p;
+            }
+            return Some(pixmap);
+        }
+    }
+
+    None
+}
+
+fn draw_fallback_icon(
+    pixmap: &mut PixmapMut,
+    _name: &str,
+    cx: f32,
+    cy: f32,
+    highlighted: bool,
+    alpha: f32,
+    transform: Transform,
+) {
+    let r = 5.0;
+    let size = 20.0;
+    let x = cx - size / 2.0;
+    let y = cy - size / 2.0;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + size - r, y);
+    pb.quad_to(x + size, y, x + size, y + r);
+    pb.line_to(x + size, y + size - r);
+    pb.quad_to(x + size, y + size, x + size - r, y + size);
+    pb.line_to(x + r, y + size);
+    pb.quad_to(x, y + size, x, y + size - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+
+    if let Some(path) = pb.finish() {
+        let mut tile_paint = Paint::default();
+        tile_paint.anti_alias = true;
+        let base_a = if highlighted { 45.0 } else { 25.0 };
+        tile_paint.set_color_rgba8(255, 255, 255, (base_a * alpha) as u8);
+        pixmap.fill_path(&path, &tile_paint, FillRule::Winding, transform, None);
+
+        let mut stroke_paint = Paint::default();
+        stroke_paint.anti_alias = true;
+        stroke_paint.set_color_rgba8(255, 255, 255, (120.0 * alpha) as u8);
+        let mut s = Stroke::default();
+        s.width = 1.2;
+        pixmap.stroke_path(&path, &stroke_paint, &s, transform, None);
+    }
+
+    let tb = Rect::from_xywh(cx - 6.0, cy - 6.0, 12.0, 2.5).unwrap();
+    let p1 = Rect::from_xywh(cx - 6.0, cy - 2.0, 5.0, 8.0).unwrap();
+    let p2 = Rect::from_xywh(cx + 1.0, cy - 2.0, 5.0, 8.0).unwrap();
+    let mut ip = Paint::default();
+    ip.anti_alias = true;
+    if highlighted {
+        ip.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
+    } else {
+        ip.set_color_rgba8(218, 226, 240, (200.0 * alpha) as u8);
+    }
+    pixmap.fill_rect(tb, &ip, transform, None);
+    pixmap.fill_rect(p1, &ip, transform, None);
+    pixmap.fill_rect(p2, &ip, transform, None);
+}
+
+impl CurvedSidebar {
+    fn ensure_icon_cached(&mut self, app_class: &str) {
+        if self.icon_cache.contains_key(app_class) {
+            return;
+        }
+        let pixmap = load_app_pixmap(app_class);
+        self.icon_cache.insert(app_class.to_string(), pixmap);
+    }
+
+    fn compute_target_tab_height(&self) -> f32 {
+        let total_items = self.items.len() as f32;
+        let divider_extra = 8.0 + if !self.unpinned_items.is_empty() { 8.0 } else { 0.0 };
+        let content_height = total_items * ITEM_SIZE + (total_items - 1.0).max(0.0) * ITEM_GAP + divider_extra;
+        content_height + 24.0 // padding top & bottom
+    }
+
+    fn compute_layout(&self) -> (f32, f32, f32) {
+        let tab_height = self.current_tab_height;
+        let base_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0; // 404.0
+        let base_tab_y = ((self.height as f32 - base_tab_height) / 2.0).max(12.0);
+        let max_bottom = self.height as f32 - 12.0;
+        let tab_y = base_tab_y.min(max_bottom - tab_height).max(12.0);
+        let content_height = tab_height - 24.0;
+        (tab_y, tab_height, content_height)
+    }
+
+    fn item_rect(&self, index: usize) -> Rect {
+        let (tab_y, _, _) = self.compute_layout();
+        let start_y = tab_y + 12.0;
+        let mut divider_offset = 0.0;
+        if index > 0 {
+            divider_offset += 8.0;
+        }
+        if index >= 9 {
+            divider_offset += 8.0;
+        }
+        let y = start_y + index as f32 * (ITEM_SIZE + ITEM_GAP) + divider_offset;
+        let x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0;
+        Rect::from_xywh(x, y, ITEM_SIZE, ITEM_SIZE).unwrap()
+    }
+
+    fn update_hover(&mut self) -> bool {
+        let old_hover = self.hovered_item;
+        self.hovered_item = None;
+
+        let (tab_y, _, _) = self.compute_layout();
+        let menu_hover_changed = self.app_menu.update_hover(TAB_WIDTH, tab_y, self.cursor_pos);
+
+        if self.revealed_progress > 0.5 {
+            if let Some((cx, cy)) = self.cursor_pos {
+                let cx = cx as f32;
+                let cy = cy as f32;
+
+                if !self.items.is_empty() {
+                    let first_rect = self.item_rect(0);
+                    let last_rect = self.item_rect(self.items.len() - 1);
+
+                    // Continuous hit area: vertically within item span and horizontally within tab column
+                    if cx >= 1.0 && cx <= TAB_WIDTH + 2.0
+                        && cy >= first_rect.top() - 6.0
+                        && cy <= last_rect.bottom() + 6.0
+                    {
+                        let mut best_idx = 0;
+                        let mut min_dist = f32::MAX;
+                        for i in 0..self.items.len() {
+                            let rect = self.item_rect(i);
+                            let center_y = rect.top() + rect.height() / 2.0;
+                            let dist = (cy - center_y).abs();
+                            if dist < min_dist {
+                                min_dist = dist;
+                                best_idx = i;
+                            }
+                        }
+                        self.hovered_item = Some(best_idx);
+                    }
+                }
+            }
+        }
+
+        // Check if cursor is over the menu icon or inside the 2x7 menu card
+        let bounds = self.app_menu.menu_bounds(TAB_WIDTH, tab_y);
+        let cursor_in_menu = self.cursor_pos.map_or(false, |(cx, cy)| {
+            app_menu::rect_contains(&bounds, cx as f32, cy as f32)
+        });
+
+        if self.hovered_item == Some(0) || cursor_in_menu {
+            if self.hovered_item == Some(0) && self.menu_manually_closed {
+                // User explicitly toggled menu closed on item 0; keep closed
+            } else {
+                self.app_menu.target_progress = 1.0;
+                self.menu_retract_at = None;
+                self.retract_at = None;
+            }
+        } else if self.app_menu.target_progress > 0.0 {
+            self.menu_manually_closed = false;
+            if self.menu_retract_at.is_none() {
+                self.menu_retract_at = Some(Instant::now() + Duration::from_millis(200));
+            }
+        } else {
+            self.menu_manually_closed = false;
+        }
+
+        if let Some(idx) = self.hovered_item {
+            let target_y = self.item_rect(idx).top();
+            self.hover_pill_target_y = target_y;
+            self.hover_pill_target_opacity = 1.0;
+            // If the pill was completely faded out or uninitialized, start at the target item
+            if self.hover_pill_opacity < 0.05 {
+                self.hover_pill_y = target_y;
+                self.hover_pill_h = ITEM_SIZE;
+            }
+        } else {
+            self.hover_pill_target_opacity = 0.0;
+        }
+
+        old_hover != self.hovered_item || menu_hover_changed
+    }
+
+    fn step_hover_animation(&mut self) -> bool {
+        if self.hover_pill_opacity < 0.01 && self.hover_pill_target_opacity == 0.0 {
+            self.hover_pill_opacity = 0.0;
+            return false;
+        }
+
+        let mut still_animating = false;
+
+        // 1. Fluid crawl towards target Y position (relaxed, buttery smooth glide)
+        let dy = self.hover_pill_target_y - self.hover_pill_y;
+        if dy.abs() > 0.20 {
+            self.hover_pill_y += dy * 0.10;
+            still_animating = true;
+        } else {
+            self.hover_pill_y = self.hover_pill_target_y;
+        }
+
+        // 2. Liquid stretch calculation
+        let target_h = ITEM_SIZE + (dy.abs() * 0.16).min(10.0);
+        let dh = target_h - self.hover_pill_h;
+        if dh.abs() > 0.20 {
+            self.hover_pill_h += dh * 0.12;
+            still_animating = true;
+        } else {
+            self.hover_pill_h = target_h;
+            if (self.hover_pill_h - ITEM_SIZE).abs() > 0.2 {
+                still_animating = true;
+            }
+        }
+
+        // 3. Smooth Opacity fade in / out
+        let dop = self.hover_pill_target_opacity - self.hover_pill_opacity;
+        if dop.abs() > 0.015 {
+            self.hover_pill_opacity += dop * 0.10;
+            still_animating = true;
+        } else {
+            self.hover_pill_opacity = self.hover_pill_target_opacity;
+        }
+
+        still_animating
+    }
+
+    fn update_active_highlight(&mut self) -> bool {
+        let active_idx = self.items.iter().position(|it| it.is_active);
+        let old_target_y = self.active_pill_target_y;
+        let old_target_op = self.active_pill_target_opacity;
+
+        if let Some(idx) = active_idx {
+            let rect = self.item_rect(idx);
+            self.active_pill_target_y = rect.top();
+            self.active_pill_target_opacity = 1.0;
+
+            if self.active_pill_opacity < 0.01 {
+                // If previously invisible, jump directly to target position so it doesn't fly in from top
+                self.active_pill_y = self.active_pill_target_y;
+                self.active_pill_h = ITEM_SIZE;
+            }
+        } else {
+            self.active_pill_target_opacity = 0.0;
+        }
+
+        (self.active_pill_target_y - old_target_y).abs() > 0.5
+            || (self.active_pill_target_opacity - old_target_op).abs() > 0.05
+    }
+
+    fn step_active_highlight_animation(&mut self) -> bool {
+        if self.active_pill_opacity < 0.01 && self.active_pill_target_opacity == 0.0 {
+            self.active_pill_opacity = 0.0;
+            return false;
+        }
+
+        let mut still_animating = false;
+
+        // 1. Fluid crawl towards target Y position (slow, buttery-smooth transition ~700ms)
+        let dy = self.active_pill_target_y - self.active_pill_y;
+        if dy.abs() > 0.20 {
+            self.active_pill_y += dy * 0.050;
+            still_animating = true;
+        } else {
+            self.active_pill_y = self.active_pill_target_y;
+        }
+
+        // 2. Liquid stretch calculation along the motion axis
+        // Dynamic liquid elongation up to 28px while traveling across items
+        let target_h = ITEM_SIZE + (dy.abs() * 0.38).min(28.0);
+        let dh = target_h - self.active_pill_h;
+        if dh.abs() > 0.20 {
+            self.active_pill_h += dh * 0.060;
+            still_animating = true;
+        } else {
+            self.active_pill_h = target_h;
+            if (self.active_pill_h - ITEM_SIZE).abs() > 0.2 {
+                still_animating = true;
+            }
+        }
+
+        // 3. Smooth opacity transition
+        let dop = self.active_pill_target_opacity - self.active_pill_opacity;
+        if dop.abs() > 0.015 {
+            self.active_pill_opacity += dop * 0.060;
+            still_animating = true;
+        } else {
+            self.active_pill_opacity = self.active_pill_target_opacity;
+        }
+
+        still_animating
+    }
+
+    fn step_key_bounce_animation(&mut self) -> bool {
+        if self.key_press_states.is_empty() {
+            return false;
+        }
+
+        let mut to_remove = Vec::new();
+
+        for (id, state) in self.key_press_states.iter_mut() {
+            let target = if state.phase == 1 { 0.80 } else { 1.0 };
+            let stiffness = if state.phase == 1 { 0.09 } else { 0.08 };
+            let damping = if state.phase == 1 { 0.76 } else { 0.80 };
+
+            let displacement = target - state.scale;
+            state.velocity = (state.velocity + displacement * stiffness) * damping;
+            state.scale += state.velocity;
+
+            state.frames_in_down += 1;
+
+            if state.phase == 1 {
+                // Hold downstroke for a deliberate, tactile compression (~130ms)
+                if (state.scale <= 0.82 && !state.is_pointer_held && state.frames_in_down >= 8)
+                    || (!state.is_pointer_held && state.frames_in_down >= 12)
+                {
+                    state.phase = 2; // Switch to upstroke spring bounce!
+                }
+            } else if state.phase == 2 {
+                if (state.scale - 1.0).abs() < 0.004 && state.velocity.abs() < 0.003 && state.frames_in_down > 15 {
+                    to_remove.push(id.clone());
+                }
+            }
+        }
+
+        for id in to_remove {
+            self.key_press_states.remove(&id);
+        }
+
+        !self.key_press_states.is_empty()
+    }
+
+    pub fn request_animation_step(&mut self, qh: &QueueHandle<Self>) {
+        if !self.animating {
+            self.animating = true;
+        }
+        if !self.frame_pending {
+            self.step_animation(qh);
+        } else {
+            self.needs_redraw = true;
+        }
+    }
+
+    fn activate_window_for_item(&mut self, item_id: &str, target_wid: &str) {
+        self.last_focused_wids.insert(item_id.to_string(), target_wid.to_string());
+
+        for item in &mut self.items {
+            if item.id == item_id {
+                item.is_active = true;
+                for w in &mut item.windows {
+                    w.active = w.wid == target_wid;
+                }
+            } else {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    w.active = false;
+                }
+            }
+        }
+
+        for item in &mut self.pinned_items {
+            if item.id == item_id {
+                item.is_active = true;
+                for w in &mut item.windows {
+                    w.active = w.wid == target_wid;
+                }
+            } else {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    w.active = false;
+                }
+            }
+        }
+
+        for item in &mut self.unpinned_items {
+            if item.id == item_id {
+                item.is_active = true;
+                for w in &mut item.windows {
+                    w.active = w.wid == target_wid;
+                }
+            } else {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    w.active = false;
+                }
+            }
+        }
+
+        self.update_active_highlight();
+        self.animating = true;
+    }
+
+    fn minimize_window_for_item(&mut self, item_id: &str, target_wid: &str) {
+        for item in &mut self.items {
+            if item.id == item_id {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    if w.wid == target_wid {
+                        w.active = false;
+                    }
+                }
+            }
+        }
+        for item in &mut self.pinned_items {
+            if item.id == item_id {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    if w.wid == target_wid {
+                        w.active = false;
+                    }
+                }
+            }
+        }
+        for item in &mut self.unpinned_items {
+            if item.id == item_id {
+                item.is_active = false;
+                for w in &mut item.windows {
+                    if w.wid == target_wid {
+                        w.active = false;
+                    }
+                }
+            }
+        }
+
+        self.update_active_highlight();
+        self.animating = true;
+    }
+
+    fn update_windows(&mut self) -> bool {
+        let mut changed = false;
+        let mut latest_windows: Option<Vec<RawWindow>> = None;
+
+        // Drain latest window state from background poller
+        while let Ok(raw_windows) = self.window_rx.try_recv() {
+            latest_windows = Some(raw_windows);
+        }
+
+        if let Some(raw_windows) = latest_windows {
+            let mut used_wids = HashSet::new();
+
+            for item in &mut self.pinned_items {
+                if item.is_menu {
+                    continue;
+                }
+                let matched: Vec<RawWindow> = raw_windows
+                    .iter()
+                    .filter(|w| matches_pinned(&w.class, &item.match_classes))
+                    .cloned()
+                    .collect();
+
+                for w in &matched {
+                    used_wids.insert(w.wid.clone());
+                }
+
+                let is_running = !matched.is_empty();
+                let is_active = matched.iter().any(|w| w.active);
+
+                let active_changed = item.windows.iter().map(|w| (&w.wid, w.active))
+                    .ne(matched.iter().map(|w| (&w.wid, w.active)));
+
+                if item.is_running != is_running
+                    || item.is_active != is_active
+                    || item.windows.len() != matched.len()
+                    || active_changed
+                {
+                    item.is_running = is_running;
+                    item.is_active = is_active;
+                    item.windows = matched;
+                    changed = true;
+                } else {
+                    item.windows = matched;
+                }
+            }
+
+            // Discover unpinned running windows
+            let mut unpinned_groups: BTreeMap<String, Vec<RawWindow>> = BTreeMap::new();
+            for w in &raw_windows {
+                if !used_wids.contains(&w.wid) {
+                    let key = w.class.to_lowercase();
+                    unpinned_groups.entry(key).or_default().push(w.clone());
+                }
+            }
+
+            let mut final_unpinned = Vec::new();
+            for (class_key, wins) in unpinned_groups {
+                let is_active = wins.iter().any(|w| w.active);
+                let first_title = wins[0].title.clone();
+                let app_name = if !first_title.is_empty() {
+                    first_title
+                } else {
+                    wins[0].class.clone()
+                };
+
+                let item_id = format!("unpinned_{class_key}");
+                let existing_progress = self
+                    .unpinned_items
+                    .iter()
+                    .find(|old| old.id == item_id)
+                    .map(|old| old.entry_progress);
+                let entry_progress = existing_progress.unwrap_or(0.0);
+
+                final_unpinned.push(DockItem {
+                    id: item_id,
+                    name: app_name,
+                    icon: class_key.clone(),
+                    command: vec![],
+                    match_classes: vec![class_key.clone()],
+                    is_menu: false,
+                    is_pinned: false,
+                    is_running: true,
+                    is_active,
+                    windows: wins,
+                    entry_progress,
+                });
+            }
+
+            // Check if unpinned items changed
+            let unpinned_changed = final_unpinned.len() != self.unpinned_items.len()
+                || final_unpinned.iter().zip(&self.unpinned_items).any(|(a, b)| {
+                    a.id != b.id
+                        || a.is_active != b.is_active
+                        || a.windows.len() != b.windows.len()
+                        || a.windows.iter().map(|w| (&w.wid, w.active)).ne(b.windows.iter().map(|w| (&w.wid, w.active)))
+                });
+
+            if unpinned_changed {
+                for item in &final_unpinned {
+                    self.ensure_icon_cached(&item.icon);
+                }
+                println!(
+                    "[TASKBAR] Dynamic apps updated: {:?}",
+                    final_unpinned.iter().map(|i| (&i.name, &i.icon)).collect::<Vec<_>>()
+                );
+                self.unpinned_items = final_unpinned;
+                changed = true;
+            }
+
+            // Keep last_focused_wids updated from current active windows
+            for item in self.pinned_items.iter().chain(self.unpinned_items.iter()) {
+                if let Some(active_win) = item.windows.iter().find(|w| w.active) {
+                    self.last_focused_wids.insert(item.id.clone(), active_win.wid.clone());
+                }
+            }
+
+            if changed {
+                let mut combined = self.pinned_items.clone();
+                combined.extend(self.unpinned_items.clone());
+                self.items = combined;
+
+                // Update target tab height for the elastic bounce animation
+                self.target_tab_height = self.compute_target_tab_height();
+
+                self.update_hover();
+                self.update_input_region();
+            }
+
+            let active_highlight_changed = self.update_active_highlight();
+            if changed || active_highlight_changed {
+                self.animating = true;
+            }
+        }
+
+        changed
+    }
+
+    fn update_input_region(&mut self) {
+        if !self.configured {
+            return;
+        }
+        let (tab_y, tab_height, _) = self.compute_layout();
+        if let Ok(region) = Region::new(&self.compositor_state) {
+            if self.target_progress == 0.0 {
+                // Strictly bound input region to the small handlebar only
+                let handle_h = HANDLE_HEIGHT;
+                let handle_y = tab_y + (tab_height - handle_h) / 2.0;
+                region.add(
+                    0,
+                    (handle_y - 2.0).max(0.0) as i32,
+                    TRIGGER_HIT_WIDTH as i32,
+                    (handle_h + 4.0) as i32,
+                );
+            } else {
+                // Expanded input region covering the curved dock
+                let start_y = (tab_y - FILLET_SIZE).max(0.0) as i32;
+                let total_h = (tab_height + FILLET_SIZE * 2.0) as i32;
+                let active_w = (TAB_WIDTH + 6.0) as i32;
+                region.add(0, start_y, active_w, total_h);
+
+                // Add 2x7 Application Menu region if visible or opening
+                if self.app_menu.progress > 0.01 || self.app_menu.target_progress > 0.0 {
+                    let bounds = self.app_menu.menu_bounds(TAB_WIDTH, tab_y);
+                    let menu_x = active_w;
+                    let menu_w = (bounds.right() as i32 - menu_x).max(0);
+                    region.add(
+                        menu_x,
+                        bounds.top() as i32,
+                        menu_w,
+                        bounds.height() as i32,
+                    );
+                }
+            }
+            if let Some(ref layer) = self.layer {
+                layer.wl_surface().set_input_region(Some(region.wl_region()));
+            }
+        }
+    }
+
+    pub fn check_retract(&mut self, qh: &QueueHandle<Self>) -> bool {
+        // Prevent retracting sidebar only if cursor is actually inside the window
+        if self.cursor_pos.is_some() && (self.app_menu.target_progress > 0.0 || self.app_menu.progress > 0.05) {
+            self.retract_at = None;
+        }
+
+        if let Some(deadline) = self.retract_at {
+            if Instant::now() >= deadline {
+                self.retract_at = None;
+                if self.target_progress != 0.0 {
+                    self.target_progress = 0.0;
+                    self.app_menu.target_progress = 0.0;
+                    self.request_animation_step(qh);
+                    return true;
+                }
+            }
+        }
+
+        if let Some(deadline) = self.menu_retract_at {
+            if Instant::now() >= deadline {
+                self.menu_retract_at = None;
+                if self.app_menu.target_progress != 0.0 {
+                    self.app_menu.target_progress = 0.0;
+                    self.request_animation_step(qh);
+                    return true;
+                }
+            }
+        }
+
+        false
+    }
+
+    pub fn check_wallpaper(&mut self) -> bool {
+        if self.last_wallpaper_check.elapsed().as_millis() < 3000 {
+            return false;
+        }
+        self.last_wallpaper_check = Instant::now();
+
+        // Check mtime of plasma config file first to avoid reading when untouched
+        if let Ok(home) = std::env::var("HOME") {
+            let cfg_path = PathBuf::from(home).join(".config/plasma-org.kde.plasma.desktop-appletsrc");
+            if let Ok(meta) = std::fs::metadata(&cfg_path) {
+                if let Ok(mtime) = meta.modified() {
+                    if self.last_wallpaper_mtime == Some(mtime) {
+                        return false;
+                    }
+                    self.last_wallpaper_mtime = Some(mtime);
+                }
+            }
+        }
+
+        if let Some(wp_path) = get_kde_wallpaper() {
+            if self.current_wallpaper.as_ref() != Some(&wp_path) {
+                println!("[SIDEBAR] Wallpaper changed to: {}", wp_path.display());
+                self.palette = extract_wallpaper_palette(&wp_path);
+                self.current_wallpaper = Some(wp_path);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn ensure_on_primary_output(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let known_names: Vec<String> = self
+            .output_state
+            .outputs()
+            .filter_map(|o| self.output_state.info(&o).and_then(|info| info.name))
+            .collect();
+
+        let (target_name, is_authoritative_primary) = match get_primary_output_name(Some(&known_names)) {
+            Some(name) => (name, true),
+            None => {
+                // Compositor coordinate origin fallback: display located at (0, 0)
+                let primary_by_pos = self.output_state.outputs().find_map(|o| {
+                    self.output_state.info(&o).and_then(|info| {
+                        if info.logical_position == Some((0, 0)) || info.location == (0, 0) {
+                            info.name
+                        } else {
+                            None
+                        }
+                    })
+                });
+
+                match primary_by_pos.or_else(|| known_names.first().cloned()) {
+                    Some(name) => (name, false),
+                    None => return false,
+                }
+            }
+        };
+
+        if self.current_output_name.as_deref() == Some(&target_name) && self.layer.is_some() {
+            if is_authoritative_primary {
+                self.bound_to_primary = true;
+            }
+            return false;
+        }
+
+        let target_output = self.output_state.outputs().find(|o| {
+            self.output_state.info(o).and_then(|info| info.name) == Some(target_name.clone())
+        });
+
+        let target_output = match target_output {
+            Some(o) => o,
+            None => {
+                eprintln!("[SIDEBAR] Target primary output '{target_name}' not yet available in Wayland output_state");
+                self.bound_to_primary = false;
+                return false;
+            }
+        };
+
+        println!("[SIDEBAR] Binding curved-sidebar to primary display: {target_name}");
+
+        // Drop previous layer surface so it is cleanly destroyed by the compositor
+        self.layer = None;
+
+        let surface = self.compositor_state.create_surface(qh);
+        let layer = self.layer_shell.create_layer_surface(
+            qh,
+            surface,
+            Layer::Top,
+            Some("curved_sidebar"),
+            Some(&target_output),
+        );
+
+        layer.set_anchor(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM);
+        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_size(SURFACE_WIDTH, 0);
+        layer.set_exclusive_zone(0);
+        layer.commit();
+
+        self.layer = Some(layer);
+        self.current_output_name = Some(target_name);
+        self.bound_to_primary = is_authoritative_primary;
+        self.configured = false;
+        self.cursor_pos = None;
+        self.hovered_item = None;
+        self.pressed_item = None;
+        true
+    }
+
+    pub fn check_display_config(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if self.last_output_check.elapsed() < Duration::from_millis(2000) {
+            return false;
+        }
+        self.last_output_check = Instant::now();
+
+        let config_path = match std::env::var_os("HOME") {
+            Some(home) => PathBuf::from(home).join(".config/kwinoutputconfig.json"),
+            None => return false,
+        };
+
+        let current_mtime = std::fs::metadata(&config_path).and_then(|m| m.modified()).ok();
+        let mtime_changed = current_mtime.is_some() && current_mtime != self.last_kwin_mtime;
+
+        if mtime_changed || !self.bound_to_primary || self.layer.is_none() {
+            self.last_kwin_mtime = current_mtime;
+            return self.ensure_on_primary_output(qh);
+        }
+
+        false
+    }
+
+    pub fn step_animation(&mut self, qh: &QueueHandle<Self>) {
+        self.last_frame_instant = Instant::now();
+
+        // 1. Reveal slide animation with spring overshoot bounce (~750ms)
+        let reveal_animating = {
+            let diff = self.target_progress - self.revealed_progress;
+            if diff.abs() > 0.002 || self.revealed_velocity.abs() > 0.002 {
+                let (stiffness, damping) = if self.target_progress > 0.5 {
+                    (0.038, 0.80) // Coming out: slower, deliberate spring with ~9% elastic overshoot bounce!
+                } else {
+                    (0.035, 0.75) // Going in: smooth, graceful slide back into bezel with soft deceleration
+                };
+                self.revealed_velocity = (self.revealed_velocity + diff * stiffness) * damping;
+                self.revealed_progress += self.revealed_velocity;
+                true
+            } else {
+                self.revealed_progress = self.target_progress;
+                self.revealed_velocity = 0.0;
+                false
+            }
+        };
+
+        // 2. Crawling hover pill animation
+        let hover_animating = self.step_hover_animation();
+
+        // 3. Dock height spring bounce animation
+        let mut height_animating = false;
+        let h_diff = self.target_tab_height - self.current_tab_height;
+        if h_diff.abs() > 0.15 || self.tab_height_velocity.abs() > 0.15 {
+            let stiffness = 0.10; // Gentle smooth spring pull
+            let damping = 0.75;   // Buttery damped settling
+            self.tab_height_velocity = (self.tab_height_velocity + h_diff * stiffness) * damping;
+            self.current_tab_height += self.tab_height_velocity;
+            height_animating = true;
+        } else {
+            self.current_tab_height = self.target_tab_height;
+            self.tab_height_velocity = 0.0;
+        }
+
+        // 4. Unpinned apps slow fade-in animation
+        let mut fade_animating = false;
+        for item in &mut self.unpinned_items {
+            if item.entry_progress < 1.0 {
+                // Smooth fade-in: step factor 0.085 (~350ms graceful blooming)
+                item.entry_progress += (1.0 - item.entry_progress) * 0.085;
+                if 1.0 - item.entry_progress < 0.01 {
+                    item.entry_progress = 1.0;
+                }
+                fade_animating = true;
+            }
+        }
+
+        // 5. Divider 2 opacity animation
+        let mut div2_animating = false;
+        let target_div2 = if !self.unpinned_items.is_empty() { 1.0 } else { 0.0 };
+        let d2_diff = target_div2 - self.divider2_opacity;
+        if d2_diff.abs() > 0.015 {
+            self.divider2_opacity += d2_diff * 0.12;
+            div2_animating = true;
+        } else {
+            self.divider2_opacity = target_div2;
+        }
+
+        // Keep items in sync with unpinned_items entry_progress
+        if fade_animating {
+            let mut combined = self.pinned_items.clone();
+            combined.extend(self.unpinned_items.clone());
+            self.items = combined;
+        }
+
+        // 6. Keyboard key click spring bounce animation ("go in then come out with bounce")
+        let key_animating = self.step_key_bounce_animation();
+
+        // 7. Active app highlight fluid stretch transition
+        let active_animating = self.step_active_highlight_animation();
+
+        // 8. 2x7 Application Menu slideout & mechanical keypress scale animation
+        let menu_animating = self.app_menu.step_animation();
+
+        self.animating = reveal_animating
+            || hover_animating
+            || height_animating
+            || fade_animating
+            || div2_animating
+            || key_animating
+            || active_animating
+            || menu_animating;
+
+        self.update_hover();
+        self.update_input_region();
+        self.draw(qh);
+    }
+
+    pub fn draw(&mut self, qh: &QueueHandle<Self>) {
+        let width = self.width;
+        let height = self.height;
+        if !self.configured || width == 0 || height == 0 || self.layer.is_none() {
+            return;
+        }
+
+        // If a frame callback is already pending from the compositor,
+        // do not commit another buffer prematurely! Mark that a redraw is needed
+        // once the current frame is presented.
+        if self.frame_pending {
+            self.needs_redraw = true;
+            return;
+        }
+        self.needs_redraw = false;
+
+        if self.app_menu.progress > 0.005 {
+            self.app_menu.ensure_icons_cached(|icon| load_app_pixmap(icon));
+        }
+
+        let (tab_y, tab_height, _) = self.compute_layout();
+        let palette = self.palette.clone();
+        let progress = self.revealed_progress;
+        let hover_pill_y = self.hover_pill_y;
+        let hover_pill_h = self.hover_pill_h;
+        let hover_pill_opacity = self.hover_pill_opacity;
+        let active_pill_y = self.active_pill_y;
+        let active_pill_h = self.active_pill_h;
+        let active_pill_opacity = self.active_pill_opacity;
+        let divider2_opacity = self.divider2_opacity;
+
+        let max_slide = TAB_WIDTH;
+        let slide_x = (progress - 1.0) * max_slide;
+
+        let active_press_scale = self.items.iter().find(|it| it.is_active)
+            .and_then(|it| self.key_press_states.get(&it.id))
+            .map(|s| s.scale)
+            .unwrap_or(1.0);
+
+        let rendered_items: Vec<(Rect, String, String, bool, bool, bool, bool, f32, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let rect = self.item_rect(i);
+                let item_center_y = rect.top() + rect.height() / 2.0;
+                let pill_center_y = hover_pill_y + ITEM_SIZE / 2.0;
+                let active_center_y = active_pill_y + ITEM_SIZE / 2.0;
+                let dist = (item_center_y - pill_center_y).abs();
+                let active_dist = (item_center_y - active_center_y).abs();
+                let icon_highlighted = (active_dist < ITEM_SIZE * 0.55 && active_pill_opacity > 0.35)
+                    || (dist < ITEM_SIZE * 0.55 && hover_pill_opacity > 0.35);
+                let press_scale = self.key_press_states.get(&item.id).map(|s| s.scale).unwrap_or(1.0);
+                (
+                    rect,
+                    item.id.clone(),
+                    item.icon.clone(),
+                    item.is_menu,
+                    item.is_running,
+                    item.is_active,
+                    icon_highlighted,
+                    item.entry_progress,
+                    press_scale,
+                )
+            })
+            .collect();
+
+        let div2_y = if self.items.len() > 8 {
+            Some(self.item_rect(8).bottom() + 4.0)
+        } else {
+            None
+        };
+
+        let stride = width as i32 * 4;
+        let (buffer, canvas) = match self
+            .pool
+            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+        {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("Failed to create buffer: {e}");
+                return;
+            }
+        };
+
+        canvas.fill(0);
+        let mut pixmap = PixmapMut::from_bytes(canvas, width, height).expect("pixmap buffer");
+
+        let build_silhouette = |ox: f32, oy: f32| -> Option<tiny_skia::Path> {
+            let mut pb = PathBuilder::new();
+            let base_x = slide_x + ox;
+
+            pb.move_to(base_x, tab_y - FILLET_SIZE + oy);
+
+            pb.cubic_to(
+                base_x,
+                tab_y - FILLET_SIZE * 0.15 + oy,
+                base_x + TAB_WIDTH - 6.0,
+                tab_y + oy,
+                base_x + TAB_WIDTH,
+                tab_y + FILLET_SIZE + oy,
+            );
+
+            pb.line_to(base_x + TAB_WIDTH, tab_y + tab_height - FILLET_SIZE + oy);
+
+            pb.cubic_to(
+                base_x + TAB_WIDTH - 6.0,
+                tab_y + tab_height + oy,
+                base_x,
+                tab_y + tab_height + FILLET_SIZE * 0.15 + oy,
+                base_x,
+                tab_y + tab_height + FILLET_SIZE + oy,
+            );
+
+            pb.close();
+            pb.finish()
+        };
+
+        // 1. MAIN CURVED TAB BODY (Sleek dark translucent glass)
+        if let Some(tab_path) = build_silhouette(0.0, 0.0) {
+            let mut bg_paint = Paint::default();
+            bg_paint.set_color(palette.tab_bg);
+            bg_paint.anti_alias = true;
+            pixmap.fill_path(&tab_path, &bg_paint, FillRule::Winding, Transform::identity(), None);
+
+            // BORDER IN THE EXACT SAME COLOR AS THE RETRACTED HANDLEBAR
+            let mut stroke_paint = Paint::default();
+            stroke_paint.set_color(palette.tab_border);
+            stroke_paint.anti_alias = true;
+            let mut stroke = Stroke::default();
+            stroke.width = BORDER_WIDTH;
+            pixmap.stroke_path(&tab_path, &stroke_paint, &stroke, Transform::identity(), None);
+        }
+
+        // 2. PEEKING HANDLE INDICATOR (Visible when retracted)
+        if progress < 0.40 {
+            let handle_alpha = ((0.40 - progress) / 0.40).clamp(0.0, 1.0);
+            let handle_h = HANDLE_HEIGHT;
+            let handle_y = tab_y + (tab_height - handle_h) / 2.0;
+            let visible_w = HANDLE_WIDTH;
+
+            let mut h_pb = PathBuilder::new();
+            let hr = 2.5;
+            h_pb.move_to(0.0, handle_y);
+            h_pb.line_to(visible_w - hr, handle_y);
+            h_pb.quad_to(visible_w, handle_y, visible_w, handle_y + hr);
+            h_pb.line_to(visible_w, handle_y + handle_h - hr);
+            h_pb.quad_to(visible_w, handle_y + handle_h, visible_w - hr, handle_y + handle_h);
+            h_pb.line_to(0.0, handle_y + handle_h);
+            h_pb.close();
+
+            if let Some(hp) = h_pb.finish() {
+                // Fill with wallpaper accent (exact same color as dock border)
+                let mut h_paint = Paint::default();
+                h_paint.set_color(palette.accent_primary);
+                pixmap.fill_path(&hp, &h_paint, FillRule::Winding, Transform::identity(), None);
+
+                let mut hb_paint = Paint::default();
+                hb_paint.set_color_rgba8(10, 14, 20, (140.0 * handle_alpha) as u8);
+                let mut s = Stroke::default();
+                s.width = 1.0;
+                pixmap.stroke_path(&hp, &hb_paint, &s, Transform::identity(), None);
+            }
+        }
+
+        // 3. APPLICATION MENU & TASKBAR ITEMS
+        if progress > 0.20 {
+            let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
+
+            // Draw subtle divider between App Menu button and Taskbar items
+            let div_y = tab_y + 12.0 + ITEM_SIZE + 4.0;
+            let div_w = TAB_WIDTH - 20.0;
+            let div_x = slide_x + 10.0;
+            let div_rect = Rect::from_xywh(div_x, div_y, div_w, 1.0).unwrap();
+            let mut div_paint = Paint::default();
+            div_paint.set_color_rgba8(255, 255, 255, (30.0 * item_alpha) as u8);
+            pixmap.fill_rect(div_rect, &div_paint, Transform::identity(), None);
+
+            // Divider 2: between pinned shortcuts and unpinned running apps
+            if divider2_opacity > 0.01 {
+                if let Some(d2_y) = div2_y {
+                    let div2_rect = Rect::from_xywh(div_x, d2_y, div_w, 1.0).unwrap();
+                    let mut d2_paint = Paint::default();
+                    d2_paint.set_color_rgba8(255, 255, 255, (30.0 * item_alpha * divider2_opacity) as u8);
+                    pixmap.fill_rect(div2_rect, &d2_paint, Transform::identity(), None);
+                }
+            }
+
+            // 1. Base resting tiles for all items
+            for (rect, _, _, is_menu, _, _is_active, _, entry_prog, press_scale) in &rendered_items {
+                if *entry_prog < 0.01 {
+                    continue;
+                }
+                let effective_alpha = item_alpha * entry_prog;
+                let y_offset = (1.0 - entry_prog) * 8.0;
+
+                // Center of the item
+                let cx = rect.left() + slide_x + rect.width() / 2.0;
+                let cy = rect.top() + y_offset + rect.height() / 2.0;
+
+                // Scaled dimensions according to mechanical keypress bounce
+                let w = rect.width() * *press_scale;
+                let h = rect.height() * *press_scale;
+                let x = cx - w / 2.0;
+                let y = cy - h / 2.0;
+                let r = (9.0f32 * *press_scale).max(2.0f32);
+
+                let mut pb = PathBuilder::new();
+                pb.move_to(x + r, y);
+                pb.line_to(x + w - r, y);
+                pb.quad_to(x + w, y, x + w, y + r);
+                pb.line_to(x + w, y + h - r);
+                pb.quad_to(x + w, y + h, x + w - r, y + h);
+                pb.line_to(x + r, y + h);
+                pb.quad_to(x, y + h, x, y + h - r);
+                pb.line_to(x, y + r);
+                pb.quad_to(x, y, x + r, y);
+                pb.close();
+
+                if let Some(card_p) = pb.finish() {
+                    let mut card_paint = Paint::default();
+                    card_paint.anti_alias = true;
+
+                    // Depth & mechanical depression factor
+                    let depth_factor = ((1.0f32 - *press_scale) / 0.18f32).clamp(0.0f32, 1.0f32);
+
+                    let fill_a = if *is_menu {
+                        16.0 + depth_factor * 30.0
+                    } else {
+                        10.0 + depth_factor * 35.0
+                    };
+                    card_paint.set_color_rgba8(255, 255, 255, (fill_a * effective_alpha) as u8);
+                    pixmap.fill_path(&card_p, &card_paint, FillRule::Winding, Transform::identity(), None);
+
+                    let mut b_paint = Paint::default();
+                    b_paint.anti_alias = true;
+                    let mut stroke = Stroke::default();
+
+                    if depth_factor > 0.05 {
+                        let ar = (palette.accent_primary.red() * 255.0) as u8;
+                        let ag = (palette.accent_primary.green() * 255.0) as u8;
+                        let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                        let stroke_a = ((20.0 + depth_factor * 160.0) * effective_alpha) as u8;
+                        b_paint.set_color_rgba8(ar, ag, ab, stroke_a);
+                        stroke.width = 1.0 + depth_factor * 0.6;
+                    } else {
+                        b_paint.set_color_rgba8(255, 255, 255, (20.0 * effective_alpha) as u8);
+                        stroke.width = 1.0;
+                    }
+                    pixmap.stroke_path(&card_p, &b_paint, &stroke, Transform::identity(), None);
+                }
+            }
+
+            // 2. FLUID STRETCHING ACTIVE APP HIGHLIGHT PILL
+            if active_pill_opacity > 0.01 {
+                let pill_alpha = item_alpha * active_pill_opacity;
+                let pill_x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0 + slide_x;
+                let pill_w = ITEM_SIZE;
+                let pill_h = active_pill_h;
+                let pill_y = active_pill_y - (pill_h - ITEM_SIZE) * 0.5;
+
+                let pill_cx = pill_x + pill_w / 2.0;
+                let pill_cy = pill_y + pill_h / 2.0;
+                let pw = pill_w * active_press_scale;
+                let ph = pill_h * active_press_scale;
+                let px = pill_cx - pw / 2.0;
+                let py = pill_cy - ph / 2.0;
+                let r = (9.0 * active_press_scale).max(2.0);
+
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+
+                // Soft ambient outer halo glow
+                let halo_expand = 2.0 * active_press_scale;
+                let hr = r + 1.5;
+                let mut halo_pb = PathBuilder::new();
+                halo_pb.move_to(px - halo_expand + hr, py - halo_expand);
+                halo_pb.line_to(px + pw + halo_expand - hr, py - halo_expand);
+                halo_pb.quad_to(px + pw + halo_expand, py - halo_expand, px + pw + halo_expand, py - halo_expand + hr);
+                halo_pb.line_to(px + pw + halo_expand, py + ph + halo_expand - hr);
+                halo_pb.quad_to(px + pw + halo_expand, py + ph + halo_expand, px + pw + halo_expand - hr, py + ph + halo_expand);
+                halo_pb.line_to(px - halo_expand + hr, py + ph + halo_expand);
+                halo_pb.quad_to(px - halo_expand, py + ph + halo_expand, px - halo_expand, py + ph + halo_expand - hr);
+                halo_pb.line_to(px - halo_expand, py - halo_expand + hr);
+                halo_pb.quad_to(px - halo_expand, py - halo_expand, px - halo_expand + hr, py - halo_expand);
+                halo_pb.close();
+
+                if let Some(halo_p) = halo_pb.finish() {
+                    let mut halo_paint = Paint::default();
+                    halo_paint.anti_alias = true;
+                    halo_paint.set_color_rgba8(ar, ag, ab, (40.0 * pill_alpha) as u8);
+                    pixmap.fill_path(&halo_p, &halo_paint, FillRule::Winding, Transform::identity(), None);
+                }
+
+                // Active glowing card body
+                let mut pill_pb = PathBuilder::new();
+                pill_pb.move_to(px + r, py);
+                pill_pb.line_to(px + pw - r, py);
+                pill_pb.quad_to(px + pw, py, px + pw, py + r);
+                pill_pb.line_to(px + pw, py + ph - r);
+                pill_pb.quad_to(px + pw, py + ph, px + pw - r, py + ph);
+                pill_pb.line_to(px + r, py + ph);
+                pill_pb.quad_to(px, py + ph, px, py + ph - r);
+                pill_pb.line_to(px, py + r);
+                pill_pb.quad_to(px, py, px + r, py);
+                pill_pb.close();
+
+                if let Some(pill_p) = pill_pb.finish() {
+                    let mut pill_paint = Paint::default();
+                    pill_paint.anti_alias = true;
+                    pill_paint.set_color_rgba8(255, 255, 255, (38.0 * pill_alpha) as u8);
+                    pixmap.fill_path(&pill_p, &pill_paint, FillRule::Winding, Transform::identity(), None);
+
+                    let mut border_paint = Paint::default();
+                    border_paint.anti_alias = true;
+                    border_paint.set_color_rgba8(ar, ag, ab, (220.0 * pill_alpha) as u8);
+                    let mut stroke = Stroke::default();
+                    stroke.width = 1.4;
+                    pixmap.stroke_path(&pill_p, &border_paint, &stroke, Transform::identity(), None);
+                }
+
+                // Fluid active vertical indicator bar on left edge
+                let bar_h = (ph - 14.0 * active_press_scale).max(4.0);
+                let bar_y = py + (ph - bar_h) / 2.0;
+                let bar_w = 2.5f32;
+                let bar_x = px - 3.0;
+                let br = 1.25f32;
+
+                let mut bar_pb = PathBuilder::new();
+                bar_pb.move_to(bar_x + br, bar_y);
+                bar_pb.line_to(bar_x + bar_w - br, bar_y);
+                bar_pb.quad_to(bar_x + bar_w, bar_y, bar_x + bar_w, bar_y + br);
+                bar_pb.line_to(bar_x + bar_w, bar_y + bar_h - br);
+                bar_pb.quad_to(bar_x + bar_w, bar_y + bar_h, bar_x + bar_w - br, bar_y + bar_h);
+                bar_pb.line_to(bar_x + br, bar_y + bar_h);
+                bar_pb.quad_to(bar_x, bar_y + bar_h, bar_x, bar_y + bar_h - br);
+                bar_pb.line_to(bar_x, bar_y + br);
+                bar_pb.quad_to(bar_x, bar_y, bar_x + br, bar_y);
+                bar_pb.close();
+
+                if let Some(bar_p) = bar_pb.finish() {
+                    let mut bar_paint = Paint::default();
+                    bar_paint.anti_alias = true;
+                    bar_paint.set_color_rgba8(ar, ag, ab, (255.0 * pill_alpha) as u8);
+                    pixmap.fill_path(&bar_p, &bar_paint, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+
+            // 3. FLUID CRAWLING HOVER PILL across items
+            if hover_pill_opacity > 0.01 {
+                let pill_alpha = item_alpha * hover_pill_opacity;
+                let pill_x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0 + slide_x;
+                let pill_w = ITEM_SIZE;
+                let pill_h = hover_pill_h;
+                let pill_y = hover_pill_y - (pill_h - ITEM_SIZE) * 0.5;
+
+                // Scale hover pill if hovered item is being pressed
+                let hovered_press_scale = self.hovered_item
+                    .and_then(|idx| self.items.get(idx))
+                    .and_then(|it| self.key_press_states.get(&it.id))
+                    .map(|s| s.scale)
+                    .unwrap_or(1.0);
+
+                let pill_cx = pill_x + pill_w / 2.0;
+                let pill_cy = pill_y + pill_h / 2.0;
+                let pw = pill_w * hovered_press_scale;
+                let ph = pill_h * hovered_press_scale;
+                let px = pill_cx - pw / 2.0;
+                let py = pill_cy - ph / 2.0;
+                let r = (9.0 * hovered_press_scale).max(2.0);
+
+                // Soft ambient outer halo glow
+                let halo_expand = 2.5 * hovered_press_scale;
+                let hr = r + 2.0;
+                let mut halo_pb = PathBuilder::new();
+                halo_pb.move_to(px - halo_expand + hr, py - halo_expand);
+                halo_pb.line_to(px + pw + halo_expand - hr, py - halo_expand);
+                halo_pb.quad_to(px + pw + halo_expand, py - halo_expand, px + pw + halo_expand, py - halo_expand + hr);
+                halo_pb.line_to(px + pw + halo_expand, py + ph + halo_expand - hr);
+                halo_pb.quad_to(px + pw + halo_expand, py + ph + halo_expand, px + pw + halo_expand - hr, py + ph + halo_expand);
+                halo_pb.line_to(px - halo_expand + hr, py + ph + halo_expand);
+                halo_pb.quad_to(px - halo_expand, py + ph + halo_expand, px - halo_expand, py + ph + halo_expand - hr);
+                halo_pb.line_to(px - halo_expand, py - halo_expand + hr);
+                halo_pb.quad_to(px - halo_expand, py - halo_expand, px - halo_expand + hr, py - halo_expand);
+                halo_pb.close();
+
+                if let Some(halo_p) = halo_pb.finish() {
+                    let mut halo_paint = Paint::default();
+                    halo_paint.anti_alias = true;
+                    let ar = (palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                    let halo_alpha = (45.0 * pill_alpha) as u8;
+                    halo_paint.set_color_rgba8(ar, ag, ab, halo_alpha);
+                    pixmap.fill_path(&halo_p, &halo_paint, FillRule::Winding, Transform::identity(), None);
+                }
+
+                // Frosted glass glowing pill body
+                let mut pill_pb = PathBuilder::new();
+                pill_pb.move_to(px + r, py);
+                pill_pb.line_to(px + pw - r, py);
+                pill_pb.quad_to(px + pw, py, px + pw, py + r);
+                pill_pb.line_to(px + pw, py + ph - r);
+                pill_pb.quad_to(px + pw, py + ph, px + pw - r, py + ph);
+                pill_pb.line_to(px + r, py + ph);
+                pill_pb.quad_to(px, py + ph, px, py + ph - r);
+                pill_pb.line_to(px, py + r);
+                pill_pb.quad_to(px, py, px + r, py);
+                pill_pb.close();
+
+                if let Some(pill_p) = pill_pb.finish() {
+                    let mut pill_paint = Paint::default();
+                    pill_paint.anti_alias = true;
+                    let fill_alpha = if hovered_press_scale < 0.95 { 58.0 } else { 38.0 };
+                    pill_paint.set_color_rgba8(255, 255, 255, (fill_alpha * pill_alpha) as u8);
+                    pixmap.fill_path(&pill_p, &pill_paint, FillRule::Winding, Transform::identity(), None);
+
+                    let mut border_paint = Paint::default();
+                    border_paint.anti_alias = true;
+                    let ar = (palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                    border_paint.set_color_rgba8(ar, ag, ab, (255.0 * pill_alpha) as u8);
+                    let mut stroke = Stroke::default();
+                    stroke.width = 1.6;
+                    pixmap.stroke_path(&pill_p, &border_paint, &stroke, Transform::identity(), None);
+                }
+            }
+
+            // 3. Draw active/running indicators and app icons on top
+            for (rect, _, icon, _, is_running, is_active, icon_highlighted, entry_prog, press_scale) in rendered_items {
+                if entry_prog < 0.01 {
+                    continue;
+                }
+                let effective_alpha = item_alpha * entry_prog;
+                let y_offset = (1.0 - entry_prog) * 8.0;
+
+                let cx = rect.left() + slide_x + rect.width() / 2.0;
+                let cy = rect.top() + y_offset + rect.height() / 2.0;
+
+                let w = rect.width() * press_scale;
+                let h = rect.height() * press_scale;
+                let _x = cx - w / 2.0;
+                let y = cy - h / 2.0;
+
+                // RUNNING TASKBAR INDICATORS (Pills for running apps: active is elongated glow, inactive is compact dot)
+                if is_running {
+                    let dot_w = (if is_active { 11.0 } else { 5.0 }) * press_scale;
+                    let dot_h = (if is_active { 2.6 } else { 2.4 }) * press_scale;
+                    let dot_r = dot_h / 2.0;
+                    let dot_y = y + h - (3.5 * press_scale).max(2.0);
+                    let dot_x = cx - dot_w / 2.0;
+
+                    let mut dot_pb = PathBuilder::new();
+                    dot_pb.move_to(dot_x + dot_r, dot_y);
+                    dot_pb.line_to(dot_x + dot_w - dot_r, dot_y);
+                    dot_pb.quad_to(dot_x + dot_w, dot_y, dot_x + dot_w, dot_y + dot_r);
+                    dot_pb.line_to(dot_x + dot_w, dot_y + dot_h - dot_r);
+                    dot_pb.quad_to(dot_x + dot_w, dot_y + dot_h, dot_x + dot_w - dot_r, dot_y + dot_h);
+                    dot_pb.line_to(dot_x + dot_r, dot_y + dot_h);
+                    dot_pb.quad_to(dot_x, dot_y + dot_h, dot_x, dot_y + dot_h - dot_r);
+                    dot_pb.line_to(dot_x, dot_y + dot_r);
+                    dot_pb.quad_to(dot_x, dot_y, dot_x + dot_r, dot_y);
+                    dot_pb.close();
+
+                    if let Some(dot_p) = dot_pb.finish() {
+                        let mut dot_paint = Paint::default();
+                        dot_paint.anti_alias = true;
+                        let ar = (palette.accent_primary.red() * 255.0) as u8;
+                        let ag = (palette.accent_primary.green() * 255.0) as u8;
+                        let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                        let alpha = if is_active { 255.0 } else { 190.0 };
+                        dot_paint.set_color_rgba8(ar, ag, ab, (alpha * effective_alpha) as u8);
+                        pixmap.fill_path(&dot_p, &dot_paint, FillRule::Winding, Transform::identity(), None);
+                    }
+                }
+
+                // Draw clean modern icon on top with mechanical scale transform
+                let cached = self.icon_cache.get(&icon).and_then(|opt| opt.as_ref());
+                Self::draw_app_icon(&mut pixmap, &icon, cached, cx, cy, icon_highlighted, effective_alpha, press_scale);
+            }
+
+            // 4. Render 2x7 Application Menu shelf if revealed/active
+            if self.app_menu.progress > 0.005 {
+                self.app_menu.render(
+                    &mut pixmap,
+                    TAB_WIDTH,
+                    tab_y,
+                    &palette,
+                    self.font_engine.as_ref(),
+                    item_alpha,
+                );
+            }
+        }
+
+        let layer = self.layer.as_ref().unwrap();
+
+        // Damage surface
+        layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
+
+        if self.animating || self.needs_redraw {
+            layer.wl_surface().frame(qh, FrameCallbackData(layer.wl_surface().clone()));
+            self.frame_pending = true;
+        } else {
+            self.frame_pending = false;
+        }
+
+        buffer.attach_to(layer.wl_surface()).expect("buffer attach");
+        layer.commit();
+    }
+
+    fn draw_app_icon(
+        pixmap: &mut PixmapMut,
+        icon: &str,
+        cached_pixmap: Option<&tiny_skia::Pixmap>,
+        cx: f32,
+        cy: f32,
+        highlighted: bool,
+        alpha: f32,
+        press_scale: f32,
+    ) {
+        let transform = if (press_scale - 1.0).abs() > 0.001 {
+            Transform::from_row(press_scale, 0.0, 0.0, press_scale, cx * (1.0 - press_scale), cy * (1.0 - press_scale))
+        } else {
+            Transform::identity()
+        };
+
+        if let Some(img) = cached_pixmap {
+            let half_w = img.width() as f32 / 2.0;
+            let half_h = img.height() as f32 / 2.0;
+            let x = (cx - half_w).round() as i32;
+            let y = (cy - half_h).round() as i32;
+            let mut paint = tiny_skia::PixmapPaint::default();
+            paint.opacity = alpha;
+            pixmap.draw_pixmap(
+                x,
+                y,
+                img.as_ref(),
+                &paint,
+                transform,
+                None,
+            );
+            return;
+        }
+
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        if highlighted {
+            paint.set_color_rgba8(255, 255, 255, (255.0 * alpha) as u8);
+        } else {
+            paint.set_color_rgba8(218, 226, 240, (220.0 * alpha) as u8);
+        }
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.8;
+
+        match icon {
+            "menu" => {
+                // Application Menu (3x3 grid launcher)
+                let size = 3.6;
+                let offset = 5.2;
+                for &dx in &[-offset, 0.0, offset] {
+                    for &dy in &[-offset, 0.0, offset] {
+                        let r = Rect::from_xywh(cx + dx - size / 2.0, cy + dy - size / 2.0, size, size).unwrap();
+                        pixmap.fill_rect(r, &paint, transform, None);
+                    }
+                }
+            }
+            "firefox" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 3.0, cy - 8.0);
+                pb.cubic_to(cx + 6.0, cy - 8.5, cx + 8.5, cy - 2.5, cx + 7.5, cy + 2.5);
+                pb.cubic_to(cx + 6.5, cy + 7.5, cx - 1.0, cy + 8.5, cx - 5.5, cy + 5.5);
+                pb.cubic_to(cx - 8.5, cy + 2.5, cx - 8.0, cy - 3.5, cx - 3.0, cy - 8.0);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let core = Rect::from_xywh(cx - 3.0, cy - 3.0, 6.0, 6.0).unwrap();
+                pixmap.fill_rect(core, &paint, transform, None);
+            }
+            "dolphin" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 7.5, cy - 4.5);
+                pb.line_to(cx - 3.0, cy - 4.5);
+                pb.line_to(cx - 1.5, cy - 6.5);
+                pb.line_to(cx + 7.5, cy - 6.5);
+                pb.line_to(cx + 7.5, cy + 5.5);
+                pb.line_to(cx - 7.5, cy + 5.5);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let line = Rect::from_xywh(cx - 5.5, cy, 11.0, 1.8).unwrap();
+                pixmap.fill_rect(line, &paint, transform, None);
+            }
+            "konsole" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 6.5, cy - 5.5);
+                pb.line_to(cx - 1.0, cy);
+                pb.line_to(cx - 6.5, cy + 5.5);
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let underscore = Rect::from_xywh(cx + 1.0, cy + 4.0, 6.0, 2.0).unwrap();
+                pixmap.fill_rect(underscore, &paint, transform, None);
+            }
+            "ferdium" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 7.0, cy - 4.0);
+                pb.cubic_to(cx - 7.0, cy - 7.0, cx + 7.0, cy - 7.0, cx + 7.0, cy - 4.0);
+                pb.cubic_to(cx + 7.0, cy + 3.0, cx - 1.0, cy + 5.0, cx - 3.5, cy + 5.0);
+                pb.line_to(cx - 7.0, cy + 7.5);
+                pb.line_to(cx - 5.5, cy + 3.5);
+                pb.cubic_to(cx - 7.0, cy + 1.5, cx - 7.0, cy - 1.0, cx - 7.0, cy - 4.0);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                for d in [-3.0, 1.0, 5.0] {
+                    let dot = Rect::from_xywh(cx - 3.0 + d * 0.8, cy - 1.0, 1.6, 1.6).unwrap();
+                    pixmap.fill_rect(dot, &paint, transform, None);
+                }
+            }
+            "heroic" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 6.5, cy - 6.5);
+                pb.line_to(cx + 6.5, cy - 6.5);
+                pb.line_to(cx + 6.5, cy + 1.0);
+                pb.cubic_to(cx + 6.5, cy + 5.5, cx, cy + 8.0, cx, cy + 8.0);
+                pb.cubic_to(cx, cy + 8.0, cx - 6.5, cy + 5.5, cx - 6.5, cy + 1.0);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let left_bar = Rect::from_xywh(cx - 3.5, cy - 3.0, 1.8, 6.0).unwrap();
+                let right_bar = Rect::from_xywh(cx + 1.8, cy - 3.0, 1.8, 6.0).unwrap();
+                let cross = Rect::from_xywh(cx - 3.5, cy - 0.6, 7.0, 1.5).unwrap();
+                pixmap.fill_rect(left_bar, &paint, transform, None);
+                pixmap.fill_rect(right_bar, &paint, transform, None);
+                pixmap.fill_rect(cross, &paint, transform, None);
+            }
+            "steam" => {
+                let mut pb = PathBuilder::new();
+                let r1 = 7.5;
+                pb.move_to(cx + r1, cy);
+                pb.cubic_to(cx + r1, cy + r1 * 0.552, cx + r1 * 0.552, cy + r1, cx, cy + r1);
+                pb.cubic_to(cx - r1 * 0.552, cy + r1, cx - r1, cy + r1 * 0.552, cx - r1, cy);
+                pb.cubic_to(cx - r1, cy - r1 * 0.552, cx - r1 * 0.552, cy - r1, cx, cy - r1);
+                pb.cubic_to(cx + r1 * 0.552, cy - r1, cx + r1, cy - r1 * 0.552, cx + r1, cy);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let mut arm = PathBuilder::new();
+                arm.move_to(cx - 3.5, cy - 2.5);
+                arm.line_to(cx + 4.0, cy + 4.0);
+                if let Some(ap) = arm.finish() {
+                    let mut arm_stroke = Stroke::default();
+                    arm_stroke.width = 3.0;
+                    pixmap.stroke_path(&ap, &paint, &arm_stroke, transform, None);
+                }
+                let hub = Rect::from_xywh(cx - 3.5, cy - 3.0, 3.0, 3.0).unwrap();
+                pixmap.fill_rect(hub, &paint, transform, None);
+            }
+            "settings" => {
+                let tracks = [cy - 4.5, cy, cy + 4.5];
+                let knobs = [cx - 2.5, cx + 3.0, cx - 1.0];
+                for (i, &y) in tracks.iter().enumerate() {
+                    let line = Rect::from_xywh(cx - 6.5, y - 0.6, 13.0, 1.2).unwrap();
+                    pixmap.fill_rect(line, &paint, transform, None);
+                    let knob = Rect::from_xywh(knobs[i] - 1.5, y - 2.2, 3.0, 4.4).unwrap();
+                    pixmap.fill_rect(knob, &paint, transform, None);
+                }
+            }
+            "discord" => {
+                let mut pb = PathBuilder::new();
+                pb.move_to(cx - 7.0, cy - 4.5);
+                pb.cubic_to(cx - 3.5, cy - 3.0, cx + 3.5, cy - 3.0, cx + 7.0, cy - 4.5);
+                pb.cubic_to(cx + 8.0, cy + 1.0, cx + 6.5, cy + 5.5, cx + 4.0, cy + 6.0);
+                pb.line_to(cx + 2.5, cy + 4.2);
+                pb.cubic_to(cx + 1.2, cy + 4.8, cx - 1.2, cy + 4.8, cx - 2.5, cy + 4.2);
+                pb.line_to(cx - 4.0, cy + 6.0);
+                pb.cubic_to(cx - 6.5, cy + 5.5, cx - 8.0, cy + 1.0, cx - 7.0, cy - 4.5);
+                pb.close();
+                if let Some(p) = pb.finish() {
+                    pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+                }
+                let eye_l = Rect::from_xywh(cx - 3.8, cy - 0.5, 1.8, 2.4).unwrap();
+                let eye_r = Rect::from_xywh(cx + 1.8, cy - 0.5, 1.8, 2.4).unwrap();
+                pixmap.fill_rect(eye_l, &paint, transform, None);
+                pixmap.fill_rect(eye_r, &paint, transform, None);
+            }
+            _ => {
+                draw_fallback_icon(pixmap, icon, cx, cy, highlighted, alpha, transform);
+            }
+        }
+    }
+}
+
+impl CompositorHandler for CurvedSidebar {
+    fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
+    fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
+    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+        self.frame_pending = false;
+        if self.animating {
+            self.step_animation(qh);
+        } else if self.needs_redraw {
+            self.needs_redraw = false;
+            self.draw(qh);
+        }
+    }
+    fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+    fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
+}
+
+impl OutputHandler for CurvedSidebar {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        println!("[SIDEBAR] New Wayland output event received");
+    }
+    fn update_output(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        self.ensure_on_primary_output(qh);
+    }
+    fn output_destroyed(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: wl_output::WlOutput) {
+        println!("[SIDEBAR] Wayland output destroyed event received");
+        self.current_output_name = None;
+        self.bound_to_primary = false;
+        self.ensure_on_primary_output(qh);
+    }
+}
+
+impl LayerShellHandler for CurvedSidebar {
+    fn closed(&mut self, _: &Connection, qh: &QueueHandle<Self>, layer: &LayerSurface) {
+        if self.layer.as_ref() == Some(layer) {
+            println!("[SIDEBAR] Layer surface closed by compositor, reattaching to primary display...");
+            self.layer = None;
+            self.current_output_name = None;
+            self.frame_pending = false;
+            self.ensure_on_primary_output(qh);
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        layer: &LayerSurface,
+        configure: LayerSurfaceConfigure,
+        _: u32,
+    ) {
+        if let Some(ref cur_layer) = self.layer {
+            if cur_layer != layer {
+                return;
+            }
+        } else {
+            return;
+        }
+
+        let w = NonZeroU32::new(configure.new_size.0).map_or(SURFACE_WIDTH, NonZeroU32::get);
+        let h = NonZeroU32::new(configure.new_size.1).map_or(1080, NonZeroU32::get);
+
+        self.width = w;
+        self.height = h;
+
+        self.configured = true;
+        self.frame_pending = false;
+        self.update_input_region();
+        self.draw(qh);
+    }
+}
+
+impl SeatHandler for CurvedSidebar {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_capability(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            let keyboard = self.seat_state.get_keyboard(qh, &seat, None).expect("Failed to get keyboard");
+            self.keyboard = Some(keyboard);
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            let pointer = self.seat_state.get_pointer(qh, &seat).expect("Failed to get pointer");
+            self.pointer = Some(pointer);
+        }
+    }
+    fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
+        if capability == Capability::Keyboard && self.keyboard.is_some() {
+            self.keyboard.take().unwrap().release();
+        }
+        if capability == Capability::Pointer && self.pointer.is_some() {
+            self.pointer.take().unwrap().release();
+        }
+    }
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl KeyboardHandler for CurvedSidebar {
+    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
+    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+        if event.keysym == Keysym::Escape {
+            println!("[SIDEBAR] Escape pressed, exiting...");
+            self.exit = true;
+        }
+    }
+    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
+    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+}
+
+impl PointerHandler for CurvedSidebar {
+    fn pointer_frame(
+        &mut self,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+        _pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        use PointerEventKind::*;
+
+        for event in events {
+            let layer = match self.layer.as_ref() {
+                Some(l) => l,
+                None => continue,
+            };
+            if &event.surface != layer.wl_surface() {
+                continue;
+            }
+
+            match event.kind {
+                Enter { .. } => {
+                    self.cursor_pos = Some(event.position);
+                    self.retract_at = None; // Cancel any pending retract delay
+
+                    let wp_changed = self.check_wallpaper();
+                    let win_changed = self.update_windows();
+
+                    if self.target_progress != 1.0 {
+                        self.target_progress = 1.0;
+                        self.request_animation_step(qh);
+                    } else {
+                        let hover_changed = self.update_hover();
+                        let need_anim = hover_changed
+                            || (self.hover_pill_y - self.hover_pill_target_y).abs() > 0.2
+                            || (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() > 0.01;
+
+                        if need_anim || wp_changed || win_changed {
+                            self.request_animation_step(qh);
+                        }
+                    }
+                }
+                Leave { .. } => {
+                    self.cursor_pos = None;
+                    self.hovered_item = None;
+                    self.pressed_item = None;
+                    self.app_menu.hovered_app = None;
+                    self.app_menu.pressed_app = None;
+                    self.menu_manually_closed = false;
+                    self.hover_pill_target_opacity = 0.0;
+                    self.app_menu.hover_pill_target_opacity = 0.0;
+                    for state in self.key_press_states.values_mut() {
+                        state.is_pointer_held = false;
+                        if state.frames_in_down >= 8 {
+                            state.phase = 2;
+                        }
+                    }
+
+                    // On pointer leaving sidebar area, close the games menu shelf
+                    self.app_menu.target_progress = 0.0;
+
+                    if self.target_progress == 1.0 || self.revealed_progress > 0.05 {
+                        // Set 2-second grace period before sliding back in
+                        self.retract_at = Some(Instant::now() + Duration::from_millis(RETRACT_DELAY_MS));
+                    }
+
+                    self.request_animation_step(qh);
+                }
+                Motion { .. } => {
+                    self.cursor_pos = Some(event.position);
+                    self.retract_at = None; // Cancel any pending retract delay
+
+                    if self.target_progress != 1.0 {
+                        self.target_progress = 1.0;
+                        self.request_animation_step(qh);
+                    } else {
+                        let win_changed = self.update_windows();
+                        let hover_changed = self.update_hover();
+                        let need_anim = hover_changed
+                            || (self.hover_pill_y - self.hover_pill_target_y).abs() > 0.2
+                            || (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() > 0.01
+                            || (self.hover_pill_h - ITEM_SIZE).abs() > 0.2
+                            || (self.app_menu.hover_pill_x - self.app_menu.hover_pill_target_x).abs() > 0.2
+                            || (self.app_menu.hover_pill_y - self.app_menu.hover_pill_target_y).abs() > 0.2
+                            || (self.app_menu.hover_pill_opacity - self.app_menu.hover_pill_target_opacity).abs() > 0.01
+                            || !self.key_press_states.is_empty();
+
+                        if need_anim {
+                            self.request_animation_step(qh);
+                        } else if win_changed && !self.animating {
+                            if !self.frame_pending {
+                                self.draw(qh);
+                            } else {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                Press { button, .. } => {
+                    if button == 0x110 {
+                        // 1. Check if an app in the 2x7 Application Menu was clicked
+                        if let Some(app_idx) = self.app_menu.hovered_app {
+                            if let Some(app) = self.app_menu.apps.get(app_idx).cloned() {
+                                println!("[SIDEBAR] Launching menu app: {} ({:?})", app.name, app.exec);
+                                self.app_menu.pressed_app = None;
+                                launch_app(&app.exec);
+                                self.app_menu.target_progress = 0.0;
+                                self.app_menu.hover_pill_target_opacity = 0.0;
+                                self.target_progress = 0.0; // Immediately retract sidebar into bezel
+                                self.cursor_pos = None;
+                                self.hovered_item = None;
+                                self.app_menu.hovered_app = None;
+                                self.retract_at = None;
+                                self.menu_retract_at = None;
+                                self.menu_manually_closed = false;
+                                self.request_animation_step(qh);
+                                return;
+                            }
+                        }
+
+                        // 2. Left click on dock item
+                        self.pressed_item = self.hovered_item;
+                        if let Some(idx) = self.pressed_item {
+                            let item = self.items[idx].clone();
+                            let item_id = item.id.clone();
+
+                            // Start keypress downward stroke with tactile compression spring
+                            self.key_press_states.insert(
+                                item_id.clone(),
+                                KeyPressState {
+                                    scale: 1.0,
+                                    velocity: -0.028,
+                                    phase: 1, // downstroke
+                                    is_pointer_held: true,
+                                    frames_in_down: 0,
+                                },
+                            );
+
+                            if item.is_menu {
+                                if self.app_menu.target_progress > 0.0 {
+                                    self.app_menu.target_progress = 0.0;
+                                    self.menu_manually_closed = true;
+                                } else {
+                                    self.app_menu.target_progress = 1.0;
+                                    self.menu_manually_closed = false;
+                                }
+                            } else if !item.windows.is_empty() {
+                                if item.windows.len() == 1 {
+                                    let wid = item.windows[0].wid.clone();
+                                    if item.is_active {
+                                        println!("[SIDEBAR] Minimizing active window: {wid}");
+                                        self.minimize_window_for_item(&item_id, &wid);
+                                        let mut cmd = std::process::Command::new("kdotool");
+                                        cmd.args(["windowminimize", &wid]);
+                                        spawn_detached(cmd);
+                                    } else {
+                                        println!("[SIDEBAR] Activating single window: {wid}");
+                                        self.activate_window_for_item(&item_id, &wid);
+                                        let mut cmd = std::process::Command::new("kdotool");
+                                        cmd.args(["windowactivate", &wid]);
+                                        spawn_detached(cmd);
+                                    }
+                                } else {
+                                    // Multiple windows: CYCLE through them on every click!
+                                    let curr_pos = item.windows.iter().position(|w| w.active);
+                                    let next_idx = if item.is_active {
+                                        if let Some(pos) = curr_pos {
+                                            (pos + 1) % item.windows.len()
+                                        } else {
+                                            0
+                                        }
+                                    } else {
+                                        // App is not active: bring up last focused window, or next in cycle
+                                        if let Some(pos) = curr_pos {
+                                            pos
+                                        } else if let Some(last_wid) = self.last_focused_wids.get(&item_id) {
+                                            item.windows.iter().position(|w| &w.wid == last_wid).unwrap_or(0)
+                                        } else {
+                                            0
+                                        }
+                                    };
+
+                                    let target_wid = item.windows[next_idx].wid.clone();
+                                    println!(
+                                        "[SIDEBAR] Cycling app '{}' to window {}/{} ({})",
+                                        item.name,
+                                        next_idx + 1,
+                                        item.windows.len(),
+                                        target_wid
+                                    );
+
+                                    // Immediately update internal state so fast repeated clicks switch immediately!
+                                    self.activate_window_for_item(&item_id, &target_wid);
+
+                                    let mut cmd = std::process::Command::new("kdotool");
+                                    cmd.args(["windowactivate", &target_wid]);
+                                    spawn_detached(cmd);
+                                }
+                            } else {
+                                // Launch app
+                                launch_app(&item.command);
+                            }
+
+                            self.request_animation_step(qh);
+                        }
+                    } else if button == 0x112 {
+                        // Middle click: close active window if running
+                        if let Some(idx) = self.hovered_item {
+                            let item = self.items[idx].clone();
+                            let item_id = item.id.clone();
+                            self.key_press_states.insert(
+                                item_id,
+                                KeyPressState {
+                                    scale: 1.0,
+                                    velocity: -0.028,
+                                    phase: 1,
+                                    is_pointer_held: false,
+                                    frames_in_down: 0,
+                                },
+                            );
+
+                            if !item.is_menu && !item.windows.is_empty() {
+                                let target = item.windows.iter().find(|w| w.active).unwrap_or(&item.windows[0]);
+                                println!("[SIDEBAR] Middle click: closing window {}", target.wid);
+                                let mut cmd = std::process::Command::new("kdotool");
+                                cmd.args(["windowclose", &target.wid]);
+                                spawn_detached(cmd);
+                            }
+
+                            self.request_animation_step(qh);
+                        }
+                    }
+                }
+                Release { button, .. } => {
+                    if button == 0x110 {
+                        self.pressed_item = None;
+                        self.app_menu.pressed_app = None;
+                        for state in self.key_press_states.values_mut() {
+                            state.is_pointer_held = false;
+                            if state.frames_in_down >= 8 {
+                                state.phase = 2; // Trigger upstroke bounce!
+                            }
+                        }
+                        if !self.key_press_states.is_empty() {
+                            self.request_animation_step(qh);
+                        } else if !self.animating {
+                            if !self.frame_pending {
+                                self.draw(qh);
+                            } else {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl ShmHandler for CurvedSidebar {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+delegate_registry!(CurvedSidebar);
+
+impl ProvidesRegistryState for CurvedSidebar {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+smithay_client_toolkit::delegate_dispatch2!(CurvedSidebar);
+
+fn main() {
+    println!("[SIDEBAR] Initializing Native Rust Application Menu & Taskbar...");
+
+    let conn = Connection::connect_to_env().expect("Failed to connect to Wayland compositor");
+    let (globals, mut event_queue) = registry_queue_init(&conn).expect("Registry init failed");
+    let qh = event_queue.handle();
+
+    let compositor_state = CompositorState::bind(&globals, &qh).expect("wl_compositor is not available");
+    let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 is not available");
+    let shm = Shm::bind(&globals, &qh).expect("wl_shm is not available");
+
+    let current_wallpaper = get_kde_wallpaper();
+    let palette = if let Some(ref wp) = current_wallpaper {
+        println!("[SIDEBAR] Active wallpaper: {}", wp.display());
+        extract_wallpaper_palette(wp)
+    } else {
+        NeobrutalistPalette::default()
+    };
+
+    let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("Failed to create SHM pool");
+
+    // Spawn background worker to track running KWin windows with zero UI lag
+    let (window_tx, window_rx) = channel::<Vec<RawWindow>>();
+    std::thread::spawn(move || {
+        let script_path = "/home/coes/Projects/curved-sidebar/scripts/get_windows.js";
+        loop {
+            match std::process::Command::new("kdotool")
+                .args(["kwinscript", "--file", script_path])
+                .output()
+            {
+                Ok(output) => {
+                    if output.status.success() {
+                        match serde_json::from_slice::<Vec<RawWindow>>(&output.stdout) {
+                            Ok(wins) => {
+                                let _ = window_tx.send(wins);
+                            }
+                            Err(e) => {
+                                eprintln!("[TASKBAR] JSON parse error: {e}, stdout: {}", String::from_utf8_lossy(&output.stdout));
+                            }
+                        }
+                    } else {
+                        eprintln!("[TASKBAR] kdotool command failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+                    }
+                }
+                Err(e) => {
+                    eprintln!("[TASKBAR] kdotool spawn error: {e}");
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    });
+
+    // Pinned Application items with Application Menu at top
+    let pinned_items = vec![
+        DockItem::new_pinned("app_menu", "Application Menu", "menu", &[], &[], true),
+        DockItem::new_pinned("firefox", "Firefox", "firefox", &["firefox"], &["firefox", "org.mozilla.firefox"], false),
+        DockItem::new_pinned("dolphin", "Dolphin", "dolphin", &["dolphin"], &["dolphin", "org.kde.dolphin"], false),
+        DockItem::new_pinned("konsole", "Konsole", "konsole", &["konsole"], &["konsole", "org.kde.konsole"], false),
+        DockItem::new_pinned("ferdium", "Ferdium", "ferdium", &["flatpak", "run", "org.ferdium.Ferdium"], &["ferdium", "org.ferdium.Ferdium"], false),
+        DockItem::new_pinned("heroic", "Heroic Games", "heroic", &["heroic"], &["heroic", "heroicgameslauncher"], false),
+        DockItem::new_pinned("steam", "Steam", "steam", &["steam"], &["steam", "steamwebhelper"], false),
+        DockItem::new_pinned("settings", "System Settings", "settings", &["systemsettings"], &["systemsettings", "org.kde.systemsettings"], false),
+        DockItem::new_pinned("discord", "Discord", "discord", &["discord"], &["discord", "webcord", "vesktop"], false),
+    ];
+
+    let items = pinned_items.clone();
+    let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;
+
+    let mut sidebar = CurvedSidebar {
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        compositor_state,
+        layer_shell,
+        shm,
+        exit: false,
+        configured: false,
+        pool,
+        width: SURFACE_WIDTH,
+        height: 1080,
+        layer: None,
+        current_output_name: None,
+        last_output_check: Instant::now(),
+        last_kwin_mtime: std::env::var_os("HOME").and_then(|home| {
+            std::fs::metadata(PathBuf::from(home).join(".config/kwinoutputconfig.json"))
+                .and_then(|m| m.modified())
+                .ok()
+        }),
+        bound_to_primary: false,
+        keyboard: None,
+        pointer: None,
+        palette,
+        current_wallpaper,
+        last_wallpaper_check: Instant::now(),
+        last_wallpaper_mtime: None,
+        revealed_progress: 0.0,
+        revealed_velocity: 0.0,
+        target_progress: 0.0,
+        retract_at: None,
+        animating: false,
+        frame_pending: false,
+        needs_redraw: false,
+        last_frame_instant: Instant::now(),
+        current_tab_height: initial_tab_height,
+        target_tab_height: initial_tab_height,
+        tab_height_velocity: 0.0,
+        divider2_opacity: 0.0,
+        window_rx,
+        cursor_pos: None,
+        hovered_item: None,
+        pressed_item: None,
+        key_press_states: HashMap::new(),
+        last_focused_wids: HashMap::new(),
+        pinned_items,
+        unpinned_items: vec![],
+        items,
+        icon_cache: HashMap::new(),
+        hover_pill_y: 0.0,
+        hover_pill_target_y: 0.0,
+        hover_pill_h: ITEM_SIZE,
+        hover_pill_opacity: 0.0,
+        hover_pill_target_opacity: 0.0,
+        active_pill_y: 0.0,
+        active_pill_target_y: 0.0,
+        active_pill_h: ITEM_SIZE,
+        active_pill_opacity: 0.0,
+        active_pill_target_opacity: 0.0,
+        app_menu: app_menu::AppMenuState::new(),
+        font_engine: app_menu::FontEngine::load(),
+        menu_retract_at: None,
+        menu_manually_closed: false,
+    };
+
+    // Pre-cache icons for menu apps
+    sidebar.app_menu.ensure_icons_cached(|icon| load_app_pixmap(icon));
+
+    // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
+    event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
+    event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
+
+    // Bind curved-sidebar to the primary monitor
+    sidebar.ensure_on_primary_output(&qh);
+
+    // Synchronize initial window state & active app highlight
+    sidebar.update_windows();
+    sidebar.update_active_highlight();
+
+    println!("[SIDEBAR] Ready with Application Menu and Taskbar window management! Hover left bezel to test.");
+
+    while !sidebar.exit {
+        let dispatched = event_queue.dispatch_pending(&mut sidebar).expect("dispatch error");
+
+        let retract_changed = sidebar.check_retract(&qh);
+        let win_changed = sidebar.update_windows();
+        let wp_changed = sidebar.check_wallpaper();
+        let output_changed = sidebar.check_display_config(&qh);
+
+        if sidebar.animating {
+            if !sidebar.frame_pending {
+                sidebar.step_animation(&qh);
+            }
+        } else if !sidebar.frame_pending && (win_changed || wp_changed || retract_changed || output_changed || sidebar.needs_redraw) {
+            sidebar.needs_redraw = false;
+            sidebar.draw(&qh);
+        }
+
+        let _ = conn.flush();
+
+        let timeout = if sidebar.animating {
+            16
+        } else if let Some(deadline) = sidebar.retract_at {
+            let now = Instant::now();
+            if now >= deadline {
+                0
+            } else {
+                let remaining = deadline.duration_since(now).as_millis() as i32;
+                remaining.clamp(1, 250)
+            }
+        } else if let Some(deadline) = sidebar.menu_retract_at {
+            let now = Instant::now();
+            if now >= deadline {
+                0
+            } else {
+                let remaining = deadline.duration_since(now).as_millis() as i32;
+                remaining.clamp(1, 250)
+            }
+        } else {
+            250
+        };
+
+        if let Some(guard) = conn.prepare_read() {
+            let fd = conn.as_fd().as_raw_fd();
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let ret = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            if ret > 0 {
+                let _ = guard.read();
+            }
+        } else if dispatched == 0 {
+            // Safety: if prepare_read is None and nothing was dispatched, sleep 1ms to prevent busy-spinning
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    println!("[SIDEBAR] Exited cleanly.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_icon_resolution() {
+        for app in ["org.kde.kcalc", "org.kde.kate", "vlc", "mpv"] {
+            let p = find_app_icon_path(app);
+            println!("{app} icon path: {:?}", p);
+            assert!(p.is_some(), "{app} icon path should be found");
+            let pixmap = load_app_pixmap(app);
+            assert!(pixmap.is_some(), "{app} pixmap should be rendered");
+            let px = pixmap.unwrap();
+            assert_eq!(px.width(), 28);
+            assert_eq!(px.height(), 28);
+        }
+        let heroic_test = "/home/coes/.config/heroic/icons/f8b6cc851ab34f5f9f07654426dc2429.jpg";
+        if std::path::Path::new(heroic_test).exists() {
+            let px = load_app_pixmap(heroic_test);
+            assert!(px.is_some(), "Heroic icon should load");
+        }
+    }
+
+    #[test]
+    fn test_transform_scale() {
+        let s = 0.85f32;
+        let cx = 26.0f32;
+        let cy = 26.0f32;
+        let t = Transform::from_row(s, 0.0, 0.0, s, cx * (1.0 - s), cy * (1.0 - s));
+        let mut pm = tiny_skia::Pixmap::new(52, 52).unwrap();
+        let rect = Rect::from_xywh(10.0, 10.0, 32.0, 32.0).unwrap();
+        let paint = Paint::default();
+        pm.fill_rect(rect, &paint, t, None);
+    }
+
+    #[test]
+    fn test_key_bounce_physics() {
+        let mut scale = 1.0f32;
+        let mut velocity = -0.028f32; // initial tap impulse
+        let mut phase = 1; // 1 = downstroke, 2 = upstroke bounce
+        let mut frames_in_down = 0;
+        let is_pointer_held = false;
+        let mut settled = false;
+
+        println!("--- Simulating Key Click Bounce ---");
+        for frame in 0..60 {
+            let target = if phase == 1 { 0.80 } else { 1.0 };
+            let stiffness = if phase == 1 { 0.09 } else { 0.08 };
+            let damping = if phase == 1 { 0.76 } else { 0.80 };
+
+            let displacement = target - scale;
+            velocity = (velocity + displacement * stiffness) * damping;
+            scale += velocity;
+
+            frames_in_down += 1;
+
+            if phase == 1 {
+                if (scale <= 0.82 && !is_pointer_held && frames_in_down >= 8)
+                    || (!is_pointer_held && frames_in_down >= 12)
+                {
+                    phase = 2;
+                }
+            } else if phase == 2 {
+                if (scale - 1.0).abs() < 0.004 && velocity.abs() < 0.003 && frames_in_down > 15 {
+                    println!("Settled at frame {frame} (frames_in_down = {frames_in_down})!");
+                    settled = true;
+                    break;
+                }
+            }
+
+            println!("Frame {frame:2}: scale = {scale:.4}, vel = {velocity:.4}, phase = {phase}, frames_in_down = {frames_in_down}");
+        }
+
+        assert!(settled, "Key bounce physics should settle within 60 frames");
+    }
+
+    #[test]
+    fn test_primary_output_detection() {
+        let primary = get_primary_output_name(None);
+        println!("Detected primary output: {:?}", primary);
+        assert!(primary.is_some());
+        assert_eq!(primary.as_deref(), Some("HDMI-A-1"));
+    }
+
+    #[test]
+    fn test_parse_kwin_primary_output() {
+        let sample_kwin_json = r#"[
+            {
+                "data": [
+                    { "connectorName": "eDP-1" },
+                    { "connectorName": "HDMI-A-1" }
+                ],
+                "name": "outputs"
+            },
+            {
+                "data": [
+                    {
+                        "lidClosed": false,
+                        "outputs": [
+                            {
+                                "enabled": true,
+                                "outputIndex": 0,
+                                "position": { "x": 1920, "y": 0 },
+                                "priority": 2
+                            },
+                            {
+                                "enabled": true,
+                                "outputIndex": 1,
+                                "position": { "x": 0, "y": 0 },
+                                "priority": 1
+                            }
+                        ]
+                    },
+                    {
+                        "lidClosed": false,
+                        "outputs": [
+                            {
+                                "enabled": true,
+                                "outputIndex": 0,
+                                "position": { "x": 0, "y": 0 },
+                                "priority": 1
+                            }
+                        ]
+                    }
+                ],
+                "name": "setups"
+            }
+        ]"#;
+
+        // Dual monitor setup: HDMI-A-1 is priority 1
+        let dual = vec!["eDP-1".to_string(), "HDMI-A-1".to_string()];
+        let res = parse_kwin_primary_output(sample_kwin_json, Some(&dual));
+        assert_eq!(res.as_deref(), Some("HDMI-A-1"));
+
+        // Single monitor setup (laptop only)
+        let single = vec!["eDP-1".to_string()];
+        let res_single = parse_kwin_primary_output(sample_kwin_json, Some(&single));
+        assert_eq!(res_single.as_deref(), Some("eDP-1"));
+    }
+
+    #[test]
+    fn test_window_cycling_logic() {
+        let windows = vec!["w0", "w1", "w2"];
+        let mut curr_active: Option<usize> = None;
+        let mut is_active = false;
+
+        let mut cycle_sequence = Vec::new();
+
+        for _ in 0..4 {
+            let next_idx = if is_active {
+                curr_active.map(|pos| (pos + 1) % windows.len()).unwrap_or(0)
+            } else {
+                curr_active.unwrap_or(0)
+            };
+            cycle_sequence.push(windows[next_idx]);
+            curr_active = Some(next_idx);
+            is_active = true;
+        }
+
+        assert_eq!(cycle_sequence, vec!["w0", "w1", "w2", "w0"]);
+    }
+}
