@@ -1,5 +1,5 @@
-// mod app_menu; (preserved for recreation with new tweaks)
 mod theme;
+mod widgets;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -345,10 +345,15 @@ struct CurvedSidebar {
     active_pill_h: f32,
     active_pill_opacity: f32,
     active_pill_target_opacity: f32,
+
+    // Widgets drawer
+    widgets: widgets::WidgetsDrawer,
+    font_engine: Option<widgets::FontEngine>,
+    widgets_retract_at: Option<Instant>,
 }
 
 const TAB_WIDTH: f32 = 52.0;
-const SURFACE_WIDTH: u32 = 60;
+const SURFACE_WIDTH: u32 = 340;
 const HANDLE_WIDTH: f32 = 5.0;
 const HANDLE_HEIGHT: f32 = 34.0;
 const TRIGGER_HIT_WIDTH: f32 = 6.0;
@@ -358,7 +363,7 @@ const ITEM_GAP: f32 = 6.0;
 const BORDER_WIDTH: f32 = 1.8;
 const RETRACT_DELAY_MS: u64 = 2000;
 
-fn spawn_detached(mut cmd: std::process::Command) {
+pub fn spawn_detached(mut cmd: std::process::Command) {
     match cmd.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
@@ -665,7 +670,35 @@ impl CurvedSidebar {
             self.hover_pill_target_opacity = 0.0;
         }
 
-        old_hover != self.hovered_item
+        let (tab_y, _, _) = self.compute_layout();
+        let widgets_hover_changed = self.widgets.update_hover(TAB_WIDTH, tab_y, self.cursor_pos);
+
+        // Detect if cursor is inside widgets drawer or traversing the seam between dock & drawer
+        let in_widgets_area = if let Some((cx, cy)) = self.cursor_pos {
+            let cx = cx as f32;
+            let cy = cy as f32;
+            let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y);
+            // Include seamless horizontal bridge from dock edge across into drawer
+            (cx >= TAB_WIDTH - 4.0 && cx <= bounds.right() + 4.0)
+                && (cy >= bounds.top() - 6.0 && cy <= bounds.bottom() + 6.0)
+        } else {
+            false
+        };
+
+        if self.hovered_item == Some(0) || in_widgets_area {
+            if self.widgets.target_progress != 1.0 {
+                self.widgets.target_progress = 1.0;
+            }
+            self.widgets_retract_at = None;
+            self.retract_at = None; // Keep dock open while interacting with widgets
+        } else if self.widgets.target_progress > 0.0 {
+            // Cursor has left item 0 and drawer area: schedule smooth slide-back
+            if self.widgets_retract_at.is_none() {
+                self.widgets_retract_at = Some(Instant::now() + Duration::from_millis(300));
+            }
+        }
+
+        old_hover != self.hovered_item || widgets_hover_changed
     }
 
     fn step_hover_animation(&mut self) -> bool {
@@ -1070,6 +1103,15 @@ impl CurvedSidebar {
                 let total_h = (tab_height + FILLET_SIZE * 2.0) as i32;
                 let active_w = (TAB_WIDTH + 6.0) as i32;
                 region.add(0, start_y, active_w, total_h);
+
+                // If widgets drawer is showing or opening, include drawer hit area
+                if self.widgets.progress > 0.01 || self.widgets.target_progress > 0.0 {
+                    let dw_x = (TAB_WIDTH + 2.0) as i32;
+                    let dw_y = tab_y.max(0.0) as i32;
+                    let dw_w = (widgets::DRAWER_WIDTH + 14.0) as i32;
+                    let dw_h = widgets::DRAWER_HEIGHT as i32;
+                    region.add(dw_x, dw_y, dw_w, dw_h);
+                }
             }
             if let Some(ref layer) = self.layer {
                 layer.wl_surface().set_input_region(Some(region.wl_region()));
@@ -1078,18 +1120,32 @@ impl CurvedSidebar {
     }
 
     pub fn check_retract(&mut self, qh: &QueueHandle<Self>) -> bool {
+        let mut changed = false;
+
+        if let Some(deadline) = self.widgets_retract_at {
+            if Instant::now() >= deadline {
+                self.widgets_retract_at = None;
+                if self.widgets.target_progress != 0.0 {
+                    self.widgets.target_progress = 0.0;
+                    self.request_animation_step(qh);
+                    changed = true;
+                }
+            }
+        }
+
         if let Some(deadline) = self.retract_at {
             if Instant::now() >= deadline {
                 self.retract_at = None;
                 if self.target_progress != 0.0 {
                     self.target_progress = 0.0;
+                    self.widgets.target_progress = 0.0;
                     self.request_animation_step(qh);
-                    return true;
+                    changed = true;
                 }
             }
         }
 
-        false
+        changed
     }
 
     pub fn check_wallpaper(&mut self) -> bool {
@@ -1298,13 +1354,17 @@ impl CurvedSidebar {
         // 7. Active app highlight fluid stretch transition
         let active_animating = self.step_active_highlight_animation();
 
+        // 8. Widgets drawer slide animation
+        let widgets_animating = self.widgets.step_animation();
+
         self.animating = reveal_animating
             || hover_animating
             || height_animating
             || fade_animating
             || div2_animating
             || key_animating
-            || active_animating;
+            || active_animating
+            || widgets_animating;
 
         self.update_hover();
         self.update_input_region();
@@ -1791,6 +1851,19 @@ impl CurvedSidebar {
             }
         }
 
+        // 4. Render Widgets Drawer if active
+        if self.widgets.progress > 0.005 || self.widgets.target_progress > 0.0 {
+            let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
+            self.widgets.render(
+                &mut pixmap,
+                TAB_WIDTH,
+                tab_y,
+                &palette,
+                self.font_engine.as_ref(),
+                item_alpha,
+            );
+        }
+
         let layer = self.layer.as_ref().unwrap();
 
         // Damage surface
@@ -1853,6 +1926,17 @@ impl CurvedSidebar {
         stroke.width = 1.8;
 
         match icon {
+            "widgets" | "dashboard" => {
+                // Modern Dashboard Widgets icon (2x2 layout with varying tile proportions)
+                let r1 = Rect::from_xywh(cx - 7.5, cy - 7.5, 6.5, 6.5).unwrap();
+                let r2 = Rect::from_xywh(cx + 1.0, cy - 7.5, 6.5, 4.5).unwrap();
+                let r3 = Rect::from_xywh(cx - 7.5, cy + 1.0, 6.5, 6.5).unwrap();
+                let r4 = Rect::from_xywh(cx + 1.0, cy - 1.0, 6.5, 8.5).unwrap();
+                pixmap.fill_rect(r1, &paint, transform, None);
+                pixmap.fill_rect(r2, &paint, transform, None);
+                pixmap.fill_rect(r3, &paint, transform, None);
+                pixmap.fill_rect(r4, &paint, transform, None);
+            }
             "menu" => {
                 // Application Menu (3x3 grid launcher)
                 let size = 3.6;
@@ -2156,6 +2240,7 @@ impl PointerHandler for CurvedSidebar {
                     self.hovered_item = None;
                     self.pressed_item = None;
                     self.hover_pill_target_opacity = 0.0;
+                    self.widgets.hovered_action = None;
                     for state in self.key_press_states.values_mut() {
                         state.is_pointer_held = false;
                         if state.frames_in_down >= 8 {
@@ -2166,6 +2251,9 @@ impl PointerHandler for CurvedSidebar {
                     if self.target_progress == 1.0 || self.revealed_progress > 0.05 {
                         // Set 2-second grace period before sliding back in
                         self.retract_at = Some(Instant::now() + Duration::from_millis(RETRACT_DELAY_MS));
+                    }
+                    if self.widgets.target_progress == 1.0 || self.widgets.progress > 0.05 {
+                        self.widgets_retract_at = Some(Instant::now() + Duration::from_millis(350));
                     }
 
                     self.request_animation_step(qh);
@@ -2184,6 +2272,7 @@ impl PointerHandler for CurvedSidebar {
                             || (self.hover_pill_y - self.hover_pill_target_y).abs() > 0.2
                             || (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() > 0.01
                             || (self.hover_pill_h - ITEM_SIZE).abs() > 0.2
+                            || (self.widgets.target_progress - self.widgets.progress).abs() > 0.01
                             || !self.key_press_states.is_empty();
 
                         if need_anim {
@@ -2199,6 +2288,13 @@ impl PointerHandler for CurvedSidebar {
                 }
                 Press { button, .. } => {
                     if button == 0x110 {
+                        // Check if a widget button or slider was clicked
+                        if let Some(action) = self.widgets.hovered_action {
+                            self.widgets.handle_click(action);
+                            self.request_animation_step(qh);
+                            return;
+                        }
+
                         // Left click on dock item
                         self.pressed_item = self.hovered_item;
                         if let Some(idx) = self.pressed_item {
@@ -2218,10 +2314,14 @@ impl PointerHandler for CurvedSidebar {
                             );
 
                             if item.is_menu {
-                                println!("[SIDEBAR] Toggling KDE Application Launcher Menu...");
-                                let mut cmd = std::process::Command::new("qdbus6");
-                                cmd.args(["org.kde.plasmashell", "/PlasmaShell", "org.kde.PlasmaShell.activateLauncherMenu"]);
-                                spawn_detached(cmd);
+                                println!("[SIDEBAR] Toggling Widgets Drawer...");
+                                if self.widgets.target_progress > 0.5 {
+                                    self.widgets.target_progress = 0.0;
+                                } else {
+                                    self.widgets.target_progress = 1.0;
+                                    self.widgets_retract_at = None;
+                                }
+                                self.request_animation_step(qh);
                             } else if !item.windows.is_empty() {
                                 if item.windows.len() == 1 {
                                     let wid = item.windows[0].wid.clone();
@@ -2406,7 +2506,7 @@ fn main() {
 
     // Pinned Application items with Application Menu at top
     let pinned_items = vec![
-        DockItem::new_pinned("app_menu", "Application Menu", "menu", &[], &[], true),
+        DockItem::new_pinned("widgets", "Dashboard Widgets", "widgets", &[], &[], true),
         DockItem::new_pinned("firefox", "Firefox", "firefox", &["firefox"], &["firefox", "org.mozilla.firefox"], false),
         DockItem::new_pinned("dolphin", "Dolphin", "dolphin", &["dolphin"], &["dolphin", "org.kde.dolphin"], false),
         DockItem::new_pinned("konsole", "Konsole", "konsole", &["konsole"], &["konsole", "org.kde.konsole"], false),
@@ -2479,6 +2579,9 @@ fn main() {
         active_pill_h: ITEM_SIZE,
         active_pill_opacity: 0.0,
         active_pill_target_opacity: 0.0,
+        widgets: widgets::WidgetsDrawer::new(),
+        font_engine: widgets::FontEngine::load(),
+        widgets_retract_at: None,
     };
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
@@ -2492,7 +2595,7 @@ fn main() {
     sidebar.update_windows();
     sidebar.update_active_highlight();
 
-    println!("[SIDEBAR] Ready with Application Menu and Taskbar window management! Hover left bezel to test.");
+    println!("[SIDEBAR] Ready with Application Menu, Taskbar and Widgets! Hover left bezel to test.");
 
     while !sidebar.exit {
         let dispatched = event_queue.dispatch_pending(&mut sidebar).expect("dispatch error");
@@ -2501,6 +2604,14 @@ fn main() {
         let win_changed = sidebar.update_windows();
         let wp_changed = sidebar.check_wallpaper();
         let output_changed = sidebar.check_display_config(&qh);
+
+        if sidebar.widgets.progress > 0.05 && !sidebar.animating {
+            // Periodic update when widgets drawer is open (clock, system stats, media player)
+            if sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000 {
+                sidebar.widgets.last_periodic_draw = Instant::now();
+                sidebar.needs_redraw = true;
+            }
+        }
 
         if sidebar.animating {
             if !sidebar.frame_pending {
@@ -2515,16 +2626,26 @@ fn main() {
 
         let timeout = if sidebar.animating {
             16
-        } else if let Some(deadline) = sidebar.retract_at {
-            let now = Instant::now();
-            if now >= deadline {
-                0
-            } else {
-                let remaining = deadline.duration_since(now).as_millis() as i32;
-                remaining.clamp(1, 250)
-            }
         } else {
-            250
+            let mut min_t = 250;
+            let now = Instant::now();
+            if let Some(deadline) = sidebar.retract_at {
+                if now >= deadline {
+                    min_t = 0;
+                } else {
+                    let remaining = deadline.duration_since(now).as_millis() as i32;
+                    min_t = min_t.min(remaining.clamp(1, 250));
+                }
+            }
+            if let Some(deadline) = sidebar.widgets_retract_at {
+                if now >= deadline {
+                    min_t = 0;
+                } else {
+                    let remaining = deadline.duration_since(now).as_millis() as i32;
+                    min_t = min_t.min(remaining.clamp(1, 250));
+                }
+            }
+            min_t
         };
 
         if let Some(guard) = conn.prepare_read() {
