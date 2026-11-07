@@ -2606,7 +2606,19 @@ fn main() {
         let output_changed = sidebar.check_display_config(&qh);
 
         if sidebar.widgets.progress > 0.05 && !sidebar.animating {
-            // Periodic update when widgets drawer is open (clock, system stats, media player)
+            // Check if second has ticked to update clock display with zero jitter
+            let current_sec = unsafe {
+                let mut tm: libc::tm = std::mem::zeroed();
+                let now = libc::time(std::ptr::null_mut());
+                libc::localtime_r(&now, &mut tm);
+                tm.tm_sec as u8
+            };
+            if current_sec != sidebar.widgets.last_second {
+                sidebar.widgets.last_second = current_sec;
+                sidebar.needs_redraw = true;
+            }
+
+            // Periodic update for system stats and media player
             if sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000 {
                 sidebar.widgets.last_periodic_draw = Instant::now();
                 sidebar.needs_redraw = true;
@@ -2644,6 +2656,10 @@ fn main() {
                     let remaining = deadline.duration_since(now).as_millis() as i32;
                     min_t = min_t.min(remaining.clamp(1, 250));
                 }
+            }
+            if sidebar.widgets.progress > 0.05 {
+                // Poll at 100ms when widgets drawer is open so seconds tick accurately without delay
+                min_t = min_t.min(100);
             }
             min_t
         };

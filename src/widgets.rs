@@ -430,6 +430,7 @@ pub struct WidgetsDrawer {
 
     pub hovered_action: Option<WidgetAction>,
     pub last_periodic_draw: Instant,
+    pub last_second: u8,
 }
 
 impl WidgetsDrawer {
@@ -443,6 +444,7 @@ impl WidgetsDrawer {
             media: MediaState::new(),
             hovered_action: None,
             last_periodic_draw: Instant::now(),
+            last_second: 0,
         }
     }
 
@@ -600,31 +602,51 @@ impl WidgetsDrawer {
         let clock_h = 74.0;
         self.render_card_background(pixmap, card_x, clock_y, card_w, clock_h, alpha);
 
-        let (time_str, date_str) = get_current_time_and_date();
+        let (time_str, am_pm, date_str) = get_current_time_and_date();
         if let Some(f) = font {
-            // Big modern Clock text
+            // Big modern 12-hour Clock text with seconds (e.g. 07:19:50)
             let time_color = Color::from_rgba8(255, 255, 255, (255.0 * alpha) as u8);
-            f.draw_text(
+            let end_x = f.draw_text(
                 pixmap,
                 &time_str,
                 card_x + 14.0,
                 clock_y + 38.0,
-                28.0,
+                24.0,
                 time_color,
                 true,
             );
 
-            // Accent indicator pill next to time
-            let pill_x = card_x + 14.0 + 84.0;
-            let pill_y = clock_y + 18.0;
-            if let Some(pp) = build_rounded_rect(pill_x, pill_y, 6.0, 22.0, 3.0) {
+            // AM/PM badge pill next to time
+            let pill_x = end_x + 8.0;
+            let pill_y = clock_y + 21.0;
+            let pill_w = 30.0;
+            let pill_h = 18.0;
+            if let Some(pp) = build_rounded_rect(pill_x, pill_y, pill_w, pill_h, 4.0) {
                 let mut pill_paint = Paint::default();
                 pill_paint.anti_alias = true;
                 let ar = (palette.accent_primary.red() * 255.0) as u8;
                 let ag = (palette.accent_primary.green() * 255.0) as u8;
                 let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                pill_paint.set_color_rgba8(ar, ag, ab, (230.0 * alpha) as u8);
+                pill_paint.set_color_rgba8(ar, ag, ab, (40.0 * alpha) as u8);
                 pixmap.fill_path(&pp, &pill_paint, FillRule::Winding, Transform::identity(), None);
+
+                let mut pill_border = Paint::default();
+                pill_border.anti_alias = true;
+                pill_border.set_color_rgba8(ar, ag, ab, (210.0 * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.2;
+                pixmap.stroke_path(&pp, &pill_border, &stroke, Transform::identity(), None);
+
+                let am_pm_color = Color::from_rgba8(ar, ag, ab, (255.0 * alpha) as u8);
+                f.draw_text(
+                    pixmap,
+                    am_pm,
+                    pill_x + 5.5,
+                    clock_y + 34.0,
+                    10.5,
+                    am_pm_color,
+                    true,
+                );
             }
 
             // Subtitle Date text
@@ -1053,12 +1075,19 @@ impl WidgetsDrawer {
     }
 }
 
-fn get_current_time_and_date() -> (String, String) {
+fn get_current_time_and_date() -> (String, &'static str, String) {
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let now = unsafe { libc::time(std::ptr::null_mut()) };
     unsafe { libc::localtime_r(&now, &mut tm) };
 
-    let time_str = format!("{:02}:{:02}", tm.tm_hour, tm.tm_min);
+    let is_pm = tm.tm_hour >= 12;
+    let hour12 = match tm.tm_hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    let am_pm = if is_pm { "PM" } else { "AM" };
+    let time_str = format!("{:02}:{:02}:{:02}", hour12, tm.tm_min, tm.tm_sec);
+
     let days = [
         "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday",
     ];
@@ -1068,7 +1097,7 @@ fn get_current_time_and_date() -> (String, String) {
     let wday = (tm.tm_wday as usize).min(6);
     let mon = (tm.tm_mon as usize).min(11);
     let date_str = format!("{}, {} {:02}", days[wday], months[mon], tm.tm_mday);
-    (time_str, date_str)
+    (time_str, am_pm, date_str)
 }
 
 #[cfg(test)]
@@ -1086,9 +1115,10 @@ mod tests {
 
     #[test]
     fn test_time_and_date_formatting() {
-        let (time, date) = get_current_time_and_date();
-        assert_eq!(time.len(), 5, "Time should be formatted as HH:MM");
-        assert!(time.contains(':'), "Time should contain ':'");
+        let (time, am_pm, date) = get_current_time_and_date();
+        assert_eq!(time.len(), 8, "Time should be formatted as HH:MM:SS");
+        assert_eq!(time.matches(':').count(), 2, "Time should contain two ':'");
+        assert!(am_pm == "AM" || am_pm == "PM", "am_pm should be AM or PM");
         assert!(!date.is_empty(), "Date string should not be empty");
     }
 
