@@ -2243,6 +2243,7 @@ impl PointerHandler for CurvedSidebar {
                     self.pressed_item = None;
                     self.hover_pill_target_opacity = 0.0;
                     self.widgets.hovered_action = None;
+                    self.widgets.release_press();
                     for state in self.key_press_states.values_mut() {
                         state.is_pointer_held = false;
                         if state.frames_in_down >= 8 {
@@ -2292,7 +2293,8 @@ impl PointerHandler for CurvedSidebar {
                     if button == 0x110 {
                         // Check if a widget button or slider was clicked
                         if let Some(action) = self.widgets.hovered_action {
-                            self.widgets.handle_click(action);
+                            let cx = event.position.0 as f32;
+                            self.widgets.handle_click(action, cx, TAB_WIDTH);
                             self.request_animation_step(qh);
                             return;
                         }
@@ -2414,13 +2416,14 @@ impl PointerHandler for CurvedSidebar {
                 Release { button, .. } => {
                     if button == 0x110 {
                         self.pressed_item = None;
+                        self.widgets.release_press();
                         for state in self.key_press_states.values_mut() {
                             state.is_pointer_held = false;
                             if state.frames_in_down >= 8 {
                                 state.phase = 2; // Trigger upstroke bounce!
                             }
                         }
-                        if !self.key_press_states.is_empty() {
+                        if !self.key_press_states.is_empty() || !self.widgets.button_press_states.is_empty() {
                             self.request_animation_step(qh);
                         } else if !self.animating {
                             if !self.frame_pending {
