@@ -32,7 +32,7 @@ pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny
 
 // Drawer geometry constants
 pub const DRAWER_WIDTH: f32 = 270.0;
-pub const DRAWER_HEIGHT: f32 = 458.0;
+pub const DRAWER_HEIGHT: f32 = 463.0;
 pub const CARD_RADIUS: f32 = 14.0;
 
 // --- FONT ENGINE ---
@@ -750,12 +750,15 @@ impl WidgetsDrawer {
                 let card_x = bounds.left() + 10.0;
                 let card_w = bounds.width() - 20.0;
 
+                let is_media_idle = !self.media.status.eq_ignore_ascii_case("playing")
+                    && !self.media.status.eq_ignore_ascii_case("paused");
+
                 // Card 2: Quick Action Toggles Strip
-                let quick_y = bounds.top() + 88.0;
+                let quick_y = bounds.top() + 84.0;
                 let btn_gap = 6.0;
                 let q_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
                 let q_btn_h = 28.0;
-                let q_btn_y = quick_y + 7.0;
+                let q_btn_y = quick_y + 24.0;
 
                 let left_x = card_x + 12.0;
                 let r_shot = Rect::from_xywh(left_x, q_btn_y, q_btn_w, q_btn_h).unwrap();
@@ -774,9 +777,9 @@ impl WidgetsDrawer {
                 }
 
                 // Card 3: Media controls & scrub bar
-                let media_y = bounds.top() + 138.0;
+                let media_y = bounds.top() + 154.0;
                 let bar_w = card_w - 24.0;
-                let media_bar_r = Rect::from_xywh(left_x, media_y + 57.0, bar_w, 12.0).unwrap();
+                let media_bar_r = Rect::from_xywh(left_x, media_y + 53.0, bar_w, 14.0).unwrap();
 
                 let cx_btn = card_x + card_w / 2.0;
                 let btn_cy = media_y + 96.0;
@@ -784,23 +787,23 @@ impl WidgetsDrawer {
                 let play_r = Rect::from_xywh(cx_btn - 20.0, btn_cy - 14.0, 40.0, 28.0).unwrap();
                 let next_r = Rect::from_xywh(cx_btn + 22.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
 
-                if rect_contains(&media_bar_r, cx, cy) {
+                if !is_media_idle && rect_contains(&media_bar_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaSeek);
-                } else if rect_contains(&prev_r, cx, cy) {
+                } else if !is_media_idle && rect_contains(&prev_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaPrev);
-                } else if rect_contains(&play_r, cx, cy) {
+                } else if !is_media_idle && rect_contains(&play_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaPlayPause);
-                } else if rect_contains(&next_r, cx, cy) {
+                } else if !is_media_idle && rect_contains(&next_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaNext);
                 }
 
                 // Card 5: Volume controls & buttons
-                let vol_y = bounds.top() + 362.0;
-                let vol_bar_r = Rect::from_xywh(left_x, vol_y + 24.0, bar_w, 14.0).unwrap();
+                let vol_y = bounds.top() + 375.0;
+                let vol_bar_r = Rect::from_xywh(left_x, vol_y + 22.0, bar_w, 14.0).unwrap();
 
                 let v_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
                 let v_btn_h = 24.0;
-                let v_btn_y = vol_y + 49.0;
+                let v_btn_y = vol_y + 44.0;
 
                 let dec_r = Rect::from_xywh(left_x, v_btn_y, v_btn_w, v_btn_h).unwrap();
                 let mute_r = Rect::from_xywh(left_x + v_btn_w + btn_gap, v_btn_y, v_btn_w, v_btn_h).unwrap();
@@ -825,6 +828,21 @@ impl WidgetsDrawer {
     }
 
     pub fn handle_click(&mut self, action: WidgetAction, cursor_x: f32, tab_x: f32) {
+        let is_media_idle = !self.media.status.eq_ignore_ascii_case("playing")
+            && !self.media.status.eq_ignore_ascii_case("paused");
+
+        if is_media_idle {
+            match action {
+                WidgetAction::MediaPrev
+                | WidgetAction::MediaPlayPause
+                | WidgetAction::MediaNext
+                | WidgetAction::MediaSeek => {
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         // Trigger tactile spring compression
         self.button_press_states.insert(
             action,
@@ -942,7 +960,7 @@ impl WidgetsDrawer {
             let right_x = card_x + card_w - 12.0;
 
             let clock_y = bounds.top() + 10.0;
-            let clock_h = 70.0;
+            let clock_h = 66.0;
             self.render_card_background(pixmap, card_x, clock_y, card_w, clock_h, c0_alpha);
 
             let (time_str, am_pm, date_str) = get_current_time_and_date();
@@ -955,7 +973,7 @@ impl WidgetsDrawer {
                     pixmap,
                     &time_str,
                     left_x,
-                    clock_y + 36.0,
+                    clock_y + 33.0,
                     24.0,
                     time_color,
                     true,
@@ -963,7 +981,7 @@ impl WidgetsDrawer {
 
                 // AM/PM badge pill aligned cleanly next to time digits
                 let pill_x = end_x + 6.0;
-                let pill_y = clock_y + 20.0;
+                let pill_y = clock_y + 18.0;
                 let pill_w = 28.0;
                 let pill_h = 17.0;
                 if let Some(pp) = build_rounded_rect(pill_x, pill_y, pill_w, pill_h, 4.0) {
@@ -987,7 +1005,7 @@ impl WidgetsDrawer {
                         pixmap,
                         am_pm,
                         pill_x + pill_w / 2.0,
-                        clock_y + 32.5,
+                        clock_y + 30.5,
                         9.5,
                         am_pm_color,
                         true,
@@ -998,8 +1016,8 @@ impl WidgetsDrawer {
                 let up_w = f.measure_text(&uptime_str, 9.5, true);
                 let up_pill_w = up_w + 14.0;
                 let up_pill_x = right_x - up_pill_w;
-                let up_pill_y = clock_y + 18.0;
-                let up_pill_h = 19.0;
+                let up_pill_y = clock_y + 17.0;
+                let up_pill_h = 18.0;
                 if let Some(up_p) = build_rounded_rect(up_pill_x, up_pill_y, up_pill_w, up_pill_h, 5.0) {
                     let mut up_paint = Paint::default();
                     up_paint.anti_alias = true;
@@ -1021,77 +1039,106 @@ impl WidgetsDrawer {
                         pixmap,
                         &uptime_str,
                         up_pill_x + up_pill_w / 2.0,
-                        clock_y + 31.5,
+                        clock_y + 30.5,
                         9.5,
                         up_color,
                         true,
                     );
                 }
 
-                // Bottom Left: Subtitle Date text
-                let date_color = Color::from_rgba8(210, 218, 230, (200.0 * c0_alpha) as u8);
+                // Bottom Left: Subtitle Date text (bumped contrast)
+                let date_color = Color::from_rgba8(218, 226, 238, (220.0 * c0_alpha) as u8);
                 f.draw_text(
                     pixmap,
                     &date_str,
                     left_x,
-                    clock_y + 57.0,
+                    clock_y + 54.0,
                     11.0,
                     date_color,
                     false,
                 );
 
-                // Bottom Right: System OS info
-                let os_color = Color::from_rgba8(160, 172, 190, (150.0 * c0_alpha) as u8);
+                // Bottom Right: System OS info (bumped contrast)
+                let os_color = Color::from_rgba8(198, 210, 226, (215.0 * c0_alpha) as u8);
                 f.draw_text_right(
                     pixmap,
                     "ARCH LINUX",
                     right_x,
-                    clock_y + 57.0,
-                    9.0,
+                    clock_y + 54.0,
+                    9.5,
                     os_color,
                     true,
                 );
             }
         }
 
-        // --- CARD 2: QUICK ACTION TOGGLES STRIP ---
+        // --- CARD 2: QUICK ACTION TOGGLES STRIP (with Dynamic Tooltip Header) ---
         let c1_prog = self.card_progress[1];
         if c1_prog > 0.01 {
             let c1_alpha = alpha * c1_prog.clamp(0.0, 1.0);
             let c1_slide = (1.0 - c1_prog.min(1.0)) * -22.0;
             let card_x = base_card_x + c1_slide;
             let left_x = card_x + 12.0;
+            let right_x = card_x + card_w - 12.0;
 
-            let quick_y = bounds.top() + 88.0;
-            let quick_h = 42.0;
+            let quick_y = bounds.top() + 84.0;
+            let quick_h = 62.0;
             self.render_card_background(pixmap, card_x, quick_y, card_w, quick_h, c1_alpha);
+
+            let ar = (palette.accent_primary.red() * 255.0) as u8;
+            let ag = (palette.accent_primary.green() * 255.0) as u8;
+            let ab = (palette.accent_primary.blue() * 255.0) as u8;
+
+            let (header_title, hint_text, is_hovered) = match self.hovered_action {
+                Some(WidgetAction::QuickScreenshot) => ("QUICK ACTIONS • SCREENSHOT", "SPECTACLE", true),
+                Some(WidgetAction::QuickSearch) => ("QUICK ACTIONS • SEARCH", "KRUNNER", true),
+                Some(WidgetAction::QuickTerminal) => ("QUICK ACTIONS • TERMINAL", "KONSOLE", true),
+                Some(WidgetAction::QuickLock) => ("QUICK ACTIONS • LOCK SESSION", "LOGINCTL", true),
+                _ => ("QUICK ACTIONS", "SHORTCUTS", false),
+            };
+
+            if let Some(f) = font {
+                let title_color = if is_hovered {
+                    Color::from_rgba8(ar, ag, ab, (245.0 * c1_alpha) as u8)
+                } else {
+                    Color::from_rgba8(195, 205, 220, (215.0 * c1_alpha) as u8)
+                };
+                f.draw_text(pixmap, header_title, left_x, quick_y + 17.0, 9.5, title_color, true);
+
+                let hint_color = if is_hovered {
+                    Color::from_rgba8(ar, ag, ab, (220.0 * c1_alpha) as u8)
+                } else {
+                    Color::from_rgba8(170, 180, 195, (170.0 * c1_alpha) as u8)
+                };
+                f.draw_text_right(pixmap, hint_text, right_x, quick_y + 17.0, 9.0, hint_color, true);
+            }
 
             let btn_gap = 6.0;
             let q_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
             let q_btn_h = 28.0;
-            let q_btn_y = quick_y + 7.0;
+            let q_btn_y = quick_y + 24.0;
 
             // Button 1: Screenshot
             let r_shot = Rect::from_xywh(left_x, q_btn_y, q_btn_w, q_btn_h).unwrap();
-            self.render_button_frame(pixmap, &r_shot, Some(WidgetAction::QuickScreenshot), palette, c1_alpha);
+            self.render_button_frame(pixmap, &r_shot, Some(WidgetAction::QuickScreenshot), palette, c1_alpha, false);
             let shot_scale = self.button_press_states.get(&WidgetAction::QuickScreenshot).map(|s| s.scale).unwrap_or(1.0);
             self.draw_camera_icon(pixmap, r_shot.left() + r_shot.width() / 2.0, q_btn_y + q_btn_h / 2.0, shot_scale, c1_alpha);
 
             // Button 2: Search / KRunner
             let r_search = Rect::from_xywh(left_x + q_btn_w + btn_gap, q_btn_y, q_btn_w, q_btn_h).unwrap();
-            self.render_button_frame(pixmap, &r_search, Some(WidgetAction::QuickSearch), palette, c1_alpha);
+            self.render_button_frame(pixmap, &r_search, Some(WidgetAction::QuickSearch), palette, c1_alpha, false);
             let search_scale = self.button_press_states.get(&WidgetAction::QuickSearch).map(|s| s.scale).unwrap_or(1.0);
             self.draw_search_icon(pixmap, r_search.left() + r_search.width() / 2.0, q_btn_y + q_btn_h / 2.0, search_scale, c1_alpha);
 
             // Button 3: Terminal
             let r_term = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 2.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
-            self.render_button_frame(pixmap, &r_term, Some(WidgetAction::QuickTerminal), palette, c1_alpha);
+            self.render_button_frame(pixmap, &r_term, Some(WidgetAction::QuickTerminal), palette, c1_alpha, false);
             let term_scale = self.button_press_states.get(&WidgetAction::QuickTerminal).map(|s| s.scale).unwrap_or(1.0);
             self.draw_terminal_icon(pixmap, r_term.left() + r_term.width() / 2.0, q_btn_y + q_btn_h / 2.0, term_scale, c1_alpha);
 
             // Button 4: Lock Session
             let r_lock = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 3.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
-            self.render_button_frame(pixmap, &r_lock, Some(WidgetAction::QuickLock), palette, c1_alpha);
+            self.render_button_frame(pixmap, &r_lock, Some(WidgetAction::QuickLock), palette, c1_alpha, false);
             let lock_scale = self.button_press_states.get(&WidgetAction::QuickLock).map(|s| s.scale).unwrap_or(1.0);
             self.draw_lock_icon(pixmap, r_lock.left() + r_lock.width() / 2.0, q_btn_y + q_btn_h / 2.0, lock_scale, c1_alpha);
         }
@@ -1105,12 +1152,13 @@ impl WidgetsDrawer {
             let left_x = card_x + 12.0;
             let right_x = card_x + card_w - 12.0;
 
-            let media_y = bounds.top() + 138.0;
+            let media_y = bounds.top() + 154.0;
             let media_h = 120.0;
             self.render_card_background(pixmap, card_x, media_y, card_w, media_h, c2_alpha);
 
             let is_playing = self.media.status.eq_ignore_ascii_case("playing");
             let is_paused = self.media.status.eq_ignore_ascii_case("paused");
+            let is_idle = !is_playing && !is_paused;
 
             if let Some(f) = font {
                 // Status tag
@@ -1119,14 +1167,14 @@ impl WidgetsDrawer {
                         (palette.accent_primary.red() * 255.0) as u8,
                         (palette.accent_primary.green() * 255.0) as u8,
                         (palette.accent_primary.blue() * 255.0) as u8,
-                        (240.0 * c2_alpha) as u8,
+                        (245.0 * c2_alpha) as u8,
                     ))
                 } else if is_paused {
-                    ("PAUSED", Color::from_rgba8(230, 190, 130, (220.0 * c2_alpha) as u8))
+                    ("PAUSED", Color::from_rgba8(240, 195, 125, (230.0 * c2_alpha) as u8))
                 } else {
-                    ("MEDIA IDLE", Color::from_rgba8(160, 170, 185, (160.0 * c2_alpha) as u8))
+                    ("MEDIA IDLE", Color::from_rgba8(195, 205, 220, (210.0 * c2_alpha) as u8))
                 };
-                f.draw_text(pixmap, tag_text, left_x, media_y + 18.0, 9.5, tag_color, true);
+                f.draw_text(pixmap, tag_text, left_x, media_y + 17.0, 9.5, tag_color, true);
 
                 // Source / Player tag badge (e.g. [Spotify], [KDE Connect])
                 if !self.media.player_name.is_empty() {
@@ -1150,7 +1198,7 @@ impl WidgetsDrawer {
                         s.width = 1.0;
                         pixmap.stroke_path(&pp, &pp_border, &s, Transform::identity(), None);
 
-                        let p_color = Color::from_rgba8(220, 228, 238, (200.0 * c2_alpha) as u8);
+                        let p_color = Color::from_rgba8(225, 232, 242, (220.0 * c2_alpha) as u8);
                         f.draw_text_center(pixmap, &p_name, p_pill_x + p_pill_w / 2.0, media_y + 19.0, 8.5, p_color, true);
                     }
                 }
@@ -1163,10 +1211,10 @@ impl WidgetsDrawer {
                 } else {
                     self.media.title.clone()
                 };
-                let title_color = Color::from_rgba8(255, 255, 255, (245.0 * c2_alpha) as u8);
-                f.draw_text(pixmap, &display_title, left_x, media_y + 35.0, 12.0, title_color, true);
+                let title_color = Color::from_rgba8(255, 255, 255, (250.0 * c2_alpha) as u8);
+                f.draw_text(pixmap, &display_title, left_x, media_y + 34.0, 12.0, title_color, true);
 
-                // Artist
+                // Artist / "System Audio" (bumped contrast)
                 let max_artist = 32;
                 let display_artist = if self.media.artist.chars().count() > max_artist {
                     let a: String = self.media.artist.chars().take(max_artist - 3).collect();
@@ -1174,22 +1222,29 @@ impl WidgetsDrawer {
                 } else {
                     self.media.artist.clone()
                 };
-                let artist_color = Color::from_rgba8(180, 190, 205, (180.0 * c2_alpha) as u8);
-                f.draw_text(pixmap, &display_artist, left_x, media_y + 49.0, 10.0, artist_color, false);
+                let artist_color = Color::from_rgba8(215, 224, 236, (225.0 * c2_alpha) as u8);
+                f.draw_text(pixmap, &display_artist, left_x, media_y + 48.0, 10.5, artist_color, false);
             }
 
-            // Track Progress Scrub Bar (using smoothly interpolated animated_media_prog)
-            let track_bar_y = media_y + 58.0;
+            // Track Progress Scrub Bar
+            let track_bar_y = media_y + 57.0;
             self.render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, self.animated_media_prog, palette, c2_alpha);
 
             if let Some(f) = font {
-                let time_sub_color = Color::from_rgba8(160, 172, 190, (170.0 * c2_alpha) as u8);
-                let elapsed_str = format_duration(self.media.position_secs);
-                f.draw_text(pixmap, &elapsed_str, left_x, media_y + 73.0, 9.0, time_sub_color, false);
+                let time_sub_color = Color::from_rgba8(200, 212, 228, (215.0 * c2_alpha) as u8);
+                let elapsed_str = if is_idle && self.media.position_secs <= 0.0 {
+                    "00:00".to_string()
+                } else {
+                    format_duration(self.media.position_secs)
+                };
+                f.draw_text(pixmap, &elapsed_str, left_x, media_y + 72.0, 9.5, time_sub_color, false);
 
                 if self.media.length_secs > 0.0 {
                     let dur_str = format_duration(self.media.length_secs);
-                    f.draw_text_right(pixmap, &dur_str, right_x, media_y + 73.0, 9.0, time_sub_color, false);
+                    f.draw_text_right(pixmap, &dur_str, right_x, media_y + 72.0, 9.5, time_sub_color, false);
+                } else {
+                    let idle_tag = if is_idle { "NO MEDIA" } else { "LIVE" };
+                    f.draw_text_right(pixmap, idle_tag, right_x, media_y + 72.0, 9.0, time_sub_color, false);
                 }
             }
 
@@ -1200,24 +1255,26 @@ impl WidgetsDrawer {
             let play_r = Rect::from_xywh(cx_btn - 20.0, btn_cy - 14.0, 40.0, 28.0).unwrap();
             let next_r = Rect::from_xywh(cx_btn + 22.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
 
+            let icon_alpha = if is_idle { c2_alpha * 0.35 } else { c2_alpha };
+
             // Prev button
-            self.render_button_frame(pixmap, &prev_r, Some(WidgetAction::MediaPrev), palette, c2_alpha);
+            self.render_button_frame(pixmap, &prev_r, Some(WidgetAction::MediaPrev), palette, c2_alpha, is_idle);
             let prev_scale = self.button_press_states.get(&WidgetAction::MediaPrev).map(|s| s.scale).unwrap_or(1.0);
-            self.draw_prev_icon(pixmap, prev_r.left() + prev_r.width() / 2.0, btn_cy, prev_scale, c2_alpha);
+            self.draw_prev_icon(pixmap, prev_r.left() + prev_r.width() / 2.0, btn_cy, prev_scale, icon_alpha);
 
             // Play / Pause button
-            self.render_button_frame(pixmap, &play_r, Some(WidgetAction::MediaPlayPause), palette, c2_alpha);
+            self.render_button_frame(pixmap, &play_r, Some(WidgetAction::MediaPlayPause), palette, c2_alpha, is_idle);
             let play_scale = self.button_press_states.get(&WidgetAction::MediaPlayPause).map(|s| s.scale).unwrap_or(1.0);
             if is_playing {
-                self.draw_pause_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, c2_alpha);
+                self.draw_pause_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha);
             } else {
-                self.draw_play_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, c2_alpha);
+                self.draw_play_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha);
             }
 
             // Next button
-            self.render_button_frame(pixmap, &next_r, Some(WidgetAction::MediaNext), palette, c2_alpha);
+            self.render_button_frame(pixmap, &next_r, Some(WidgetAction::MediaNext), palette, c2_alpha, is_idle);
             let next_scale = self.button_press_states.get(&WidgetAction::MediaNext).map(|s| s.scale).unwrap_or(1.0);
-            self.draw_next_icon(pixmap, next_r.left() + next_r.width() / 2.0, btn_cy, next_scale, c2_alpha);
+            self.draw_next_icon(pixmap, next_r.left() + next_r.width() / 2.0, btn_cy, next_scale, icon_alpha);
         }
 
         // --- CARD 4: SYSTEM MONITOR ---
@@ -1229,29 +1286,30 @@ impl WidgetsDrawer {
             let left_x = card_x + 12.0;
             let right_x = card_x + card_w - 12.0;
 
-            let sys_y = bounds.top() + 266.0;
-            let sys_h = 88.0;
+            let sys_y = bounds.top() + 282.0;
+            let sys_h = 85.0;
             self.render_card_background(pixmap, card_x, sys_y, card_w, sys_h, c3_alpha);
 
             if let Some(f) = font {
-                let header_color = Color::from_rgba8(160, 170, 185, (160.0 * c3_alpha) as u8);
-                f.draw_text(pixmap, "SYSTEM MONITOR", left_x, sys_y + 18.0, 9.5, header_color, true);
+                let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c3_alpha) as u8);
+                f.draw_text(pixmap, "SYSTEM MONITOR", left_x, sys_y + 17.0, 9.5, header_color, true);
 
                 // CPU Label & Exact Right-Aligned Value
-                let cpu_label_color = Color::from_rgba8(255, 255, 255, (230.0 * c3_alpha) as u8);
-                f.draw_text(pixmap, "CPU", left_x, sys_y + 34.0, 11.0, cpu_label_color, true);
+                let cpu_label_color = Color::from_rgba8(255, 255, 255, (235.0 * c3_alpha) as u8);
+                f.draw_text(pixmap, "CPU", left_x, sys_y + 33.0, 11.0, cpu_label_color, true);
                 let cpu_val = format!("{:.0}%", self.sys_stats.cpu_pct);
-                f.draw_text_right(pixmap, &cpu_val, right_x, sys_y + 34.0, 11.0, cpu_label_color, false);
+                let val_color = Color::from_rgba8(225, 232, 242, (230.0 * c3_alpha) as u8);
+                f.draw_text_right(pixmap, &cpu_val, right_x, sys_y + 33.0, 11.0, val_color, false);
             }
 
-            // CPU Meter Bar (Smoothly gliding animated_cpu)
-            let cpu_bar_y = sys_y + 40.0;
-            self.render_progress_bar(
+            // CPU Meter Bar (Load-responsive color shift, 7.5px height)
+            let cpu_bar_y = sys_y + 39.0;
+            self.render_load_bar(
                 pixmap,
                 left_x,
                 cpu_bar_y,
                 bar_w,
-                5.0,
+                7.5,
                 self.animated_cpu,
                 palette,
                 c3_alpha,
@@ -1259,20 +1317,21 @@ impl WidgetsDrawer {
 
             if let Some(f) = font {
                 // RAM Label & Exact Right-Aligned Value
-                let ram_label_color = Color::from_rgba8(255, 255, 255, (230.0 * c3_alpha) as u8);
-                f.draw_text(pixmap, "RAM", left_x, sys_y + 62.0, 11.0, ram_label_color, true);
+                let ram_label_color = Color::from_rgba8(255, 255, 255, (235.0 * c3_alpha) as u8);
+                f.draw_text(pixmap, "RAM", left_x, sys_y + 61.0, 11.0, ram_label_color, true);
                 let ram_val = format!("{:.1} / {:.1} GB", self.sys_stats.ram_used_gb, self.sys_stats.ram_total_gb);
-                f.draw_text_right(pixmap, &ram_val, right_x, sys_y + 62.0, 10.5, ram_label_color, false);
+                let val_color = Color::from_rgba8(225, 232, 242, (230.0 * c3_alpha) as u8);
+                f.draw_text_right(pixmap, &ram_val, right_x, sys_y + 61.0, 10.5, val_color, false);
             }
 
-            // RAM Meter Bar (Smoothly gliding animated_ram)
-            let ram_bar_y = sys_y + 68.0;
-            self.render_progress_bar(
+            // RAM Meter Bar (Load-responsive color shift, 7.5px height)
+            let ram_bar_y = sys_y + 67.0;
+            self.render_load_bar(
                 pixmap,
                 left_x,
                 ram_bar_y,
                 bar_w,
-                5.0,
+                7.5,
                 self.animated_ram,
                 palette,
                 c3_alpha,
@@ -1288,13 +1347,13 @@ impl WidgetsDrawer {
             let left_x = card_x + 12.0;
             let right_x = card_x + card_w - 12.0;
 
-            let vol_y = bounds.top() + 362.0;
-            let vol_h = 86.0;
+            let vol_y = bounds.top() + 375.0;
+            let vol_h = 78.0;
             self.render_card_background(pixmap, card_x, vol_y, card_w, vol_h, c4_alpha);
 
             if let Some(f) = font {
-                let header_color = Color::from_rgba8(160, 170, 185, (160.0 * c4_alpha) as u8);
-                f.draw_text(pixmap, "VOLUME", left_x, vol_y + 18.0, 9.5, header_color, true);
+                let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c4_alpha) as u8);
+                f.draw_text(pixmap, "VOLUME", left_x, vol_y + 17.0, 9.5, header_color, true);
 
                 let vol_pct_str = if self.volume.muted {
                     "MUTED".to_string()
@@ -1302,39 +1361,49 @@ impl WidgetsDrawer {
                     format!("{:.0}%", self.volume.volume * 100.0)
                 };
                 let vol_color = if self.volume.muted {
-                    Color::from_rgba8(240, 120, 120, (230.0 * c4_alpha) as u8)
+                    Color::from_rgba8(245, 105, 105, (245.0 * c4_alpha) as u8)
                 } else {
-                    Color::from_rgba8(255, 255, 255, (230.0 * c4_alpha) as u8)
+                    Color::from_rgba8(255, 255, 255, (235.0 * c4_alpha) as u8)
                 };
-                f.draw_text_right(pixmap, &vol_pct_str, right_x, vol_y + 18.0, 10.5, vol_color, true);
+                f.draw_text_right(pixmap, &vol_pct_str, right_x, vol_y + 17.0, 10.5, vol_color, true);
             }
 
-            // Interactive Volume Slider Bar (Smoothly gliding animated_vol)
-            let vol_bar_y = vol_y + 25.0;
-            self.render_progress_bar(pixmap, left_x, vol_bar_y, bar_w, 10.0, self.animated_vol, palette, c4_alpha);
+            // Interactive Volume Slider Bar (Muted distinct styling with ghost level and coral warning outline)
+            let vol_bar_y = vol_y + 24.0;
+            self.render_volume_bar(
+                pixmap,
+                left_x,
+                vol_bar_y,
+                bar_w,
+                10.0,
+                self.animated_vol,
+                self.volume.muted,
+                palette,
+                c4_alpha,
+            );
 
             // 4 Symmetrically Balanced Buttons: [-], [MUTE], [MIC], [+]
             let btn_gap = 6.0;
             let v_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
             let v_btn_h = 24.0;
-            let v_btn_y = vol_y + 49.0;
+            let v_btn_y = vol_y + 44.0;
 
             // Button 1: Volume step [-] button
             let dec_r = Rect::from_xywh(left_x, v_btn_y, v_btn_w, v_btn_h).unwrap();
-            self.render_button_frame(pixmap, &dec_r, Some(WidgetAction::VolumeDec), palette, c4_alpha);
+            self.render_button_frame(pixmap, &dec_r, Some(WidgetAction::VolumeDec), palette, c4_alpha, false);
             let dec_scale = self.button_press_states.get(&WidgetAction::VolumeDec).map(|s| s.scale).unwrap_or(1.0);
             self.draw_minus_icon(pixmap, dec_r.left() + dec_r.width() / 2.0, dec_r.top() + dec_r.height() / 2.0, dec_scale, c4_alpha);
 
             // Button 2: Speaker Mute / Unmute Toggle Button (Mathematically Centered!)
             let mute_r = Rect::from_xywh(left_x + v_btn_w + btn_gap, v_btn_y, v_btn_w, v_btn_h).unwrap();
-            self.render_button_frame(pixmap, &mute_r, Some(WidgetAction::VolumeMute), palette, c4_alpha);
+            self.render_button_frame(pixmap, &mute_r, Some(WidgetAction::VolumeMute), palette, c4_alpha, false);
             let mute_scale = self.button_press_states.get(&WidgetAction::VolumeMute).map(|s| s.scale).unwrap_or(1.0);
             if let Some(f) = font {
                 let mute_label = if self.volume.muted { "UNMUTE" } else { "MUTE" };
                 let mute_color = if self.volume.muted {
-                    Color::from_rgba8(240, 130, 130, (230.0 * c4_alpha) as u8)
+                    Color::from_rgba8(245, 110, 110, (245.0 * c4_alpha) as u8)
                 } else {
-                    Color::from_rgba8(220, 226, 235, (210.0 * c4_alpha) as u8)
+                    Color::from_rgba8(225, 232, 242, (220.0 * c4_alpha) as u8)
                 };
                 let cx_mute = mute_r.left() + mute_r.width() / 2.0;
                 let cy_mute = v_btn_y + 16.0;
@@ -1344,17 +1413,17 @@ impl WidgetsDrawer {
 
             // Button 3: Microphone Mute Toggle Button (Mathematically Centered!)
             let mic_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 2.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
-            self.render_button_frame(pixmap, &mic_r, Some(WidgetAction::MicMute), palette, c4_alpha);
+            self.render_button_frame(pixmap, &mic_r, Some(WidgetAction::MicMute), palette, c4_alpha, false);
             let mic_scale = self.button_press_states.get(&WidgetAction::MicMute).map(|s| s.scale).unwrap_or(1.0);
             if let Some(f) = font {
                 let mic_label = if self.volume.mic_muted { "MIC OFF" } else { "MIC ON" };
                 let mic_color = if self.volume.mic_muted {
-                    Color::from_rgba8(240, 130, 130, (230.0 * c4_alpha) as u8)
+                    Color::from_rgba8(245, 110, 110, (245.0 * c4_alpha) as u8)
                 } else {
                     let ar = (palette.accent_primary.red() * 255.0) as u8;
                     let ag = (palette.accent_primary.green() * 255.0) as u8;
                     let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                    Color::from_rgba8(ar, ag, ab, (240.0 * c4_alpha) as u8)
+                    Color::from_rgba8(ar, ag, ab, (245.0 * c4_alpha) as u8)
                 };
                 let cx_mic = mic_r.left() + mic_r.width() / 2.0;
                 let cy_mic = v_btn_y + 16.0;
@@ -1364,7 +1433,7 @@ impl WidgetsDrawer {
 
             // Button 4: Volume step [+] button
             let inc_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 3.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
-            self.render_button_frame(pixmap, &inc_r, Some(WidgetAction::VolumeInc), palette, c4_alpha);
+            self.render_button_frame(pixmap, &inc_r, Some(WidgetAction::VolumeInc), palette, c4_alpha, false);
             let inc_scale = self.button_press_states.get(&WidgetAction::VolumeInc).map(|s| s.scale).unwrap_or(1.0);
             self.draw_plus_icon(pixmap, inc_r.left() + inc_r.width() / 2.0, inc_r.top() + inc_r.height() / 2.0, inc_scale, c4_alpha);
         }
@@ -1401,7 +1470,25 @@ impl WidgetsDrawer {
         action: Option<WidgetAction>,
         palette: &NeobrutalistPalette,
         alpha: f32,
+        disabled: bool,
     ) {
+        if disabled {
+            if let Some(p) = build_rounded_rect(r.left(), r.top(), r.width(), r.height(), 7.0) {
+                let mut paint = Paint::default();
+                paint.anti_alias = true;
+                paint.set_color_rgba8(255, 255, 255, (8.0 * alpha) as u8);
+                pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+
+                let mut border = Paint::default();
+                border.anti_alias = true;
+                border.set_color_rgba8(255, 255, 255, (18.0 * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.0;
+                pixmap.stroke_path(&p, &border, &stroke, Transform::identity(), None);
+            }
+            return;
+        }
+
         let hover_amt = action
             .and_then(|a| self.hover_opacities.get(&a).copied())
             .unwrap_or(0.0);
@@ -1447,6 +1534,133 @@ impl WidgetsDrawer {
             let mut stroke = Stroke::default();
             stroke.width = 1.0 + 0.4 * hover_amt;
             pixmap.stroke_path(&p, &border, &stroke, transform, None);
+        }
+    }
+
+    fn render_volume_bar(
+        &self,
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        vol_pct: f32,
+        muted: bool,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+    ) {
+        let radius = h / 2.0;
+
+        // Background Track
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            if muted {
+                track_paint.set_color_rgba8(48, 22, 24, (200.0 * alpha) as u8);
+            } else {
+                track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            }
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
+
+            // Track outline: coral warning when muted
+            let mut track_border = Paint::default();
+            track_border.anti_alias = true;
+            if muted {
+                track_border.set_color_rgba8(235, 85, 85, (180.0 * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.2;
+                pixmap.stroke_path(&tp, &track_border, &stroke, Transform::identity(), None);
+            }
+        }
+
+        if muted {
+            // When muted, display the previous volume level ghosted in soft coral
+            let ghost_pct = self.volume.volume.clamp(0.0, 1.0);
+            let fill_w = (w * ghost_pct).max(radius * 2.0);
+            if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+                let mut ghost_paint = Paint::default();
+                ghost_paint.anti_alias = true;
+                ghost_paint.set_color_rgba8(235, 85, 85, (85.0 * alpha) as u8);
+                pixmap.fill_path(&fp, &ghost_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else {
+            // Normal volume fill
+            let fill_w = (w * vol_pct.clamp(0.0, 1.0)).max(radius * 2.0);
+            if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+                let mut fill_paint = Paint::default();
+                fill_paint.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                fill_paint.set_color_rgba8(ar, ag, ab, (235.0 * alpha) as u8);
+                pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+
+    fn render_load_bar(
+        &self,
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pct: f32,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+    ) {
+        let radius = h / 2.0;
+
+        // Background Track
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Active Fill Bar with Dynamic Load-Responsive Color
+        let fill_w = (w * pct.clamp(0.0, 1.0)).max(radius * 2.0);
+        if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+
+            let ar = palette.accent_primary.red();
+            let ag = palette.accent_primary.green();
+            let ab = palette.accent_primary.blue();
+
+            // Load color shifts smoothly:
+            // <= 0.60: primary accent
+            // 0.60..0.85: warm golden amber (242, 175, 55)
+            // > 0.85: coral red (240, 75, 75)
+            let (r, g, b) = if pct <= 0.60 {
+                (ar, ag, ab)
+            } else if pct <= 0.85 {
+                let t = (pct - 0.60) / 0.25;
+                let (target_r, target_g, target_b) = (242.0 / 255.0, 175.0 / 255.0, 55.0 / 255.0);
+                (
+                    ar + (target_r - ar) * t,
+                    ag + (target_g - ag) * t,
+                    ab + (target_b - ab) * t,
+                )
+            } else {
+                let t = ((pct - 0.85) / 0.15).min(1.0);
+                let (start_r, start_g, start_b) = (242.0 / 255.0, 175.0 / 255.0, 55.0 / 255.0);
+                let (target_r, target_g, target_b) = (240.0 / 255.0, 75.0 / 255.0, 75.0 / 255.0);
+                (
+                    start_r + (target_r - start_r) * t,
+                    start_g + (target_g - start_g) * t,
+                    start_b + (target_b - start_b) * t,
+                )
+            };
+
+            fill_paint.set_color_rgba8(
+                (r * 255.0) as u8,
+                (g * 255.0) as u8,
+                (b * 255.0) as u8,
+                (240.0 * alpha) as u8,
+            );
+            pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
         }
     }
 
