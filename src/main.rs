@@ -670,14 +670,14 @@ impl CurvedSidebar {
             self.hover_pill_target_opacity = 0.0;
         }
 
-        let (tab_y, _, _) = self.compute_layout();
-        let widgets_hover_changed = self.widgets.update_hover(TAB_WIDTH, tab_y, self.cursor_pos);
+        let (tab_y, tab_height, _) = self.compute_layout();
+        let widgets_hover_changed = self.widgets.update_hover(TAB_WIDTH, tab_y, tab_height, self.cursor_pos);
 
         // Detect if cursor is inside widgets drawer or traversing the seam between dock & drawer
         let in_widgets_area = if let Some((cx, cy)) = self.cursor_pos {
             let cx = cx as f32;
             let cy = cy as f32;
-            let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y);
+            let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y, tab_height);
             // Include seamless horizontal bridge from dock edge across into drawer
             (cx >= TAB_WIDTH - 4.0 && cx <= bounds.right() + 4.0)
                 && (cy >= bounds.top() - 6.0 && cy <= bounds.bottom() + 6.0)
@@ -1107,7 +1107,8 @@ impl CurvedSidebar {
                 // If widgets drawer is showing or opening, include drawer hit area
                 if self.widgets.progress > 0.01 || self.widgets.target_progress > 0.0 {
                     let dw_x = (TAB_WIDTH + 2.0) as i32;
-                    let dw_y = tab_y.max(0.0) as i32;
+                    let dock_cy = tab_y + tab_height / 2.0;
+                    let dw_y = (dock_cy - widgets::DRAWER_HEIGHT / 2.0).max(10.0) as i32;
                     let dw_w = (widgets::DRAWER_WIDTH + 14.0) as i32;
                     let dw_h = widgets::DRAWER_HEIGHT as i32;
                     region.add(dw_x, dw_y, dw_w, dw_h);
@@ -1858,6 +1859,7 @@ impl CurvedSidebar {
                 &mut pixmap,
                 TAB_WIDTH,
                 tab_y,
+                tab_height,
                 &palette,
                 self.font_engine.as_ref(),
                 item_alpha,

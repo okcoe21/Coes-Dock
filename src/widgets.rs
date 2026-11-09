@@ -31,7 +31,7 @@ pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny
 
 // Drawer geometry constants
 pub const DRAWER_WIDTH: f32 = 270.0;
-pub const DRAWER_HEIGHT: f32 = 404.0;
+pub const DRAWER_HEIGHT: f32 = 458.0;
 pub const CARD_RADIUS: f32 = 14.0;
 
 // --- FONT ENGINE ---
@@ -155,6 +155,46 @@ impl FontEngine {
 
         pen_x
     }
+
+    pub fn measure_text(&self, text: &str, px_size: f32, use_bold: bool) -> f32 {
+        let font = if use_bold { &self.bold } else { &self.regular };
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let (metrics, _) = font.rasterize(ch, px_size);
+            width += metrics.advance_width;
+        }
+        width
+    }
+
+    pub fn draw_text_right(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        right_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: Color,
+        use_bold: bool,
+    ) -> f32 {
+        let w = self.measure_text(text, px_size, use_bold);
+        let start_x = right_x - w;
+        self.draw_text(pixmap, text, start_x, baseline_y, px_size, color, use_bold)
+    }
+
+    pub fn draw_text_center(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        center_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: Color,
+        use_bold: bool,
+    ) -> f32 {
+        let w = self.measure_text(text, px_size, use_bold);
+        let start_x = center_x - w / 2.0;
+        self.draw_text(pixmap, text, start_x, baseline_y, px_size, color, use_bold)
+    }
 }
 
 // --- SYSTEM RESOURCE MONITOR ---
@@ -241,10 +281,11 @@ impl SysStats {
     }
 }
 
-// --- VOLUME CONTROLLER ---
+// --- VOLUME & MICROPHONE CONTROLLER ---
 pub struct VolumeState {
     pub volume: f32, // 0.0 .. 1.0
     pub muted: bool,
+    pub mic_muted: bool,
     pub last_check: Instant,
 }
 
@@ -253,6 +294,7 @@ impl VolumeState {
         let mut v = Self {
             volume: 0.5,
             muted: false,
+            mic_muted: false,
             last_check: Instant::now() - Duration::from_secs(10),
         };
         v.update();
@@ -265,6 +307,7 @@ impl VolumeState {
         }
         self.last_check = Instant::now();
 
+        // Check sink volume & mute status
         if let Ok(output) = std::process::Command::new("wpctl")
             .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
             .output()
@@ -277,6 +320,17 @@ impl VolumeState {
                         self.volume = vol.clamp(0.0, 1.5);
                     }
                 }
+            }
+        }
+
+        // Check mic source mute status
+        if let Ok(output) = std::process::Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
+            .output()
+        {
+            if output.status.success() {
+                let text = String::from_utf8_lossy(&output.stdout);
+                self.mic_muted = text.contains("[MUTED]");
             }
         }
     }
@@ -302,13 +356,22 @@ impl VolumeState {
         crate::spawn_detached(cmd);
         self.last_check = Instant::now();
     }
+
+    pub fn toggle_mic_mute(&mut self) {
+        self.mic_muted = !self.mic_muted;
+        let mut cmd = std::process::Command::new("wpctl");
+        cmd.args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);
+        crate::spawn_detached(cmd);
+        self.last_check = Instant::now();
+    }
 }
 
 // --- MEDIA PLAYER MONITOR & CONTROLLER ---
 pub struct MediaState {
     pub title: String,
     pub artist: String,
-    pub status: String, // "Playing", "Paused", "Idle"
+    pub status: String,      // "Playing", "Paused", "Idle"
+    pub player_name: String, // "Spotify", "kdeconnect", etc.
     pub position_secs: f32,
     pub length_secs: f32,
     pub last_check: Instant,
@@ -320,6 +383,7 @@ impl MediaState {
             title: "No Media Playing".to_string(),
             artist: "System Audio".to_string(),
             status: "Idle".to_string(),
+            player_name: String::new(),
             position_secs: 0.0,
             length_secs: 0.0,
             last_check: Instant::now() - Duration::from_secs(10),
@@ -329,7 +393,7 @@ impl MediaState {
     }
 
     pub fn update(&mut self) {
-        if self.last_check.elapsed().as_millis() < 800 {
+        if self.last_check.elapsed().as_millis() < 750 {
             return;
         }
         self.last_check = Instant::now();
@@ -338,38 +402,48 @@ impl MediaState {
             .args([
                 "metadata",
                 "--format",
-                "{{status}}:::{{title}}:::{{artist}}:::{{position}}:::{{mpris:length}}",
+                "{{playerName}};;{{status}};;{{title}};;{{artist}};;{{position}};;{{mpris:length}}",
             ])
             .output();
 
         if let Ok(out) = output {
             if out.status.success() {
                 let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let parts: Vec<&str> = text.split(":::").collect();
-                if parts.len() >= 3 {
-                    let st = parts[0].trim();
+                let parts: Vec<&str> = text.split(";;").collect();
+                if parts.len() >= 4 {
+                    let p = parts[0].trim();
+                    self.player_name = p.to_string();
+
+                    let st = parts[1].trim();
                     self.status = if st.is_empty() {
                         "Idle".to_string()
                     } else {
                         st.to_string()
                     };
-                    let t = parts[1].trim();
+
+                    let t = parts[2].trim();
                     self.title = if t.is_empty() {
                         "Unknown Track".to_string()
                     } else {
                         t.to_string()
                     };
-                    let a = parts[2].trim();
+
+                    let a = parts[3].trim();
                     self.artist = if a.is_empty() {
                         "Unknown Artist".to_string()
                     } else {
                         a.to_string()
                     };
 
+                    self.position_secs = 0.0;
+                    self.length_secs = 0.0;
+
                     if parts.len() >= 5 {
-                        let pos_us: f32 = parts[3].trim().parse().unwrap_or(0.0);
-                        let len_us: f32 = parts[4].trim().parse().unwrap_or(0.0);
+                        let pos_us: f32 = parts[4].trim().parse().unwrap_or(0.0);
                         self.position_secs = pos_us / 1_000_000.0;
+                    }
+                    if parts.len() >= 6 {
+                        let len_us: f32 = parts[5].trim().parse().unwrap_or(0.0);
                         self.length_secs = len_us / 1_000_000.0;
                     }
                     return;
@@ -380,6 +454,7 @@ impl MediaState {
         self.status = "Idle".to_string();
         self.title = "No Media Playing".to_string();
         self.artist = "System Audio".to_string();
+        self.player_name = String::new();
         self.position_secs = 0.0;
         self.length_secs = 0.0;
     }
@@ -404,6 +479,16 @@ impl MediaState {
         crate::spawn_detached(cmd);
         self.last_check = Instant::now() - Duration::from_millis(600);
     }
+
+    pub fn seek(&mut self, pct: f32) {
+        if self.length_secs > 0.0 {
+            let target_sec = (pct * self.length_secs).max(0.0);
+            self.position_secs = target_sec;
+            let mut cmd = std::process::Command::new("playerctl");
+            cmd.args(["position", &format!("{:.2}", target_sec)]);
+            crate::spawn_detached(cmd);
+        }
+    }
 }
 
 // --- INTERACTIVE ACTIONS ---
@@ -412,10 +497,16 @@ pub enum WidgetAction {
     MediaPrev,
     MediaPlayPause,
     MediaNext,
+    MediaSeek(f32),
     VolumeDec,
     VolumeInc,
     VolumeMute,
+    MicMute,
     VolumeSeek(f32),
+    QuickScreenshot,
+    QuickSearch,
+    QuickTerminal,
+    QuickLock,
 }
 
 // --- WIDGETS DRAWER STATE ---
@@ -466,10 +557,11 @@ impl WidgetsDrawer {
         }
     }
 
-    pub fn drawer_bounds(&self, tab_x: f32, tab_y: f32) -> Rect {
+    pub fn drawer_bounds(&self, tab_x: f32, tab_y: f32, tab_height: f32) -> Rect {
         let slide_offset = (1.0 - self.progress) * -24.0;
         let x = tab_x + 8.0 + slide_offset;
-        let y = tab_y;
+        let dock_cy = tab_y + tab_height / 2.0;
+        let y = (dock_cy - DRAWER_HEIGHT / 2.0).max(10.0);
         Rect::from_xywh(x, y, DRAWER_WIDTH, DRAWER_HEIGHT).unwrap()
     }
 
@@ -477,6 +569,7 @@ impl WidgetsDrawer {
         &mut self,
         tab_x: f32,
         tab_y: f32,
+        tab_height: f32,
         cursor_pos: Option<(f64, f64)>,
     ) -> bool {
         let old_hover = self.hovered_action;
@@ -486,20 +579,49 @@ impl WidgetsDrawer {
             let cx = cx as f32;
             let cy = cy as f32;
 
-            let bounds = self.drawer_bounds(tab_x, tab_y);
+            let bounds = self.drawer_bounds(tab_x, tab_y, tab_height);
             if rect_contains(&bounds, cx, cy) {
                 let card_x = bounds.left() + 10.0;
                 let card_w = bounds.width() - 20.0;
 
-                // Media controls hit-testing
-                let media_y = bounds.top() + 92.0;
-                let btn_cy = media_y + 76.0;
+                // Card 2: Quick Action Toggles Strip
+                let quick_y = bounds.top() + 88.0;
+                let btn_gap = 6.0;
+                let q_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
+                let q_btn_h = 28.0;
+                let q_btn_y = quick_y + 7.0;
 
-                let prev_r = Rect::from_xywh(card_x + 58.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
-                let play_r = Rect::from_xywh(card_x + 104.0, btn_cy - 14.0, 42.0, 28.0).unwrap();
-                let next_r = Rect::from_xywh(card_x + 158.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
+                let left_x = card_x + 12.0;
+                let r_shot = Rect::from_xywh(left_x, q_btn_y, q_btn_w, q_btn_h).unwrap();
+                let r_search = Rect::from_xywh(left_x + q_btn_w + btn_gap, q_btn_y, q_btn_w, q_btn_h).unwrap();
+                let r_term = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 2.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
+                let r_lock = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 3.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
 
-                if rect_contains(&prev_r, cx, cy) {
+                if rect_contains(&r_shot, cx, cy) {
+                    self.hovered_action = Some(WidgetAction::QuickScreenshot);
+                } else if rect_contains(&r_search, cx, cy) {
+                    self.hovered_action = Some(WidgetAction::QuickSearch);
+                } else if rect_contains(&r_term, cx, cy) {
+                    self.hovered_action = Some(WidgetAction::QuickTerminal);
+                } else if rect_contains(&r_lock, cx, cy) {
+                    self.hovered_action = Some(WidgetAction::QuickLock);
+                }
+
+                // Card 3: Media controls & scrub bar
+                let media_y = bounds.top() + 138.0;
+                let bar_w = card_w - 24.0;
+                let media_bar_r = Rect::from_xywh(left_x, media_y + 57.0, bar_w, 12.0).unwrap();
+
+                let cx_btn = card_x + card_w / 2.0;
+                let btn_cy = media_y + 96.0;
+                let prev_r = Rect::from_xywh(cx_btn - 56.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
+                let play_r = Rect::from_xywh(cx_btn - 20.0, btn_cy - 14.0, 40.0, 28.0).unwrap();
+                let next_r = Rect::from_xywh(cx_btn + 22.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
+
+                if rect_contains(&media_bar_r, cx, cy) {
+                    let pct = ((cx - media_bar_r.left()) / media_bar_r.width()).clamp(0.0, 1.0);
+                    self.hovered_action = Some(WidgetAction::MediaSeek(pct));
+                } else if rect_contains(&prev_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaPrev);
                 } else if rect_contains(&play_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::MediaPlayPause);
@@ -507,15 +629,18 @@ impl WidgetsDrawer {
                     self.hovered_action = Some(WidgetAction::MediaNext);
                 }
 
-                // Volume controls hit-testing
-                let vol_y = bounds.top() + 310.0;
-                let vol_bar_r =
-                    Rect::from_xywh(card_x + 12.0, vol_y + 26.0, card_w - 24.0, 16.0).unwrap();
-                let dec_r = Rect::from_xywh(card_x + 12.0, vol_y + 49.0, 36.0, 25.0).unwrap();
-                let mute_r =
-                    Rect::from_xywh(card_x + 54.0, vol_y + 49.0, card_w - 108.0, 25.0).unwrap();
-                let inc_r =
-                    Rect::from_xywh(card_x + card_w - 48.0, vol_y + 49.0, 36.0, 25.0).unwrap();
+                // Card 5: Volume controls & buttons
+                let vol_y = bounds.top() + 362.0;
+                let vol_bar_r = Rect::from_xywh(left_x, vol_y + 24.0, bar_w, 14.0).unwrap();
+
+                let v_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
+                let v_btn_h = 24.0;
+                let v_btn_y = vol_y + 49.0;
+
+                let dec_r = Rect::from_xywh(left_x, v_btn_y, v_btn_w, v_btn_h).unwrap();
+                let mute_r = Rect::from_xywh(left_x + v_btn_w + btn_gap, v_btn_y, v_btn_w, v_btn_h).unwrap();
+                let mic_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 2.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
+                let inc_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 3.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
 
                 if rect_contains(&vol_bar_r, cx, cy) {
                     let pct = ((cx - vol_bar_r.left()) / vol_bar_r.width()).clamp(0.0, 1.0);
@@ -524,6 +649,8 @@ impl WidgetsDrawer {
                     self.hovered_action = Some(WidgetAction::VolumeDec);
                 } else if rect_contains(&mute_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::VolumeMute);
+                } else if rect_contains(&mic_r, cx, cy) {
+                    self.hovered_action = Some(WidgetAction::MicMute);
                 } else if rect_contains(&inc_r, cx, cy) {
                     self.hovered_action = Some(WidgetAction::VolumeInc);
                 }
@@ -538,10 +665,30 @@ impl WidgetsDrawer {
             WidgetAction::MediaPrev => self.media.previous(),
             WidgetAction::MediaPlayPause => self.media.play_pause(),
             WidgetAction::MediaNext => self.media.next(),
+            WidgetAction::MediaSeek(pct) => self.media.seek(pct),
             WidgetAction::VolumeDec => self.volume.step_volume(-0.05),
             WidgetAction::VolumeInc => self.volume.step_volume(0.05),
             WidgetAction::VolumeMute => self.volume.toggle_mute(),
+            WidgetAction::MicMute => self.volume.toggle_mic_mute(),
             WidgetAction::VolumeSeek(pct) => self.volume.set_volume(pct),
+            WidgetAction::QuickScreenshot => {
+                let mut cmd = std::process::Command::new("spectacle");
+                cmd.arg("-r");
+                crate::spawn_detached(cmd);
+            }
+            WidgetAction::QuickSearch => {
+                let cmd = std::process::Command::new("krunner");
+                crate::spawn_detached(cmd);
+            }
+            WidgetAction::QuickTerminal => {
+                let cmd = std::process::Command::new("konsole");
+                crate::spawn_detached(cmd);
+            }
+            WidgetAction::QuickLock => {
+                let mut cmd = std::process::Command::new("loginctl");
+                cmd.arg("lock-session");
+                crate::spawn_detached(cmd);
+            }
         }
     }
 
@@ -550,6 +697,7 @@ impl WidgetsDrawer {
         pixmap: &mut PixmapMut,
         tab_x: f32,
         tab_y: f32,
+        tab_height: f32,
         palette: &NeobrutalistPalette,
         font: Option<&FontEngine>,
         dock_alpha: f32,
@@ -564,7 +712,7 @@ impl WidgetsDrawer {
         self.media.update();
 
         let alpha = (self.progress * dock_alpha).clamp(0.0, 1.0);
-        let bounds = self.drawer_bounds(tab_x, tab_y);
+        let bounds = self.drawer_bounds(tab_x, tab_y, tab_height);
 
         // 1. OUTER DRAWER CONTAINER (Frosted acrylic glass with dynamic accent border)
         if let Some(panel_p) = build_rounded_rect(
@@ -596,31 +744,36 @@ impl WidgetsDrawer {
 
         let card_x = bounds.left() + 10.0;
         let card_w = bounds.width() - 20.0;
+        let left_x = card_x + 12.0;
+        let right_x = card_x + card_w - 12.0;
+        let bar_w = card_w - 24.0;
 
-        // --- CARD 1: CLOCK & DATE ---
+        // --- CARD 1: CLOCK, DATE & UPTIME (Modern Split Header) ---
         let clock_y = bounds.top() + 10.0;
-        let clock_h = 74.0;
+        let clock_h = 70.0;
         self.render_card_background(pixmap, card_x, clock_y, card_w, clock_h, alpha);
 
         let (time_str, am_pm, date_str) = get_current_time_and_date();
+        let uptime_str = get_system_uptime();
+
         if let Some(f) = font {
-            // Big modern 12-hour Clock text with seconds (e.g. 07:19:50)
+            // Left: Big modern 12-hour Clock text with seconds
             let time_color = Color::from_rgba8(255, 255, 255, (255.0 * alpha) as u8);
             let end_x = f.draw_text(
                 pixmap,
                 &time_str,
-                card_x + 14.0,
-                clock_y + 38.0,
+                left_x,
+                clock_y + 36.0,
                 24.0,
                 time_color,
                 true,
             );
 
-            // AM/PM badge pill next to time
-            let pill_x = end_x + 8.0;
-            let pill_y = clock_y + 21.0;
-            let pill_w = 30.0;
-            let pill_h = 18.0;
+            // AM/PM badge pill aligned cleanly next to time digits
+            let pill_x = end_x + 6.0;
+            let pill_y = clock_y + 20.0;
+            let pill_w = 28.0;
+            let pill_h = 17.0;
             if let Some(pp) = build_rounded_rect(pill_x, pill_y, pill_w, pill_h, 4.0) {
                 let mut pill_paint = Paint::default();
                 pill_paint.anti_alias = true;
@@ -638,53 +791,163 @@ impl WidgetsDrawer {
                 pixmap.stroke_path(&pp, &pill_border, &stroke, Transform::identity(), None);
 
                 let am_pm_color = Color::from_rgba8(ar, ag, ab, (255.0 * alpha) as u8);
-                f.draw_text(
+                f.draw_text_center(
                     pixmap,
                     am_pm,
-                    pill_x + 5.5,
-                    clock_y + 34.0,
-                    10.5,
+                    pill_x + pill_w / 2.0,
+                    clock_y + 32.5,
+                    9.5,
                     am_pm_color,
                     true,
                 );
             }
 
-            // Subtitle Date text
+            // Top Right: Live Uptime pill badge
+            let up_w = f.measure_text(&uptime_str, 9.5, true);
+            let up_pill_w = up_w + 14.0;
+            let up_pill_x = right_x - up_pill_w;
+            let up_pill_y = clock_y + 18.0;
+            let up_pill_h = 19.0;
+            if let Some(up_p) = build_rounded_rect(up_pill_x, up_pill_y, up_pill_w, up_pill_h, 5.0) {
+                let mut up_paint = Paint::default();
+                up_paint.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                up_paint.set_color_rgba8(ar, ag, ab, (30.0 * alpha) as u8);
+                pixmap.fill_path(&up_p, &up_paint, FillRule::Winding, Transform::identity(), None);
+
+                let mut up_border = Paint::default();
+                up_border.anti_alias = true;
+                up_border.set_color_rgba8(ar, ag, ab, (180.0 * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.2;
+                pixmap.stroke_path(&up_p, &up_border, &stroke, Transform::identity(), None);
+
+                let up_color = Color::from_rgba8(ar, ag, ab, (240.0 * alpha) as u8);
+                f.draw_text_center(
+                    pixmap,
+                    &uptime_str,
+                    up_pill_x + up_pill_w / 2.0,
+                    clock_y + 31.5,
+                    9.5,
+                    up_color,
+                    true,
+                );
+            }
+
+            // Bottom Left: Subtitle Date text
             let date_color = Color::from_rgba8(210, 218, 230, (200.0 * alpha) as u8);
             f.draw_text(
                 pixmap,
                 &date_str,
-                card_x + 14.0,
-                clock_y + 60.0,
-                11.5,
+                left_x,
+                clock_y + 57.0,
+                11.0,
                 date_color,
                 false,
             );
+
+            // Bottom Right: System OS info
+            let os_color = Color::from_rgba8(160, 172, 190, (150.0 * alpha) as u8);
+            f.draw_text_right(
+                pixmap,
+                "ARCH LINUX",
+                right_x,
+                clock_y + 57.0,
+                9.0,
+                os_color,
+                true,
+            );
         }
 
-        // --- CARD 2: NOW PLAYING MEDIA ---
-        let media_y = bounds.top() + 92.0;
-        let media_h = 106.0;
+        // --- CARD 2: QUICK ACTION TOGGLES STRIP ---
+        let quick_y = bounds.top() + 88.0;
+        let quick_h = 42.0;
+        self.render_card_background(pixmap, card_x, quick_y, card_w, quick_h, alpha);
+
+        let btn_gap = 6.0;
+        let q_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
+        let q_btn_h = 28.0;
+        let q_btn_y = quick_y + 7.0;
+
+        // Button 1: Screenshot
+        let r_shot = Rect::from_xywh(left_x, q_btn_y, q_btn_w, q_btn_h).unwrap();
+        let shot_hover = self.hovered_action == Some(WidgetAction::QuickScreenshot);
+        self.render_button_frame(pixmap, &r_shot, shot_hover, palette, alpha);
+        self.draw_camera_icon(pixmap, r_shot.left() + r_shot.width() / 2.0, q_btn_y + q_btn_h / 2.0, alpha);
+
+        // Button 2: Search / KRunner
+        let r_search = Rect::from_xywh(left_x + q_btn_w + btn_gap, q_btn_y, q_btn_w, q_btn_h).unwrap();
+        let search_hover = self.hovered_action == Some(WidgetAction::QuickSearch);
+        self.render_button_frame(pixmap, &r_search, search_hover, palette, alpha);
+        self.draw_search_icon(pixmap, r_search.left() + r_search.width() / 2.0, q_btn_y + q_btn_h / 2.0, alpha);
+
+        // Button 3: Terminal
+        let r_term = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 2.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
+        let term_hover = self.hovered_action == Some(WidgetAction::QuickTerminal);
+        self.render_button_frame(pixmap, &r_term, term_hover, palette, alpha);
+        self.draw_terminal_icon(pixmap, r_term.left() + r_term.width() / 2.0, q_btn_y + q_btn_h / 2.0, alpha);
+
+        // Button 4: Lock Session
+        let r_lock = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 3.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
+        let lock_hover = self.hovered_action == Some(WidgetAction::QuickLock);
+        self.render_button_frame(pixmap, &r_lock, lock_hover, palette, alpha);
+        self.draw_lock_icon(pixmap, r_lock.left() + r_lock.width() / 2.0, q_btn_y + q_btn_h / 2.0, alpha);
+
+        // --- CARD 3: NOW PLAYING MEDIA (with Progress Scrub Bar) ---
+        let media_y = bounds.top() + 138.0;
+        let media_h = 120.0;
         self.render_card_background(pixmap, card_x, media_y, card_w, media_h, alpha);
+
+        let is_playing = self.media.status.eq_ignore_ascii_case("playing");
+        let is_paused = self.media.status.eq_ignore_ascii_case("paused");
 
         if let Some(f) = font {
             // Status tag
-            let is_playing = self.media.status.eq_ignore_ascii_case("playing");
-            let tag_text = if is_playing { "NOW PLAYING" } else { "MEDIA IDLE" };
-            let tag_color = if is_playing {
-                Color::from_rgba8(
+            let (tag_text, tag_color) = if is_playing {
+                ("NOW PLAYING", Color::from_rgba8(
                     (palette.accent_primary.red() * 255.0) as u8,
                     (palette.accent_primary.green() * 255.0) as u8,
                     (palette.accent_primary.blue() * 255.0) as u8,
                     (240.0 * alpha) as u8,
-                )
+                ))
+            } else if is_paused {
+                ("PAUSED", Color::from_rgba8(230, 190, 130, (220.0 * alpha) as u8))
             } else {
-                Color::from_rgba8(160, 170, 185, (160.0 * alpha) as u8)
+                ("MEDIA IDLE", Color::from_rgba8(160, 170, 185, (160.0 * alpha) as u8))
             };
-            f.draw_text(pixmap, tag_text, card_x + 14.0, media_y + 20.0, 9.5, tag_color, true);
+            f.draw_text(pixmap, tag_text, left_x, media_y + 18.0, 9.5, tag_color, true);
 
-            // Title (truncated)
-            let max_chars = 26;
+            // Source / Player tag badge (e.g. [Spotify], [KDE Connect])
+            if !self.media.player_name.is_empty() {
+                let p_name = self.media.player_name.to_uppercase();
+                let p_w = f.measure_text(&p_name, 8.5, true);
+                let p_pill_w = p_w + 10.0;
+                let p_pill_x = right_x - p_pill_w;
+                let p_pill_y = media_y + 8.0;
+                let p_pill_h = 15.0;
+
+                if let Some(pp) = build_rounded_rect(p_pill_x, p_pill_y, p_pill_w, p_pill_h, 3.5) {
+                    let mut pp_paint = Paint::default();
+                    pp_paint.anti_alias = true;
+                    pp_paint.set_color_rgba8(255, 255, 255, (25.0 * alpha) as u8);
+                    pixmap.fill_path(&pp, &pp_paint, FillRule::Winding, Transform::identity(), None);
+
+                    let mut pp_border = Paint::default();
+                    pp_border.anti_alias = true;
+                    pp_border.set_color_rgba8(255, 255, 255, (60.0 * alpha) as u8);
+                    let mut s = Stroke::default();
+                    s.width = 1.0;
+                    pixmap.stroke_path(&pp, &pp_border, &s, Transform::identity(), None);
+
+                    let p_color = Color::from_rgba8(220, 228, 238, (200.0 * alpha) as u8);
+                    f.draw_text_center(pixmap, &p_name, p_pill_x + p_pill_w / 2.0, media_y + 19.0, 8.5, p_color, true);
+                }
+            }
+
+            // Title (clean truncation to bar width)
+            let max_chars = 28;
             let display_title = if self.media.title.chars().count() > max_chars {
                 let t: String = self.media.title.chars().take(max_chars - 3).collect();
                 format!("{t}...")
@@ -692,18 +955,10 @@ impl WidgetsDrawer {
                 self.media.title.clone()
             };
             let title_color = Color::from_rgba8(255, 255, 255, (245.0 * alpha) as u8);
-            f.draw_text(
-                pixmap,
-                &display_title,
-                card_x + 14.0,
-                media_y + 38.0,
-                12.5,
-                title_color,
-                true,
-            );
+            f.draw_text(pixmap, &display_title, left_x, media_y + 35.0, 12.0, title_color, true);
 
             // Artist
-            let max_artist = 30;
+            let max_artist = 32;
             let display_artist = if self.media.artist.chars().count() > max_artist {
                 let a: String = self.media.artist.chars().take(max_artist - 3).collect();
                 format!("{a}...")
@@ -711,22 +966,36 @@ impl WidgetsDrawer {
                 self.media.artist.clone()
             };
             let artist_color = Color::from_rgba8(180, 190, 205, (180.0 * alpha) as u8);
-            f.draw_text(
-                pixmap,
-                &display_artist,
-                card_x + 14.0,
-                media_y + 53.0,
-                10.5,
-                artist_color,
-                false,
-            );
+            f.draw_text(pixmap, &display_artist, left_x, media_y + 49.0, 10.0, artist_color, false);
+        }
+
+        // Track Progress Scrub Bar
+        let media_progress = if self.media.length_secs > 0.0 {
+            (self.media.position_secs / self.media.length_secs).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let track_bar_y = media_y + 58.0;
+        self.render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, media_progress, palette, alpha);
+
+        if let Some(f) = font {
+            // Elapsed time on left, total duration on right
+            let time_sub_color = Color::from_rgba8(160, 172, 190, (170.0 * alpha) as u8);
+            let elapsed_str = format_duration(self.media.position_secs);
+            f.draw_text(pixmap, &elapsed_str, left_x, media_y + 73.0, 9.0, time_sub_color, false);
+
+            if self.media.length_secs > 0.0 {
+                let dur_str = format_duration(self.media.length_secs);
+                f.draw_text_right(pixmap, &dur_str, right_x, media_y + 73.0, 9.0, time_sub_color, false);
+            }
         }
 
         // Media Controls row
-        let btn_cy = media_y + 76.0;
-        let prev_r = Rect::from_xywh(card_x + 58.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
-        let play_r = Rect::from_xywh(card_x + 104.0, btn_cy - 14.0, 42.0, 28.0).unwrap();
-        let next_r = Rect::from_xywh(card_x + 158.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
+        let cx_btn = card_x + card_w / 2.0;
+        let btn_cy = media_y + 96.0;
+        let prev_r = Rect::from_xywh(cx_btn - 56.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
+        let play_r = Rect::from_xywh(cx_btn - 20.0, btn_cy - 14.0, 40.0, 28.0).unwrap();
+        let next_r = Rect::from_xywh(cx_btn + 22.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
 
         // Prev button
         let prev_hover = self.hovered_action == Some(WidgetAction::MediaPrev);
@@ -735,7 +1004,6 @@ impl WidgetsDrawer {
 
         // Play / Pause button
         let play_hover = self.hovered_action == Some(WidgetAction::MediaPlayPause);
-        let is_playing = self.media.status.eq_ignore_ascii_case("playing");
         self.render_button_frame(pixmap, &play_r, play_hover, palette, alpha);
         if is_playing {
             self.draw_pause_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, alpha);
@@ -748,91 +1016,64 @@ impl WidgetsDrawer {
         self.render_button_frame(pixmap, &next_r, next_hover, palette, alpha);
         self.draw_next_icon(pixmap, next_r.left() + next_r.width() / 2.0, btn_cy, alpha);
 
-        // --- CARD 3: SYSTEM MONITOR ---
-        let sys_y = bounds.top() + 206.0;
-        let sys_h = 96.0;
+        // --- CARD 4: SYSTEM MONITOR ---
+        let sys_y = bounds.top() + 266.0;
+        let sys_h = 88.0;
         self.render_card_background(pixmap, card_x, sys_y, card_w, sys_h, alpha);
 
         if let Some(f) = font {
             let header_color = Color::from_rgba8(160, 170, 185, (160.0 * alpha) as u8);
-            f.draw_text(
-                pixmap,
-                "SYSTEM MONITOR",
-                card_x + 14.0,
-                sys_y + 20.0,
-                9.5,
-                header_color,
-                true,
-            );
+            f.draw_text(pixmap, "SYSTEM MONITOR", left_x, sys_y + 18.0, 9.5, header_color, true);
 
-            // CPU Label & Value
+            // CPU Label & Exact Right-Aligned Value
             let cpu_label_color = Color::from_rgba8(255, 255, 255, (230.0 * alpha) as u8);
-            f.draw_text(pixmap, "CPU", card_x + 14.0, sys_y + 38.0, 11.0, cpu_label_color, true);
+            f.draw_text(pixmap, "CPU", left_x, sys_y + 34.0, 11.0, cpu_label_color, true);
             let cpu_val = format!("{:.0}%", self.sys_stats.cpu_pct);
-            f.draw_text(
-                pixmap,
-                &cpu_val,
-                card_x + card_w - 46.0,
-                sys_y + 38.0,
-                11.0,
-                cpu_label_color,
-                false,
-            );
+            f.draw_text_right(pixmap, &cpu_val, right_x, sys_y + 34.0, 11.0, cpu_label_color, false);
         }
 
         // CPU Meter Bar
-        let cpu_bar_x = card_x + 14.0;
-        let cpu_bar_y = sys_y + 44.0;
-        let bar_w = card_w - 28.0;
+        let cpu_bar_y = sys_y + 40.0;
         self.render_progress_bar(
             pixmap,
-            cpu_bar_x,
+            left_x,
             cpu_bar_y,
             bar_w,
-            6.0,
+            5.0,
             self.sys_stats.cpu_pct / 100.0,
             palette,
             alpha,
         );
 
         if let Some(f) = font {
-            // RAM Label & Value
+            // RAM Label & Exact Right-Aligned Value
             let ram_label_color = Color::from_rgba8(255, 255, 255, (230.0 * alpha) as u8);
-            f.draw_text(pixmap, "RAM", card_x + 14.0, sys_y + 68.0, 11.0, ram_label_color, true);
+            f.draw_text(pixmap, "RAM", left_x, sys_y + 62.0, 11.0, ram_label_color, true);
             let ram_val = format!("{:.1} / {:.1} GB", self.sys_stats.ram_used_gb, self.sys_stats.ram_total_gb);
-            f.draw_text(
-                pixmap,
-                &ram_val,
-                card_x + card_w - 95.0,
-                sys_y + 68.0,
-                10.5,
-                ram_label_color,
-                false,
-            );
+            f.draw_text_right(pixmap, &ram_val, right_x, sys_y + 62.0, 10.5, ram_label_color, false);
         }
 
         // RAM Meter Bar
-        let ram_bar_x = card_x + 14.0;
-        let ram_bar_y = sys_y + 74.0;
+        let ram_bar_y = sys_y + 68.0;
         self.render_progress_bar(
             pixmap,
-            ram_bar_x,
+            left_x,
             ram_bar_y,
             bar_w,
-            6.0,
+            5.0,
             self.sys_stats.ram_pct / 100.0,
             palette,
             alpha,
         );
 
-        // --- CARD 4: VOLUME CONTROL ---
-        let vol_y = bounds.top() + 310.0;
-        let vol_h = 84.0;
+        // --- CARD 5: VOLUME & MICROPHONE CONTROL ---
+        let vol_y = bounds.top() + 362.0;
+        let vol_h = 86.0;
         self.render_card_background(pixmap, card_x, vol_y, card_w, vol_h, alpha);
 
         if let Some(f) = font {
             let header_color = Color::from_rgba8(160, 170, 185, (160.0 * alpha) as u8);
-            f.draw_text(pixmap, "VOLUME", card_x + 14.0, vol_y + 20.0, 9.5, header_color, true);
+            f.draw_text(pixmap, "VOLUME", left_x, vol_y + 18.0, 9.5, header_color, true);
 
             let vol_pct_str = if self.volume.muted {
                 "MUTED".to_string()
@@ -844,54 +1085,58 @@ impl WidgetsDrawer {
             } else {
                 Color::from_rgba8(255, 255, 255, (230.0 * alpha) as u8)
             };
-            f.draw_text(
-                pixmap,
-                &vol_pct_str,
-                card_x + card_w - 55.0,
-                vol_y + 20.0,
-                10.5,
-                vol_color,
-                true,
-            );
+            f.draw_text_right(pixmap, &vol_pct_str, right_x, vol_y + 18.0, 10.5, vol_color, true);
         }
 
         // Interactive Volume Slider Bar
-        let vol_bar_x = card_x + 14.0;
-        let vol_bar_y = vol_y + 27.0;
+        let vol_bar_y = vol_y + 25.0;
         let vol_fill = if self.volume.muted { 0.0 } else { self.volume.volume.clamp(0.0, 1.0) };
-        self.render_progress_bar(
-            pixmap,
-            vol_bar_x,
-            vol_bar_y,
-            bar_w,
-            12.0,
-            vol_fill,
-            palette,
-            alpha,
-        );
+        self.render_progress_bar(pixmap, left_x, vol_bar_y, bar_w, 10.0, vol_fill, palette, alpha);
 
-        // Volume step [-] button
-        let dec_r = Rect::from_xywh(card_x + 14.0, vol_y + 49.0, 36.0, 24.0).unwrap();
+        // 4 Symmetrically Balanced Buttons: [-], [MUTE], [MIC], [+]
+        let v_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
+        let v_btn_h = 24.0;
+        let v_btn_y = vol_y + 49.0;
+
+        // Button 1: Volume step [-] button
+        let dec_r = Rect::from_xywh(left_x, v_btn_y, v_btn_w, v_btn_h).unwrap();
         let dec_hover = self.hovered_action == Some(WidgetAction::VolumeDec);
         self.render_button_frame(pixmap, &dec_r, dec_hover, palette, alpha);
         self.draw_minus_icon(pixmap, dec_r.left() + dec_r.width() / 2.0, dec_r.top() + dec_r.height() / 2.0, alpha);
 
-        // Mute / Unmute Toggle Button
-        let mute_r = Rect::from_xywh(card_x + 58.0, vol_y + 49.0, card_w - 116.0, 24.0).unwrap();
+        // Button 2: Speaker Mute / Unmute Toggle Button (Mathematically Centered!)
+        let mute_r = Rect::from_xywh(left_x + v_btn_w + btn_gap, v_btn_y, v_btn_w, v_btn_h).unwrap();
         let mute_hover = self.hovered_action == Some(WidgetAction::VolumeMute);
         self.render_button_frame(pixmap, &mute_r, mute_hover, palette, alpha);
         if let Some(f) = font {
             let mute_label = if self.volume.muted { "UNMUTE" } else { "MUTE" };
             let mute_color = if self.volume.muted {
-                Color::from_rgba8(240, 140, 140, (230.0 * alpha) as u8)
+                Color::from_rgba8(240, 130, 130, (230.0 * alpha) as u8)
             } else {
                 Color::from_rgba8(220, 226, 235, (210.0 * alpha) as u8)
             };
-            f.draw_text(pixmap, mute_label, card_x + 104.0, vol_y + 65.0, 10.5, mute_color, true);
+            f.draw_text_center(pixmap, mute_label, mute_r.left() + mute_r.width() / 2.0, v_btn_y + 16.0, 9.5, mute_color, true);
         }
 
-        // Volume step [+] button
-        let inc_r = Rect::from_xywh(card_x + card_w - 50.0, vol_y + 49.0, 36.0, 24.0).unwrap();
+        // Button 3: Microphone Mute Toggle Button (Mathematically Centered!)
+        let mic_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 2.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
+        let mic_hover = self.hovered_action == Some(WidgetAction::MicMute);
+        self.render_button_frame(pixmap, &mic_r, mic_hover, palette, alpha);
+        if let Some(f) = font {
+            let mic_label = if self.volume.mic_muted { "MIC OFF" } else { "MIC ON" };
+            let mic_color = if self.volume.mic_muted {
+                Color::from_rgba8(240, 130, 130, (230.0 * alpha) as u8)
+            } else {
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                Color::from_rgba8(ar, ag, ab, (240.0 * alpha) as u8)
+            };
+            f.draw_text_center(pixmap, mic_label, mic_r.left() + mic_r.width() / 2.0, v_btn_y + 16.0, 9.5, mic_color, true);
+        }
+
+        // Button 4: Volume step [+] button
+        let inc_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 3.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
         let inc_hover = self.hovered_action == Some(WidgetAction::VolumeInc);
         self.render_button_frame(pixmap, &inc_r, inc_hover, palette, alpha);
         self.draw_plus_icon(pixmap, inc_r.left() + inc_r.width() / 2.0, inc_r.top() + inc_r.height() / 2.0, alpha);
@@ -906,52 +1151,49 @@ impl WidgetsDrawer {
         h: f32,
         alpha: f32,
     ) {
-        if let Some(cp) = build_rounded_rect(x, y, w, h, 10.0) {
-            let mut bg_paint = Paint::default();
-            bg_paint.anti_alias = true;
-            bg_paint.set_color_rgba8(255, 255, 255, (14.0 * alpha) as u8);
-            pixmap.fill_path(&cp, &bg_paint, FillRule::Winding, Transform::identity(), None);
+        if let Some(p) = build_rounded_rect(x, y, w, h, 10.0) {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color_rgba8(255, 255, 255, (14.0 * alpha) as u8);
+            pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
 
-            let mut border_paint = Paint::default();
-            border_paint.anti_alias = true;
-            border_paint.set_color_rgba8(255, 255, 255, (28.0 * alpha) as u8);
-            let mut s = Stroke::default();
-            s.width = 1.0;
-            pixmap.stroke_path(&cp, &border_paint, &s, Transform::identity(), None);
+            let mut border = Paint::default();
+            border.anti_alias = true;
+            border.set_color_rgba8(255, 255, 255, (28.0 * alpha) as u8);
+            let mut stroke = Stroke::default();
+            stroke.width = 1.0;
+            pixmap.stroke_path(&p, &border, &stroke, Transform::identity(), None);
         }
     }
 
     fn render_button_frame(
         &self,
         pixmap: &mut PixmapMut,
-        rect: &Rect,
-        hovered: bool,
+        r: &Rect,
+        hover: bool,
         palette: &NeobrutalistPalette,
         alpha: f32,
     ) {
-        if let Some(bp) = build_rounded_rect(rect.left(), rect.top(), rect.width(), rect.height(), 7.0) {
+        if let Some(p) = build_rounded_rect(r.left(), r.top(), r.width(), r.height(), 7.0) {
             let mut paint = Paint::default();
             paint.anti_alias = true;
-            if hovered {
-                paint.set_color_rgba8(255, 255, 255, (40.0 * alpha) as u8);
-            } else {
-                paint.set_color_rgba8(255, 255, 255, (18.0 * alpha) as u8);
-            }
-            pixmap.fill_path(&bp, &paint, FillRule::Winding, Transform::identity(), None);
+            let fill_alpha = if hover { 48.0 } else { 20.0 };
+            paint.set_color_rgba8(255, 255, 255, (fill_alpha * alpha) as u8);
+            pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
 
-            let mut border_paint = Paint::default();
-            border_paint.anti_alias = true;
-            if hovered {
+            let mut border = Paint::default();
+            border.anti_alias = true;
+            if hover {
                 let ar = (palette.accent_primary.red() * 255.0) as u8;
                 let ag = (palette.accent_primary.green() * 255.0) as u8;
                 let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                border_paint.set_color_rgba8(ar, ag, ab, (220.0 * alpha) as u8);
+                border.set_color_rgba8(ar, ag, ab, (240.0 * alpha) as u8);
             } else {
-                border_paint.set_color_rgba8(255, 255, 255, (30.0 * alpha) as u8);
+                border.set_color_rgba8(255, 255, 255, (40.0 * alpha) as u8);
             }
-            let mut s = Stroke::default();
-            s.width = 1.0;
-            pixmap.stroke_path(&bp, &border_paint, &s, Transform::identity(), None);
+            let mut stroke = Stroke::default();
+            stroke.width = if hover { 1.4 } else { 1.0 };
+            pixmap.stroke_path(&p, &border, &stroke, Transform::identity(), None);
         }
     }
 
@@ -962,45 +1204,132 @@ impl WidgetsDrawer {
         y: f32,
         w: f32,
         h: f32,
-        fill_ratio: f32,
+        pct: f32,
         palette: &NeobrutalistPalette,
         alpha: f32,
     ) {
-        let r = h / 2.0;
-        // Background track
-        if let Some(tp) = build_rounded_rect(x, y, w, h, r) {
-            let mut bg_paint = Paint::default();
-            bg_paint.anti_alias = true;
-            bg_paint.set_color_rgba8(255, 255, 255, (25.0 * alpha) as u8);
-            pixmap.fill_path(&tp, &bg_paint, FillRule::Winding, Transform::identity(), None);
+        let radius = h / 2.0;
+
+        // Background Track
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
         }
 
-        // Fill bar
-        let fill_w = (w * fill_ratio.clamp(0.0, 1.0)).max(r * 2.0);
-        if fill_ratio > 0.02 {
-            if let Some(fp) = build_rounded_rect(x, y, fill_w, h, r) {
-                let mut fill_paint = Paint::default();
-                fill_paint.anti_alias = true;
-                let ar = (palette.accent_primary.red() * 255.0) as u8;
-                let ag = (palette.accent_primary.green() * 255.0) as u8;
-                let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                fill_paint.set_color_rgba8(ar, ag, ab, (220.0 * alpha) as u8);
-                pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
-            }
+        // Active Fill Bar
+        let fill_w = (w * pct.clamp(0.0, 1.0)).max(radius * 2.0);
+        if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+            let ar = (palette.accent_primary.red() * 255.0) as u8;
+            let ag = (palette.accent_primary.green() * 255.0) as u8;
+            let ab = (palette.accent_primary.blue() * 255.0) as u8;
+            fill_paint.set_color_rgba8(ar, ag, ab, (235.0 * alpha) as u8);
+            pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
         }
     }
 
-    // --- VECTOR ICONS ---
-    fn draw_play_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+    // --- VECTOR ICONS (STRICTLY NO EMOJIS) ---
+    fn draw_camera_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.3;
+
+        // Camera body
+        if let Some(body) = build_rounded_rect(cx - 7.0, cy - 4.0, 14.0, 9.5, 2.0) {
+            pixmap.stroke_path(&body, &paint, &stroke, Transform::identity(), None);
+        }
+        // Top bump / flash
+        let bump = Rect::from_xywh(cx - 4.0, cy - 6.0, 4.5, 2.0).unwrap();
+        pixmap.fill_rect(bump, &paint, Transform::identity(), None);
+        // Center lens
+        if let Some(lens) = build_rounded_rect(cx - 2.5, cy - 1.7, 5.0, 5.0, 2.5) {
+            pixmap.stroke_path(&lens, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn draw_search_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.4;
+
+        // Magnifier lens circle
+        if let Some(lens) = build_rounded_rect(cx - 5.5, cy - 5.5, 8.5, 8.5, 4.25) {
+            pixmap.stroke_path(&lens, &paint, &stroke, Transform::identity(), None);
+        }
+        // Handle line
         let mut pb = PathBuilder::new();
-        pb.move_to(cx - 4.0, cy - 6.0);
-        pb.line_to(cx + 6.0, cy);
-        pb.line_to(cx - 4.0, cy + 6.0);
-        pb.close();
+        pb.move_to(cx + 1.5, cy + 1.5);
+        pb.line_to(cx + 5.5, cy + 5.5);
         if let Some(p) = pb.finish() {
-            let mut paint = Paint::default();
-            paint.anti_alias = true;
-            paint.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
+            let mut s = Stroke::default();
+            s.width = 1.7;
+            pixmap.stroke_path(&p, &paint, &s, Transform::identity(), None);
+        }
+    }
+
+    fn draw_terminal_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.5;
+
+        // Prompt chevron `>`
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 5.5, cy - 4.5);
+        pb.line_to(cx - 1.5, cy - 1.0);
+        pb.line_to(cx - 5.5, cy + 2.5);
+        if let Some(p) = pb.finish() {
+            pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        }
+
+        // Underscore cursor `_`
+        let cursor = Rect::from_xywh(cx + 0.5, cy + 1.5, 5.0, 1.8).unwrap();
+        pixmap.fill_rect(cursor, &paint, Transform::identity(), None);
+    }
+
+    fn draw_lock_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+
+        // Padlock body
+        if let Some(body) = build_rounded_rect(cx - 5.0, cy - 1.0, 10.0, 7.5, 1.8) {
+            pixmap.fill_path(&body, &paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        // Shackle arch
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 3.2, cy - 1.0);
+        pb.line_to(cx - 3.2, cy - 3.8);
+        pb.cubic_to(cx - 3.2, cy - 6.2, cx + 3.2, cy - 6.2, cx + 3.2, cy - 3.8);
+        pb.line_to(cx + 3.2, cy - 1.0);
+        if let Some(p) = pb.finish() {
+            let mut stroke = Stroke::default();
+            stroke.width = 1.4;
+            pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        }
+    }
+
+    fn draw_play_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
+
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx - 4.5, cy - 6.5);
+        pb.line_to(cx + 6.5, cy);
+        pb.line_to(cx - 4.5, cy + 6.5);
+        pb.close();
+
+        if let Some(p) = pb.finish() {
             pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
     }
@@ -1010,8 +1339,8 @@ impl WidgetsDrawer {
         paint.anti_alias = true;
         paint.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
 
-        let bar1 = Rect::from_xywh(cx - 5.0, cy - 6.0, 3.2, 12.0).unwrap();
-        let bar2 = Rect::from_xywh(cx + 1.8, cy - 6.0, 3.2, 12.0).unwrap();
+        let bar1 = Rect::from_xywh(cx - 5.5, cy - 6.5, 3.5, 13.0).unwrap();
+        let bar2 = Rect::from_xywh(cx + 2.0, cy - 6.5, 3.5, 13.0).unwrap();
         pixmap.fill_rect(bar1, &paint, Transform::identity(), None);
         pixmap.fill_rect(bar2, &paint, Transform::identity(), None);
     }
@@ -1019,18 +1348,17 @@ impl WidgetsDrawer {
     fn draw_prev_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        paint.set_color_rgba8(240, 245, 255, (220.0 * alpha) as u8);
+        paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
 
-        // Left vertical bar
-        let bar = Rect::from_xywh(cx - 6.0, cy - 5.0, 2.0, 10.0).unwrap();
+        let bar = Rect::from_xywh(cx - 6.5, cy - 5.5, 2.0, 11.0).unwrap();
         pixmap.fill_rect(bar, &paint, Transform::identity(), None);
 
-        // Left-pointing triangle
         let mut pb = PathBuilder::new();
-        pb.move_to(cx + 5.0, cy - 5.0);
-        pb.line_to(cx - 3.0, cy);
-        pb.line_to(cx + 5.0, cy + 5.0);
+        pb.move_to(cx + 5.5, cy - 5.5);
+        pb.line_to(cx - 3.5, cy);
+        pb.line_to(cx + 5.5, cy + 5.5);
         pb.close();
+
         if let Some(p) = pb.finish() {
             pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
@@ -1039,21 +1367,20 @@ impl WidgetsDrawer {
     fn draw_next_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
         let mut paint = Paint::default();
         paint.anti_alias = true;
-        paint.set_color_rgba8(240, 245, 255, (220.0 * alpha) as u8);
+        paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
 
-        // Right-pointing triangle
+        let bar = Rect::from_xywh(cx + 4.5, cy - 5.5, 2.0, 11.0).unwrap();
+        pixmap.fill_rect(bar, &paint, Transform::identity(), None);
+
         let mut pb = PathBuilder::new();
-        pb.move_to(cx - 5.0, cy - 5.0);
-        pb.line_to(cx + 3.0, cy);
-        pb.line_to(cx - 5.0, cy + 5.0);
+        pb.move_to(cx - 5.5, cy - 5.5);
+        pb.line_to(cx + 3.5, cy);
+        pb.line_to(cx - 5.5, cy + 5.5);
         pb.close();
+
         if let Some(p) = pb.finish() {
             pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
         }
-
-        // Right vertical bar
-        let bar = Rect::from_xywh(cx + 4.0, cy - 5.0, 2.0, 10.0).unwrap();
-        pixmap.fill_rect(bar, &paint, Transform::identity(), None);
     }
 
     fn draw_minus_icon(&self, pixmap: &mut PixmapMut, cx: f32, cy: f32, alpha: f32) {
@@ -1100,6 +1427,31 @@ fn get_current_time_and_date() -> (String, &'static str, String) {
     (time_str, am_pm, date_str)
 }
 
+fn get_system_uptime() -> String {
+    if let Ok(content) = fs::read_to_string("/proc/uptime") {
+        if let Some(first) = content.split_whitespace().next() {
+            if let Ok(secs) = first.parse::<f64>() {
+                let total_secs = secs as u64;
+                let hours = total_secs / 3600;
+                let mins = (total_secs % 3600) / 60;
+                if hours > 0 {
+                    return format!("up {}h {}m", hours, mins);
+                } else {
+                    return format!("up {}m", mins);
+                }
+            }
+        }
+    }
+    "up 1m".to_string()
+}
+
+fn format_duration(seconds: f32) -> String {
+    let s = seconds.max(0.0) as u32;
+    let m = s / 60;
+    let rem_s = s % 60;
+    format!("{:02}:{:02}", m, rem_s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1123,10 +1475,24 @@ mod tests {
     }
 
     #[test]
+    fn test_uptime_reading() {
+        let up = get_system_uptime();
+        assert!(up.starts_with("up "), "Uptime should start with 'up '");
+        assert!(up.contains('m'), "Uptime should contain minutes marker 'm'");
+    }
+
+    #[test]
+    fn test_format_duration() {
+        assert_eq!(format_duration(0.0), "00:00");
+        assert_eq!(format_duration(65.0), "01:05");
+        assert_eq!(format_duration(185.0), "03:05");
+    }
+
+    #[test]
     fn test_widgets_drawer_spring_and_bounds() {
         let mut drawer = WidgetsDrawer::new();
         drawer.target_progress = 1.0;
-        let bounds = drawer.drawer_bounds(52.0, 100.0);
+        let bounds = drawer.drawer_bounds(52.0, 100.0, 404.0);
         assert_eq!(bounds.width(), DRAWER_WIDTH);
         assert_eq!(bounds.height(), DRAWER_HEIGHT);
 
