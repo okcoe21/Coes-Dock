@@ -413,6 +413,11 @@ struct CurvedSidebar {
     stats_page_was_visible: bool,
     next_stats_sample: Option<Instant>,
     next_wifi_query: Option<Instant>,
+
+    // Notifications burst rate limiting and coalesced redraw
+    last_notif_redraw: Instant,
+    notif_burst_count: u32,
+    notif_burst_reset: Instant,
 }
 
 const TAB_WIDTH: f32 = 52.0;
@@ -858,6 +863,14 @@ impl CurvedSidebar {
                             self.services.fetch_next_event(ev.ics_path.clone(), ev.source.clone());
                         }
                     }
+                } else if let Some(n) = card.as_any_mut_notifications() {
+                    if n.pending_clear {
+                        n.pending_clear = false;
+                        self.services.clear_all_notifications();
+                    }
+                    while let Some(id) = n.pending_dismiss.pop() {
+                        self.services.dismiss_notification(id);
+                    }
                 }
             }
         }
@@ -1123,6 +1136,73 @@ impl CurvedSidebar {
                                 ev.in_flight = false;
                             }
                         }
+                    }
+                }
+                "notif_initial" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(items) = boxed.downcast::<Vec<services::NotificationItem>>() {
+                            self.widgets.update_notifications_initial(*items);
+                            if self.revealed_progress > 0.01 {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                "notif_new" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(item) = boxed.downcast::<services::NotificationItem>() {
+                            let now = Instant::now();
+                            if now.duration_since(self.notif_burst_reset) >= Duration::from_secs(1) {
+                                self.notif_burst_count = 0;
+                                self.notif_burst_reset = now;
+                            }
+                            if self.notif_burst_count < 50 {
+                                self.notif_burst_count += 1;
+                                self.widgets.add_notification(*item);
+                                if self.revealed_progress > 0.01 {
+                                    if now.duration_since(self.last_notif_redraw) >= Duration::from_millis(100) {
+                                        self.needs_redraw = true;
+                                        self.last_notif_redraw = now;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "notif_updated" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(item) = boxed.downcast::<services::NotificationItem>() {
+                            self.widgets.update_notification(*item);
+                            if self.revealed_progress > 0.01 {
+                                let now = Instant::now();
+                                if now.duration_since(self.last_notif_redraw) >= Duration::from_millis(100) {
+                                    self.needs_redraw = true;
+                                    self.last_notif_redraw = now;
+                                }
+                            }
+                        }
+                    }
+                }
+                "notif_removed" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(id) = boxed.downcast::<u64>() {
+                            self.widgets.remove_notification(*id);
+                            if self.revealed_progress > 0.01 {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                "notif_cleared" => {
+                    self.widgets.clear_notifications();
+                    if self.revealed_progress > 0.01 {
+                        self.needs_redraw = true;
+                    }
+                }
+                "notif_unavailable" => {
+                    self.widgets.set_notifications_available(false);
+                    if self.revealed_progress > 0.01 {
+                        self.needs_redraw = true;
                     }
                 }
                 _ => {}
@@ -3332,6 +3412,9 @@ fn main() {
         stats_page_was_visible: false,
         next_stats_sample: None,
         next_wifi_query: None,
+        last_notif_redraw: Instant::now(),
+        notif_burst_count: 0,
+        notif_burst_reset: Instant::now(),
     };
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)

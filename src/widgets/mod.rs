@@ -23,7 +23,7 @@ pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
     BatteryCard, BrightnessCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
-    NetworkStatsCard, NextEventCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard,
+    NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard,
     QuickActionsCard, TemperatureCard, TogglesCard, VolumeCard, WeatherCard,
 };
 #[allow(unused_imports)]
@@ -61,6 +61,7 @@ pub struct WidgetsDrawer {
     pub app_state: AppState,
     pub state_dirty: bool,
     pub state_save_at: Option<Instant>,
+    pub unread_notifications: usize,
 }
 
 impl WidgetsDrawer {
@@ -112,6 +113,7 @@ impl WidgetsDrawer {
                     config.calendar.ics_path.clone(),
                     config.calendar.source.clone(),
                 )),
+                Box::new(NotificationCard::new()),
             ],
         );
 
@@ -164,6 +166,7 @@ impl WidgetsDrawer {
             app_state,
             state_dirty: false,
             state_save_at: None,
+            unread_notifications: 0,
         }
     }
 
@@ -186,6 +189,9 @@ impl WidgetsDrawer {
             return;
         }
         self.unfocus_all();
+        if new_page == Page::Tools {
+            self.unread_notifications = 0;
+        }
         self.active_page = new_page;
         self.app_state.last_page = new_page;
         self.state_dirty = true;
@@ -402,6 +408,82 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn update_notifications_initial(&mut self, items: Vec<crate::services::NotificationItem>) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.set_initial(items);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn add_notification(&mut self, item: crate::services::NotificationItem) {
+        if self.active_page != Page::Tools {
+            self.unread_notifications = (self.unread_notifications + 1).min(100);
+        }
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.add_item(item, self.config.notif.max_history);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_notification(&mut self, item: crate::services::NotificationItem) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.update_item(item);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn remove_notification(&mut self, id: u64) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.remove_item(id);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn clear_notifications(&mut self) {
+        self.unread_notifications = 0;
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.clear_items();
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn set_notifications_available(&mut self, avail: bool) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(n) = card.as_any_mut_notifications() {
+                    n.set_available(avail);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
     pub fn is_mic_muted(&self) -> bool {
         if let Some(cards) = self.cards.get(&Page::Controls) {
             for card in cards {
@@ -450,6 +532,9 @@ impl WidgetsDrawer {
 
     pub fn on_drawer_open(&mut self) {
         self.reset_sys_stats_baseline();
+        if self.active_page == Page::Tools {
+            self.unread_notifications = 0;
+        }
 
         if let Some(cards) = self.cards.get_mut(&Page::Controls) {
             for card in cards {
@@ -1138,7 +1223,37 @@ impl WidgetsDrawer {
             match page {
                 Page::Controls => draw::draw_controls_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
                 Page::Stats => draw::draw_stats_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
-                Page::Tools => draw::draw_tools_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
+                Page::Tools => {
+                    draw::draw_tools_tab_icon(pixmap, cx, cy, is_active, alpha, palette);
+                    if self.unread_notifications > 0 {
+                        let count_str = if self.unread_notifications > 9 {
+                            "9+".to_string()
+                        } else {
+                            format!("{}", self.unread_notifications)
+                        };
+                        let badge_w = if self.unread_notifications > 9 { 18.0 } else { 13.0 };
+                        let badge_h = 12.0;
+                        let badge_x = tab_r.left() + tab_w - badge_w - 3.0;
+                        let badge_y = tab_r.top() + 4.0;
+                        if let Some(badge_pill) = build_rounded_rect(badge_x, badge_y, badge_w, badge_h, 6.0) {
+                            let mut bp = Paint::default();
+                            bp.anti_alias = true;
+                            bp.set_color_rgba8(255, 75, 75, (230.0 * alpha) as u8);
+                            pixmap.fill_path(&badge_pill, &bp, FillRule::Winding, Transform::identity(), None);
+                        }
+                        if let Some(f) = font {
+                            f.draw_text_center(
+                                pixmap,
+                                &count_str,
+                                badge_x + badge_w / 2.0,
+                                badge_y + 9.5,
+                                8.5,
+                                tiny_skia::Color::from_rgba8(255, 255, 255, (255.0 * alpha) as u8),
+                                true,
+                            );
+                        }
+                    }
+                }
                 Page::Fun => draw::draw_fun_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
             }
         }
@@ -2020,5 +2135,145 @@ pub mod tests {
         assert_eq!(card.pending_sink, Some(52));
         assert!(card.sinks[0].is_default);
         assert!(!card.sinks[1].is_default);
+    }
+
+    #[test]
+    fn test_notification_card_height_and_growth_capping() {
+        let mut card = NotificationCard::new();
+        assert_eq!(card.height(), 54.0, "Empty notification card height should be 54.0");
+
+        // 1 item: 32 + 46 + 8 = 86.0
+        card.items.push(crate::services::NotificationItem {
+            id: 1,
+            app: "test".to_string(),
+            summary: "s".to_string(),
+            body: "b".to_string(),
+            timestamp_secs: 100,
+        });
+        assert_eq!(card.height(), 86.0);
+
+        // 5 items: 32 + 5 * 46 + 8 = 270.0
+        for i in 2..=5 {
+            card.items.push(crate::services::NotificationItem {
+                id: i,
+                app: "test".to_string(),
+                summary: "s".to_string(),
+                body: "b".to_string(),
+                timestamp_secs: 100,
+            });
+        }
+        assert_eq!(card.height(), 270.0);
+
+        // 6 items: capped to 5 rows + "+N more" line (22.0) = 292.0
+        card.items.push(crate::services::NotificationItem {
+            id: 6,
+            app: "test".to_string(),
+            summary: "s".to_string(),
+            body: "b".to_string(),
+            timestamp_secs: 100,
+        });
+        assert_eq!(card.height(), 292.0);
+
+        // 50 items: remains capped at 292.0
+        for i in 7..=50 {
+            card.items.push(crate::services::NotificationItem {
+                id: i,
+                app: "test".to_string(),
+                summary: "s".to_string(),
+                body: "b".to_string(),
+                timestamp_secs: 100,
+            });
+        }
+        assert_eq!(card.height(), 292.0, "Height must be capped with no unbounded growth");
+
+        // When unavailable: height is 0.0
+        card.set_available(false);
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+    }
+
+    #[test]
+    fn test_notification_card_hit_testing_and_two_step_clear() {
+        let mut card = NotificationCard::new();
+        card.items.push(crate::services::NotificationItem {
+            id: 42,
+            app: "matrix".to_string(),
+            summary: "Ping".to_string(),
+            body: "Are you there?".to_string(),
+            timestamp_secs: 100,
+        });
+
+        let card_r = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
+
+        // 1. Dismiss button [x] hit area: right_x - 20.0 to right_x (238.0 to 258.0), row_y + 2.0 to row_y + 22.0 (28.0 to 48.0)
+        let dismiss_hit = card.hit_test(&card_r, (248.0, 36.0));
+        assert_eq!(dismiss_hit, Some(WidgetAction::DismissNotification(42)));
+
+        // Clicking on the row body (e.g. left_x, center) must do nothing
+        let body_hit = card.hit_test(&card_r, (50.0, 36.0));
+        assert_eq!(body_hit, None, "Clicking row body must do nothing");
+
+        // Trigger dismiss event
+        card.on_event(WidgetAction::DismissNotification(42), 248.0, &card_r);
+        assert_eq!(card.pending_dismiss, vec![42]);
+
+        // 2. Clear All button hit test: top right header area (e.g. x = 220.0, y = 14.0)
+        let clear_hit = card.hit_test(&card_r, (220.0, 14.0));
+        assert_eq!(clear_hit, Some(WidgetAction::ClearAllNotifications));
+
+        // First click: enters confirming state
+        assert!(!card.confirming_clear);
+        card.on_event(WidgetAction::ClearAllNotifications, 220.0, &card_r);
+        assert!(card.confirming_clear, "First click must change to confirming state");
+        assert!(card.confirm_deadline.is_some());
+        assert!(!card.pending_clear, "First click must NOT clear");
+
+        // If 3 seconds elapse, tick resets confirmation
+        let expired_time = card.confirm_deadline.unwrap() + Duration::from_millis(100);
+        let tick_changed = card.tick(expired_time, true);
+        assert!(tick_changed);
+        assert!(!card.confirming_clear, "Confirmation must expire after 3 seconds");
+
+        // Re-enter confirmation and do second click -> pending_clear is set
+        card.on_event(WidgetAction::ClearAllNotifications, 220.0, &card_r);
+        assert!(card.confirming_clear);
+        card.on_event(WidgetAction::ClearAllNotifications, 220.0, &card_r);
+        assert!(!card.confirming_clear);
+        assert!(card.pending_clear, "Second click must trigger clear");
+    }
+
+    #[test]
+    fn test_tools_tab_unread_badge_logic() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.active_page = Page::Controls;
+        assert_eq!(drawer.unread_notifications, 0);
+
+        // Add 5 notifications while on Controls page
+        for i in 1..=5 {
+            drawer.add_notification(crate::services::NotificationItem {
+                id: i,
+                app: "test".to_string(),
+                summary: "msg".to_string(),
+                body: "txt".to_string(),
+                timestamp_secs: 100,
+            });
+        }
+        assert_eq!(drawer.unread_notifications, 5);
+
+        // Add 10 more (total 15) -> memory counter exceeds 9, caps at "9+" when rendered
+        for i in 6..=15 {
+            drawer.add_notification(crate::services::NotificationItem {
+                id: i,
+                app: "test".to_string(),
+                summary: "msg".to_string(),
+                body: "txt".to_string(),
+                timestamp_secs: 100,
+            });
+        }
+        assert_eq!(drawer.unread_notifications, 15);
+
+        // Switch to Tools page -> unread notifications reset to 0
+        drawer.switch_page(Page::Tools);
+        assert_eq!(drawer.unread_notifications, 0, "Viewing Tools page must clear unread count");
     }
 }

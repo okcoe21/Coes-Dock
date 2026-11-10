@@ -148,11 +148,17 @@ impl Default for StatsConfig {
 #[serde(default)]
 pub struct NotifConfig {
     pub max_history: usize,
+    pub persist: bool,
+    pub max_age_days: u32,
 }
 
 impl Default for NotifConfig {
     fn default() -> Self {
-        Self { max_history: 50 }
+        Self {
+            max_history: 50,
+            persist: true,
+            max_age_days: 7,
+        }
     }
 }
 
@@ -297,6 +303,7 @@ impl Config {
     pub fn validate_and_clamp(&mut self) {
         self.stats.interval_ms = self.stats.interval_ms.clamp(250, 10000);
         self.notif.max_history = self.notif.max_history.clamp(0, 100);
+        self.notif.max_age_days = self.notif.max_age_days.clamp(0, 90);
 
         if self.weather.units != "imperial" {
             self.weather.units = "metric".to_string();

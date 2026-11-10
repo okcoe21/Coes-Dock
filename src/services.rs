@@ -102,6 +102,21 @@ pub struct NextEventData {
     pub start_timestamp: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NotificationItem {
+    pub id: u64,
+    pub app: String,
+    pub summary: String,
+    pub body: String,
+    pub timestamp_secs: u64,
+}
+
+pub enum NotificationCommand {
+    Dismiss(u64),
+    ClearAll,
+    Shutdown,
+}
+
 pub struct ServiceResponse {
     pub key: &'static str,
     pub payload: Result<Box<dyn Any + Send>, String>,
@@ -340,6 +355,7 @@ pub struct Services {
     notifier: Arc<EventFdNotifier>,
     mic_meter: Arc<MicMeter>,
     sampler_state: Arc<Mutex<crate::sampler::SamplerState>>,
+    notif_cmd_tx: Sender<NotificationCommand>,
 }
 
 impl Services {
@@ -364,12 +380,33 @@ impl Services {
                 .spawn(move || worker_loop(worker_shared))?;
         }
 
+        let (notif_cmd_tx, notif_cmd_rx) = channel();
+        let notif_resp_tx = shared.response_tx.clone();
+        let notif_notifier = notifier.clone();
+        let notif_path = crate::paths::notifications_path();
+        let notif_cfg = crate::config::Config::load_or_create().notif;
+
+        std::thread::Builder::new()
+            .name("notif_monitor".to_string())
+            .spawn(move || {
+                notification_monitor_loop(
+                    notif_cmd_rx,
+                    notif_resp_tx,
+                    notif_notifier,
+                    notif_path,
+                    notif_cfg.persist,
+                    notif_cfg.max_history,
+                    notif_cfg.max_age_days,
+                );
+            })?;
+
         Ok(Self {
             shared,
             response_rx,
             notifier,
             mic_meter,
             sampler_state,
+            notif_cmd_tx,
         })
     }
 
@@ -760,11 +797,28 @@ impl Services {
             Box::new(res)
         });
     }
+
+    pub fn dismiss_notification(&self, id: u64) {
+        let tx = self.notif_cmd_tx.clone();
+        self.spawn("notif_dismiss", move || {
+            let _ = tx.send(NotificationCommand::Dismiss(id));
+            Box::new(())
+        });
+    }
+
+    pub fn clear_all_notifications(&self) {
+        let tx = self.notif_cmd_tx.clone();
+        self.spawn("notif_clear_all", move || {
+            let _ = tx.send(NotificationCommand::ClearAll);
+            Box::new(())
+        });
+    }
 }
 
 impl Drop for Services {
     fn drop(&mut self) {
         self.mic_meter.stop();
+        let _ = self.notif_cmd_tx.send(NotificationCommand::Shutdown);
         let mut q = self.shared.queue.lock().unwrap();
         q.shutdown = true;
         self.shared.cond.notify_all();
@@ -1630,6 +1684,615 @@ fn which_exists(cmd: &str) -> bool {
         .unwrap_or(false)
 }
 
+// --- NOTIFICATION MONITOR & STORAGE ---
+
+enum MonitorEvent {
+    Line(String),
+    Command(NotificationCommand),
+    ChildExited,
+}
+
+pub fn parse_busctl_json_line(line: &str) -> Option<(String, u32, String, String)> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if v.get("type").and_then(|t| t.as_str()) != Some("method_call") {
+        return None;
+    }
+    if v.get("member").and_then(|m| m.as_str()) != Some("Notify") {
+        return None;
+    }
+    let data = v.get("payload")?.get("data")?.as_array()?;
+    if data.len() < 5 {
+        return None;
+    }
+    let app = data[0].as_str()?.to_string();
+    let replaces_id = data[1].as_u64()? as u32;
+    let summary = data[3].as_str()?.to_string();
+    let body = data[4].as_str()?.to_string();
+    Some((app, replaces_id, summary, body))
+}
+
+pub fn parse_dbus_monitor_output(text: &str) -> Option<(String, u32, String, String)> {
+    if !text.contains("member=Notify") || !text.contains("org.freedesktop.Notifications") {
+        return None;
+    }
+    fn extract_string(l: &str) -> Option<&str> {
+        let trimmed = l.trim();
+        let s = trimmed.strip_prefix("string \"")?;
+        s.strip_suffix('"')
+    }
+
+    let mut lines = text.lines().map(|l| l.trim());
+    let _ = lines.find(|l| l.contains("member=Notify"))?;
+
+    let mut app = None;
+    let mut replaces_id = None;
+    let mut summary = None;
+    let mut body = None;
+
+    let mut state = 0;
+    for l in lines {
+        match state {
+            0 => {
+                if let Some(s) = extract_string(l) {
+                    app = Some(s.to_string());
+                    state = 1;
+                }
+            }
+            1 => {
+                if let Some(val_str) = l.strip_prefix("uint32 ") {
+                    if let Ok(id) = val_str.parse::<u32>() {
+                        replaces_id = Some(id);
+                        state = 2;
+                    }
+                }
+            }
+            2 => {
+                if extract_string(l).is_some() {
+                    state = 3;
+                }
+            }
+            3 => {
+                if let Some(s) = extract_string(l) {
+                    summary = Some(s.to_string());
+                    state = 4;
+                }
+            }
+            4 => {
+                if let Some(s) = extract_string(l) {
+                    body = Some(s.to_string());
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+
+    if let (Some(a), Some(r), Some(s), Some(b)) = (app, replaces_id, summary, body) {
+        Some((a, r, s, b))
+    } else {
+        None
+    }
+}
+
+pub fn sanitize_notification_text(raw: &str, max_chars: usize) -> String {
+    // 1. Strip markup tags: <...>
+    let mut in_tag = false;
+    let mut stripped = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c == '<' {
+            in_tag = true;
+        } else if c == '>' && in_tag {
+            in_tag = false;
+        } else if !in_tag {
+            stripped.push(c);
+        }
+    }
+
+    // 2. Decode basic entities: &amp; &lt; &gt; &quot; &#39; &apos;
+    let decoded = stripped
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+
+    // 3. Remove control characters (preserve \n and \t)
+    let normalized = decoded.replace("\r\n", "\n").replace('\r', "\n");
+    let mut cleaned = String::with_capacity(normalized.len());
+    for c in normalized.chars() {
+        if !c.is_control() || c == '\n' || c == '\t' {
+            cleaned.push(c);
+        }
+    }
+
+    // 4. Cap on char boundaries
+    cleaned.chars().take(max_chars).collect()
+}
+
+pub fn sanitize_single_line_text(raw: &str, max_chars: usize) -> String {
+    let s = sanitize_notification_text(raw, max_chars);
+    let single = s.replace(['\n', '\t'], " ");
+    single.trim().chars().take(max_chars).collect()
+}
+
+pub fn format_relative_time(timestamp_secs: u64, now_secs: u64) -> String {
+    let diff = now_secs.saturating_sub(timestamp_secs);
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        format!("{}m ago", diff / 60)
+    } else if diff < 86400 {
+        format!("{}h ago", diff / 3600)
+    } else {
+        format!("{}d ago", diff / 86400)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IngestResult {
+    DroppedEmpty,
+    DroppedDuplicate,
+    Updated(NotificationItem),
+    Appended(NotificationItem),
+    IgnoredOwnApp,
+}
+
+pub fn ingest_notification(
+    items: &mut Vec<NotificationItem>,
+    next_id: &mut u64,
+    app: &str,
+    replaces_id: u32,
+    summary: &str,
+    body: &str,
+    now_secs: u64,
+    max_history: usize,
+) -> IngestResult {
+    if app == "curved-sidebar" {
+        return IngestResult::IgnoredOwnApp;
+    }
+
+    let clean_app = sanitize_single_line_text(app, 64);
+    let clean_summary = sanitize_single_line_text(summary, 200);
+    let clean_body = sanitize_notification_text(body, 500);
+
+    // Rule: Skip items with empty summary AND empty body
+    if clean_summary.trim().is_empty() && clean_body.trim().is_empty() {
+        return IngestResult::DroppedEmpty;
+    }
+
+    // Rule: Drop incoming item identical in app+summary+body to the previous one within 5 seconds
+    if let Some(prev) = items.first() {
+        if prev.app == clean_app && prev.summary == clean_summary && prev.body == clean_body {
+            if now_secs.saturating_sub(prev.timestamp_secs) <= 5 {
+                return IngestResult::DroppedDuplicate;
+            }
+        }
+    }
+
+    // Rule: if replaces_id is non-zero and the same app has a recent entry (last 10 minutes), update that entry instead of appending
+    if replaces_id != 0 {
+        if let Some(existing) = items
+            .iter_mut()
+            .find(|it| it.app == clean_app && now_secs.saturating_sub(it.timestamp_secs) <= 600)
+        {
+            existing.summary = clean_summary;
+            existing.body = clean_body;
+            existing.timestamp_secs = now_secs;
+            return IngestResult::Updated(existing.clone());
+        }
+    }
+
+    // Otherwise append (insert at front: index 0 is most recent)
+    let item = NotificationItem {
+        id: *next_id,
+        app: clean_app,
+        summary: clean_summary,
+        body: clean_body,
+        timestamp_secs: now_secs,
+    };
+    *next_id += 1;
+    items.insert(0, item.clone());
+    if items.len() > max_history {
+        items.truncate(max_history);
+    }
+    IngestResult::Appended(item)
+}
+
+pub fn load_persisted_notifications(
+    path: &Path,
+    max_history: usize,
+    max_age_days: u32,
+    now_secs: u64,
+) -> Vec<NotificationItem> {
+    if !path.exists() {
+        return Vec::new();
+    }
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("[SERVICES] Failed to read notifications file {}: {e}", path.display());
+            return Vec::new();
+        }
+    };
+    let raw_items: Vec<NotificationItem> = match serde_json::from_str(&content) {
+        Ok(items) => items,
+        Err(e) => {
+            eprintln!("[SERVICES] Corrupt notifications JSON {}: {e}, starting empty", path.display());
+            return Vec::new();
+        }
+    };
+
+    let max_age_secs = (max_age_days as u64) * 86400;
+    let mut filtered = Vec::new();
+    for it in raw_items {
+        if max_age_days == 0 || now_secs.saturating_sub(it.timestamp_secs) <= max_age_secs {
+            filtered.push(it);
+        }
+    }
+    filtered.truncate(max_history);
+    filtered
+}
+
+pub fn save_persisted_notifications(path: &Path, items: &[NotificationItem]) -> std::io::Result<()> {
+    if let Some(_parent) = path.parent() {
+        let _ = crate::paths::ensure_data_dir();
+    }
+    let tmp_path = path.with_extension(format!("tmp.{}", std::process::id()));
+    let json_bytes = serde_json::to_vec_pretty(items)
+        .map_err(std::io::Error::other)?;
+
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
+
+    use std::io::Write;
+    file.write_all(&json_bytes)?;
+    file.sync_all()?;
+    drop(file);
+
+    std::fs::rename(&tmp_path, path)?;
+    Ok(())
+}
+
+fn spawn_monitor_child() -> Result<(std::process::Child, bool), std::io::Error> {
+    use std::os::unix::process::CommandExt;
+
+    // First try busctl
+    let mut cmd = Command::new("busctl");
+    cmd.args([
+        "--user",
+        "monitor",
+        "--json=short",
+        "--match=type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+    ]);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+
+    match cmd.spawn() {
+        Ok(child) => Ok((child, true)), // true = is_busctl
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Try fallback dbus-monitor
+            let mut dbus_cmd = Command::new("dbus-monitor");
+            dbus_cmd.args([
+                "--session",
+                "type='method_call',interface='org.freedesktop.Notifications',member='Notify'",
+            ]);
+            dbus_cmd.stdin(Stdio::null());
+            dbus_cmd.stdout(Stdio::piped());
+            dbus_cmd.stderr(Stdio::null());
+
+            unsafe {
+                dbus_cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    Ok(())
+                });
+            }
+
+            match dbus_cmd.spawn() {
+                Ok(child) => Ok((child, false)), // false = dbus-monitor
+                Err(err) => Err(err),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn spawn_reader_thread(
+    child: &mut std::process::Child,
+    event_tx: Sender<MonitorEvent>,
+) -> Option<std::thread::JoinHandle<()>> {
+    let stdout = child.stdout.take()?;
+    thread::Builder::new()
+        .name("notif_reader".to_string())
+        .spawn(move || {
+            use std::io::{BufRead, BufReader};
+            let reader = BufReader::new(stdout);
+            for line_res in reader.lines() {
+                match line_res {
+                    Ok(line) => {
+                        if event_tx.send(MonitorEvent::Line(line)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = event_tx.send(MonitorEvent::ChildExited);
+        })
+        .ok()
+}
+
+fn notification_monitor_loop(
+    cmd_rx: Receiver<NotificationCommand>,
+    response_tx: Sender<ServiceResponse>,
+    notifier: Arc<EventFdNotifier>,
+    notif_path: PathBuf,
+    persist: bool,
+    max_history: usize,
+    max_age_days: u32,
+) {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+
+    let mut items = if persist {
+        load_persisted_notifications(&notif_path, max_history, max_age_days, now_secs)
+    } else {
+        Vec::new()
+    };
+
+    let mut next_id = items.iter().map(|it| it.id).max().unwrap_or(0) + 1;
+
+    // Send initial snapshot to main thread
+    let _ = response_tx.send(ServiceResponse {
+        key: "notif_initial",
+        payload: Ok(Box::new(items.clone())),
+    });
+    notifier.notify();
+
+    let (event_tx, event_rx) = channel::<MonitorEvent>();
+
+    // Forward commands from cmd_rx to event_tx
+    let cmd_fwd_tx = event_tx.clone();
+    let cmd_fwd_thread = thread::Builder::new()
+        .name("notif_cmd_fwd".to_string())
+        .spawn(move || {
+            while let Ok(cmd) = cmd_rx.recv() {
+                let is_shutdown = matches!(cmd, NotificationCommand::Shutdown);
+                let _ = cmd_fwd_tx.send(MonitorEvent::Command(cmd));
+                if is_shutdown {
+                    break;
+                }
+            }
+        });
+
+    let (mut child, mut is_busctl) = match spawn_monitor_child() {
+        Ok(res) => res,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("[SERVICES] Neither busctl nor dbus-monitor found (ENOENT), disabling notifications feature");
+            let _ = response_tx.send(ServiceResponse {
+                key: "notif_unavailable",
+                payload: Ok(Box::new(())),
+            });
+            notifier.notify();
+            return;
+        }
+        Err(e) => {
+            eprintln!("[SERVICES] Failed to spawn initial notification monitor: {e}");
+            return;
+        }
+    };
+
+    let mut child_spawn_time = Instant::now();
+    let mut backoff = Duration::from_secs(1);
+    let mut reader_join = spawn_reader_thread(&mut child, event_tx.clone());
+
+    let mut save_deadline: Option<Instant> = None;
+    let mut is_dirty = false;
+
+    loop {
+        let timeout = match save_deadline {
+            Some(dl) => {
+                let now = Instant::now();
+                if now >= dl {
+                    Duration::ZERO
+                } else {
+                    dl.duration_since(now)
+                }
+            }
+            None => Duration::from_millis(500),
+        };
+
+        let ev = match event_rx.recv_timeout(timeout) {
+            Ok(event) => Some(event),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+
+        // Check if debounced save deadline has elapsed
+        if let Some(dl) = save_deadline {
+            if Instant::now() >= dl {
+                if is_dirty && persist {
+                    let _ = save_persisted_notifications(&notif_path, &items);
+                    is_dirty = false;
+                }
+                save_deadline = None;
+            }
+        }
+
+        match ev {
+            Some(MonitorEvent::Line(line)) => {
+                let parsed = if is_busctl {
+                    parse_busctl_json_line(&line)
+                } else {
+                    parse_dbus_monitor_output(&line)
+                };
+
+                if let Some((app, replaces_id, summary, body)) = parsed {
+                    let current_secs = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+
+                    match ingest_notification(
+                        &mut items,
+                        &mut next_id,
+                        &app,
+                        replaces_id,
+                        &summary,
+                        &body,
+                        current_secs,
+                        max_history,
+                    ) {
+                        IngestResult::Appended(item) => {
+                            is_dirty = true;
+                            if persist {
+                                save_deadline = Some(Instant::now() + Duration::from_millis(500));
+                            }
+                            let _ = response_tx.send(ServiceResponse {
+                                key: "notif_new",
+                                payload: Ok(Box::new(item)),
+                            });
+                            notifier.notify();
+                        }
+                        IngestResult::Updated(item) => {
+                            is_dirty = true;
+                            if persist {
+                                save_deadline = Some(Instant::now() + Duration::from_millis(500));
+                            }
+                            let _ = response_tx.send(ServiceResponse {
+                                key: "notif_updated",
+                                payload: Ok(Box::new(item)),
+                            });
+                            notifier.notify();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some(MonitorEvent::Command(cmd)) => match cmd {
+                NotificationCommand::Dismiss(id) => {
+                    if let Some(pos) = items.iter().position(|it| it.id == id) {
+                        items.remove(pos);
+                        is_dirty = true;
+                        if persist {
+                            save_deadline = Some(Instant::now() + Duration::from_millis(500));
+                        }
+                        let _ = response_tx.send(ServiceResponse {
+                            key: "notif_removed",
+                            payload: Ok(Box::new(id)),
+                        });
+                        notifier.notify();
+                    }
+                }
+                NotificationCommand::ClearAll => {
+                    items.clear();
+                    is_dirty = true;
+                    if persist {
+                        save_deadline = Some(Instant::now() + Duration::from_millis(500));
+                    }
+                    let _ = response_tx.send(ServiceResponse {
+                        key: "notif_cleared",
+                        payload: Ok(Box::new(())),
+                    });
+                    notifier.notify();
+                }
+                NotificationCommand::Shutdown => {
+                    if is_dirty && persist {
+                        let _ = save_persisted_notifications(&notif_path, &items);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(join) = reader_join.take() {
+                        let _ = join.join();
+                    }
+                    break;
+                }
+            },
+            Some(MonitorEvent::ChildExited) => {
+                let _ = child.wait();
+                if let Some(join) = reader_join.take() {
+                    let _ = join.join();
+                }
+
+                if child_spawn_time.elapsed() >= Duration::from_secs(60) {
+                    backoff = Duration::from_secs(1);
+                } else {
+                    backoff = (backoff * 2).min(Duration::from_secs(10));
+                }
+
+                let wake_at = Instant::now() + backoff;
+                let mut shutdown = false;
+                while Instant::now() < wake_at {
+                    let rem = wake_at.saturating_duration_since(Instant::now());
+                    if let Ok(ev) = event_rx.recv_timeout(rem) {
+                        if let MonitorEvent::Command(NotificationCommand::Shutdown) = ev {
+                            shutdown = true;
+                            break;
+                        }
+                    }
+                }
+
+                if shutdown {
+                    if is_dirty && persist {
+                        let _ = save_persisted_notifications(&notif_path, &items);
+                    }
+                    break;
+                }
+
+                match spawn_monitor_child() {
+                    Ok((new_child, new_is_busctl)) => {
+                        child = new_child;
+                        is_busctl = new_is_busctl;
+                        child_spawn_time = Instant::now();
+                        reader_join = spawn_reader_thread(&mut child, event_tx.clone());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        let _ = response_tx.send(ServiceResponse {
+                            key: "notif_unavailable",
+                            payload: Ok(Box::new(())),
+                        });
+                        notifier.notify();
+                        break;
+                    }
+                    Err(e) => {
+                        eprintln!("[SERVICES] Failed to respawn notification monitor child: {e}");
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+
+    if is_dirty && persist {
+        let _ = save_persisted_notifications(&notif_path, &items);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    if let Ok(handle) = cmd_fwd_thread {
+        let _ = handle.join();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1773,5 +2436,198 @@ END:VCALENDAR
         assert_eq!(parse_relative_time(ref_secs, ref_secs), "now");
         assert_eq!(parse_relative_time(ref_secs + 7200, ref_secs), "in 2h");
         assert_eq!(parse_relative_time(ref_secs + 90000, ref_secs), "tomorrow");
+    }
+
+    #[test]
+    fn test_adversarial_busctl_json_parser() {
+        // 1. Normal valid notify call
+        let valid = r#"{"type":"method_call","member":"Notify","payload":{"data":["testapp",0,"","Test Summary","Test Body",[],{},-1]}}"#;
+        let parsed = parse_busctl_json_line(valid);
+        assert_eq!(parsed, Some(("testapp".to_string(), 0, "Test Summary".to_string(), "Test Body".to_string())));
+
+        // 2. Body containing string " and quotes and backslashes
+        let quotes_and_slashes = r#"{"type":"method_call","member":"Notify","payload":{"data":["terminal",0,"","Build failed","Output: string \"foo\" and \\path\\to\\file",[],{},-1]}}"#;
+        let parsed_quotes = parse_busctl_json_line(quotes_and_slashes);
+        assert_eq!(parsed_quotes, Some(("terminal".to_string(), 0, "Build failed".to_string(), "Output: string \"foo\" and \\path\\to\\file".to_string())));
+
+        // 3. Body containing newlines
+        let newlines = r#"{"type":"method_call","member":"Notify","payload":{"data":["email",0,"","New message","Line 1\nLine 2\nLine 3",[],{},-1]}}"#;
+        let parsed_newlines = parse_busctl_json_line(newlines);
+        assert_eq!(parsed_newlines, Some(("email".to_string(), 0, "New message".to_string(), "Line 1\nLine 2\nLine 3".to_string())));
+
+        // 4. Text like "member=Notify" or "method call" in summary and body
+        let deceptive_strings = r#"{"type":"method_call","member":"Notify","payload":{"data":["debugger",0,"","member=Notify in log","Received method call type='method_call' from sender",[],{},-1]}}"#;
+        let parsed_dec = parse_busctl_json_line(deceptive_strings);
+        assert_eq!(parsed_dec, Some(("debugger".to_string(), 0, "member=Notify in log".to_string(), "Received method call type='method_call' from sender".to_string())));
+
+        // 5. Very long strings
+        let long_body = "x".repeat(15000);
+        let long_json = format!(r#"{{"type":"method_call","member":"Notify","payload":{{"data":["slack",0,"","Long text","{}",[],{{}},-1]}}}}"#, long_body);
+        let parsed_long = parse_busctl_json_line(&long_json);
+        assert!(parsed_long.is_some());
+        assert_eq!(parsed_long.unwrap().3.len(), 15000);
+
+        // 6. Empty fields
+        let empty_json = r#"{"type":"method_call","member":"Notify","payload":{"data":["",0,"","","",-1]}}"#;
+        let parsed_empty = parse_busctl_json_line(empty_json);
+        assert_eq!(parsed_empty, Some(("".to_string(), 0, "".to_string(), "".to_string())));
+
+        // 7. Non-Notify member or not a method_call
+        let signal = r#"{"type":"signal","member":"NotificationClosed","payload":{"data":[1,2]}}"#;
+        assert_eq!(parse_busctl_json_line(signal), None);
+
+        let other_call = r#"{"type":"method_call","member":"GetServerInformation","payload":{"data":[]}}"#;
+        assert_eq!(parse_busctl_json_line(other_call), None);
+
+        // 8. Corrupt JSON and random text
+        assert_eq!(parse_busctl_json_line(""), None);
+        assert_eq!(parse_busctl_json_line("{invalid json"), None);
+        assert_eq!(parse_busctl_json_line("member=Notify"), None);
+    }
+
+    #[test]
+    fn test_adversarial_dbus_monitor_parser() {
+        let block = r#"method call time=1794338408.708236 sender=:1.22 -> destination=:1.20 serial=9 path=/org/freedesktop/Notifications; interface=org.freedesktop.Notifications; member=Notify
+   string "testapp"
+   uint32 0
+   string ""
+   string "Test Summary"
+   string "Line 1\nLine 2 with \"quotes\""
+   array [
+   ]
+   dict entry(
+   )"#;
+        let parsed = parse_dbus_monitor_output(block);
+        assert_eq!(parsed, Some(("testapp".to_string(), 0, "Test Summary".to_string(), "Line 1\\nLine 2 with \\\"quotes\\\"".to_string())));
+
+        // Malformed or empty
+        assert_eq!(parse_dbus_monitor_output(""), None);
+        assert_eq!(parse_dbus_monitor_output("method call without notify"), None);
+    }
+
+    #[test]
+    fn test_sanitizer_markup_entities_and_capping() {
+        // Strip markup tags and decode basic entities
+        let raw = "<b>Bold</b> &amp; <i>italic</i> &lt;code&gt; &quot;quoted&quot; &#39;single&#39;";
+        let clean = sanitize_notification_text(raw, 200);
+        assert_eq!(clean, "Bold & italic <code> \"quoted\" 'single'");
+
+        // Control characters removal (preserve \n and \t)
+        let with_ctrl = "Hello\x00\x07\x1bWorld\nNew\tLine";
+        let cleaned_ctrl = sanitize_notification_text(with_ctrl, 100);
+        assert_eq!(cleaned_ctrl, "HelloWorld\nNew\tLine");
+
+        // Single line removes \n and \t
+        let single = sanitize_single_line_text("Line 1\nLine 2\tEnd", 100);
+        assert_eq!(single, "Line 1 Line 2 End");
+
+        // Capping on char boundaries (multi-byte UTF-8)
+        let multi_byte = "héllo 世界 λ ant";
+        // 8 characters: 'h', 'é', 'l', 'l', 'o', ' ', '世', '界'
+        let capped = sanitize_notification_text(multi_byte, 8);
+        assert_eq!(capped, "héllo 世界");
+    }
+
+    #[test]
+    fn test_notification_updates_and_dupes_rules() {
+        let mut items = Vec::new();
+        let mut next_id = 1;
+        let now = 1000;
+
+        // 1. Skip items with empty summary AND empty body
+        let res_empty = ingest_notification(&mut items, &mut next_id, "app1", 0, "   ", "   ", now, 50);
+        assert_eq!(res_empty, IngestResult::DroppedEmpty);
+        assert!(items.is_empty());
+
+        // 2. Normal append
+        let res1 = ingest_notification(&mut items, &mut next_id, "app1", 0, "Summary 1", "Body 1", now, 50);
+        assert!(matches!(res1, IngestResult::Appended(_)));
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, 1);
+        assert_eq!(items[0].summary, "Summary 1");
+
+        // 3. Drop identical dupe within 5 seconds
+        let res_dupe = ingest_notification(&mut items, &mut next_id, "app1", 0, "Summary 1", "Body 1", now + 3, 50);
+        assert_eq!(res_dupe, IngestResult::DroppedDuplicate);
+        assert_eq!(items.len(), 1);
+
+        // 4. Identical after 5 seconds is accepted
+        let res_after5 = ingest_notification(&mut items, &mut next_id, "app1", 0, "Summary 1", "Body 1", now + 6, 50);
+        assert!(matches!(res_after5, IngestResult::Appended(_)));
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, 2);
+
+        // 5. replaces_id non-zero updates recent entry within 10 minutes (same app)
+        let res_upd = ingest_notification(&mut items, &mut next_id, "app1", 42, "Updated Summary", "Updated Body", now + 30, 50);
+        assert!(matches!(res_upd, IngestResult::Updated(_)));
+        assert_eq!(items.len(), 2, "Items count should not increase on update");
+        assert_eq!(items[0].summary, "Updated Summary");
+        assert_eq!(items[0].body, "Updated Body");
+
+        // 6. replaces_id for a different app does NOT update app1, appends instead
+        let res_other_app = ingest_notification(&mut items, &mut next_id, "app2", 42, "App2 Summary", "App2 Body", now + 35, 50);
+        assert!(matches!(res_other_app, IngestResult::Appended(_)));
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].app, "app2");
+
+        // 7. Ignore own app ("curved-sidebar")
+        let res_own = ingest_notification(&mut items, &mut next_id, "curved-sidebar", 0, "Sidebar", "Text", now + 40, 50);
+        assert_eq!(res_own, IngestResult::IgnoredOwnApp);
+        assert_eq!(items.len(), 3);
+    }
+
+    #[test]
+    fn test_notification_persistence_and_permissions() {
+        let dir = std::env::temp_dir().join(format!("curved_sidebar_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("notifications.json");
+
+        let items = vec![
+            NotificationItem {
+                id: 1,
+                app: "slack".to_string(),
+                summary: "Meeting".to_string(),
+                body: "Join now".to_string(),
+                timestamp_secs: 1000,
+            },
+            NotificationItem {
+                id: 2,
+                app: "email".to_string(),
+                summary: "Invoice".to_string(),
+                body: "Due today".to_string(),
+                timestamp_secs: 2000,
+            },
+        ];
+
+        // Save
+        save_persisted_notifications(&path, &items).expect("Save should succeed");
+        assert!(path.exists());
+
+        // Verify mode 0600 on Unix
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(&path).expect("Metadata");
+            let mode = meta.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "notifications.json must have mode 0600");
+        }
+
+        // Load with age filtering (now = 2000)
+        // max_age_days = 7 -> all valid
+        let loaded = load_persisted_notifications(&path, 50, 7, 2000);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, 1);
+        assert_eq!(loaded[1].id, 2);
+
+        // Load with expired cutoff (e.g. now = 2000 + 800_000, max_age_days = 7 => 604_800s cutoff)
+        let loaded_expired = load_persisted_notifications(&path, 50, 7, 2000 + 800_000);
+        assert!(loaded_expired.is_empty(), "Expired items should be dropped");
+
+        // Corrupt file resilience
+        std::fs::write(&path, "not json content").unwrap();
+        let loaded_corrupt = load_persisted_notifications(&path, 50, 7, 2000);
+        assert!(loaded_corrupt.is_empty(), "Corrupt JSON should yield empty Vec without panic");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

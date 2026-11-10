@@ -79,6 +79,8 @@ pub enum WidgetAction {
     SwitchPage(Page),
     TogglePin,
     ToggleCpuCollapse,
+    ClearAllNotifications,
+    DismissNotification(u64),
     #[allow(dead_code)]
     FocusInput,
 }
@@ -190,6 +192,9 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_next_event(&mut self) -> Option<&mut super::cards::next_event::NextEventCard> {
+        None
+    }
+    fn as_any_mut_notifications(&mut self) -> Option<&mut super::cards::notifications::NotificationCard> {
         None
     }
 }

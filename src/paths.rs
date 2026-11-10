@@ -32,6 +32,10 @@ pub fn weather_cache_path() -> PathBuf {
     data_dir().join("weather.json")
 }
 
+pub fn notifications_path() -> PathBuf {
+    data_dir().join("notifications.json")
+}
+
 pub fn ensure_config_dir() -> std::io::Result<PathBuf> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
@@ -41,6 +45,12 @@ pub fn ensure_config_dir() -> std::io::Result<PathBuf> {
 pub fn ensure_data_dir() -> std::io::Result<PathBuf> {
     let dir = data_dir();
     std::fs::create_dir_all(&dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o700);
+        let _ = std::fs::set_permissions(&dir, perms);
+    }
     Ok(dir)
 }
 
@@ -56,5 +66,7 @@ mod tests {
         assert!(st.ends_with(".local/share/curved-sidebar/state.json") || st.ends_with("curved-sidebar/state.json"));
         let w = weather_cache_path();
         assert!(w.ends_with(".local/share/curved-sidebar/weather.json") || w.ends_with("curved-sidebar/weather.json"));
+        let n = notifications_path();
+        assert!(n.ends_with(".local/share/curved-sidebar/notifications.json") || n.ends_with("curved-sidebar/notifications.json"));
     }
 }

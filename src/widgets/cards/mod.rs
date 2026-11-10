@@ -17,6 +17,7 @@ pub mod gpu;
 pub mod network;
 pub mod weather;
 pub mod next_event;
+pub mod notifications;
 
 pub use clock::ClockCard;
 pub use quick_actions::QuickActionsCard;
@@ -38,3 +39,4 @@ pub use gpu::GpuCard;
 pub use network::NetworkStatsCard;
 pub use weather::WeatherCard;
 pub use next_event::NextEventCard;
+pub use notifications::NotificationCard;
