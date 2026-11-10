@@ -679,6 +679,7 @@ mod tests {
             mask: None,
             clip_rect: None,
             is_pinned: false,
+            has_keyboard_focus: false,
         };
 
         let rect = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
@@ -706,6 +707,7 @@ mod tests {
             mask: None,
             clip_rect: None,
             is_pinned: true,
+            has_keyboard_focus: true,
         };
         let rect2 = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
         card.render(&mut pixmap.as_mut(), &rect2, &ctx_pinned);

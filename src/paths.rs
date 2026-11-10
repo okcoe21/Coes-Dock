@@ -36,6 +36,10 @@ pub fn notifications_path() -> PathBuf {
     data_dir().join("notifications.json")
 }
 
+pub fn scores_path() -> PathBuf {
+    data_dir().join("scores.json")
+}
+
 pub fn ensure_config_dir() -> std::io::Result<PathBuf> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;

@@ -26,6 +26,7 @@ pub use media::MediaCard;
 #[allow(unused_imports)]
 pub use system_monitor::SystemMonitorCard;
 pub use volume::VolumeCard;
+#[allow(unused_imports)]
 pub use placeholder::PlaceholderCard;
 pub use brightness::BrightnessCard;
 pub use battery::BatteryCard;
@@ -42,3 +43,4 @@ pub use weather::WeatherCard;
 pub use next_event::NextEventCard;
 pub use notifications::NotificationCard;
 pub use clipboard::ClipboardCard;
+pub use crate::games::GameHostCard;

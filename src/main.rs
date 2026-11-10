@@ -16,6 +16,7 @@ mod paths;
 mod config;
 mod services;
 pub mod sampler;
+pub mod games;
 
 use widgets::{cards, Page, WidgetAction};
 
@@ -371,6 +372,7 @@ struct CurvedSidebar {
     target_tab_height: f32,
     tab_height_velocity: f32,
     divider2_opacity: f32,
+    render_bench_samples: Vec<f64>,
 
     // Window tracking receiver
     window_rx: Receiver<Vec<RawWindow>>,
@@ -883,6 +885,17 @@ impl CurvedSidebar {
                     }
                     if let Some(text) = clip.pending_copy.take() {
                         self.services.set_clipboard_contents(text);
+                    }
+                }
+            }
+        }
+
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Fun) {
+            for card in cards_list {
+                if let Some(gh) = card.as_any_mut_game_host() {
+                    if gh.pending_save_scores {
+                        gh.pending_save_scores = false;
+                        self.services.save_scores(gh.scores.clone());
                     }
                 }
             }
@@ -1804,6 +1817,13 @@ impl CurvedSidebar {
                     self.widgets.target_progress = 0.0;
                     self.widgets.unfocus_all();
                     self.clear_repeat();
+                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
+                        for card in cards {
+                            if let Some(gh) = card.as_any_mut_game_host() {
+                                gh.on_drawer_hidden();
+                            }
+                        }
+                    }
                     self.request_animation_step(qh);
                     changed = true;
                 }
@@ -1818,6 +1838,13 @@ impl CurvedSidebar {
                     self.widgets.target_progress = 0.0;
                     self.widgets.unfocus_all();
                     self.clear_repeat();
+                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
+                        for card in cards {
+                            if let Some(gh) = card.as_any_mut_game_host() {
+                                gh.on_drawer_hidden();
+                            }
+                        }
+                    }
                     self.request_animation_step(qh);
                     changed = true;
                 }
@@ -2065,6 +2092,8 @@ impl CurvedSidebar {
             return;
         }
         self.needs_redraw = false;
+
+        let render_start = Instant::now();
 
         let (tab_y, tab_height, _) = self.compute_layout();
         let palette = self.palette.clone();
@@ -2532,6 +2561,7 @@ impl CurvedSidebar {
 
         // 4. Render Widgets Drawer if active
         if self.widgets.progress > 0.005 || self.widgets.target_progress > 0.0 {
+            self.widgets.has_keyboard_focus = self.keyboard_focused;
             let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
             self.widgets.render(
                 &mut pixmap,
@@ -2558,6 +2588,23 @@ impl CurvedSidebar {
 
         buffer.attach_to(layer.wl_surface()).expect("buffer attach");
         layer.commit();
+
+        if self.widgets.game_schedule() == crate::games::Schedule::Animating {
+            let elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
+            self.render_bench_samples.push(elapsed_ms);
+            if self.render_bench_samples.len().is_multiple_of(60) {
+                let n = self.render_bench_samples.len();
+                let last_chunk = &self.render_bench_samples[n - 60..n];
+                let avg = last_chunk.iter().sum::<f64>() / 60.0;
+                let mut sorted = last_chunk.to_vec();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let p95 = sorted[57];
+                println!(
+                    "[BENCHMARK-LIVE] 2048 Animating (full render+commit): n=60, avg={:.3}ms, p95={:.3}ms",
+                    avg, p95
+                );
+            }
+        }
     }
 
     fn draw_app_icon(
@@ -2875,6 +2922,8 @@ impl KeyboardHandler for CurvedSidebar {
     ) {
         println!("[KEYBOARD] enter surface at {:?}", std::time::SystemTime::now());
         self.keyboard_focused = true;
+        self.widgets.has_keyboard_focus = true;
+        self.needs_redraw = true;
     }
 
     fn leave(
@@ -2887,7 +2936,9 @@ impl KeyboardHandler for CurvedSidebar {
     ) {
         println!("[KEYBOARD] leave surface at {:?}", std::time::SystemTime::now());
         self.keyboard_focused = false;
+        self.widgets.has_keyboard_focus = false;
         self.clear_repeat();
+        self.needs_redraw = true;
     }
 
     fn press_key(
@@ -2901,11 +2952,33 @@ impl KeyboardHandler for CurvedSidebar {
         // Two-stage Esc: if input is focused, Esc only unfocuses it; if nothing is focused, Esc unpins and closes drawer.
         if event.keysym == Keysym::Escape {
             if self.widgets.is_input_focused() {
-                self.widgets.unfocus_all();
-                self.needs_redraw = true;
+                let handled = self.widgets.handle_key(&event, &self.modifiers);
+                if handled {
+                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
+                        for card in cards {
+                            if let Some(gh) = card.as_any_mut_game_host() {
+                                self.widgets.is_pinned = gh.pin_state.is_pinned;
+                            }
+                        }
+                    }
+                    self.widgets.target_drawer_height = self.widgets.compute_page_height(self.widgets.active_page);
+                    self.update_keyboard_interactivity();
+                    self.needs_redraw = true;
+                    self.request_animation_step(qh);
+                } else {
+                    self.widgets.unfocus_all();
+                    self.needs_redraw = true;
+                }
             } else {
                 self.widgets.is_pinned = false;
                 self.widgets.target_progress = 0.0;
+                if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
+                    for card in cards {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            gh.on_drawer_hidden();
+                        }
+                    }
+                }
                 self.update_keyboard_interactivity();
                 self.request_animation_step(qh);
             }
@@ -3053,6 +3126,7 @@ impl PointerHandler for CurvedSidebar {
                     self.hover_pill_target_opacity = 0.0;
                     self.widgets.hovered_action = None;
                     self.widgets.release_press();
+                    self.widgets.forward_game_pointer(games::PointerAction::Cancel, (0.0, 0.0));
                     for state in self.key_press_states.values_mut() {
                         state.is_pointer_held = false;
                         if state.frames_in_down >= 8 {
@@ -3076,6 +3150,9 @@ impl PointerHandler for CurvedSidebar {
                     self.cursor_pos = Some(event.position);
                     self.retract_at = None; // Cancel any pending retract delay
 
+                    let pos_f = (event.position.0 as f32, event.position.1 as f32);
+                    let game_motion = self.widgets.forward_game_pointer(games::PointerAction::Motion, pos_f);
+
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
                         self.request_animation_step(qh);
@@ -3083,6 +3160,7 @@ impl PointerHandler for CurvedSidebar {
                         let win_changed = self.update_windows();
                         let hover_changed = self.update_hover();
                         let need_anim = hover_changed
+                            || game_motion
                             || (self.hover_pill_y - self.hover_pill_target_y).abs() > 0.2
                             || (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() > 0.01
                             || (self.hover_pill_h - ITEM_SIZE).abs() > 0.2
@@ -3102,6 +3180,14 @@ impl PointerHandler for CurvedSidebar {
                 }
                 Press { button, .. } => {
                     if button == 0x110 {
+                        let pos_f = (event.position.0 as f32, event.position.1 as f32);
+                        let game_press = self.widgets.forward_game_pointer(games::PointerAction::Down, pos_f);
+                        if game_press {
+                            self.needs_redraw = true;
+                            self.request_animation_step(qh);
+                            return;
+                        }
+
                         // Check if a widget button or slider was clicked
                         if let Some(action) = self.widgets.hovered_action {
                             let cx = event.position.0 as f32;
@@ -3144,6 +3230,13 @@ impl PointerHandler for CurvedSidebar {
                                 if self.widgets.target_progress > 0.5 {
                                     self.widgets.target_progress = 0.0;
                                     self.widgets.is_pinned = false; // Closed via item 0 unpins
+                                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
+                                        for card in cards {
+                                            if let Some(gh) = card.as_any_mut_game_host() {
+                                                gh.on_user_unpin();
+                                            }
+                                        }
+                                    }
                                     self.update_keyboard_interactivity();
                                 } else {
                                     self.widgets.target_progress = 1.0;
@@ -3240,6 +3333,12 @@ impl PointerHandler for CurvedSidebar {
                 }
                 Release { button, .. } => {
                     if button == 0x110 {
+                        let pos_f = (event.position.0 as f32, event.position.1 as f32);
+                        let game_up = self.widgets.forward_game_pointer(games::PointerAction::Up, pos_f);
+                        if game_up {
+                            self.needs_redraw = true;
+                            self.request_animation_step(qh);
+                        }
                         self.pressed_item = None;
                         self.widgets.release_press();
                         for state in self.key_press_states.values_mut() {
@@ -3425,6 +3524,7 @@ fn main() {
         target_tab_height: initial_tab_height,
         tab_height_velocity: 0.0,
         divider2_opacity: 0.0,
+        render_bench_samples: Vec::new(),
         window_rx,
         cursor_pos: None,
         hovered_item: None,
@@ -3522,11 +3622,19 @@ fn main() {
 
         let _ = conn.flush();
 
+        let frame_cap = sidebar.widgets.config.games.frame_cap;
+        let frame_ms = if frame_cap == 30 { 33 } else { 16 };
         let timeout = if sidebar.animating {
-            16
+            frame_ms
         } else {
             let mut min_t = 250;
             let now = Instant::now();
+            if sidebar.widgets.active_page == Page::Fun && sidebar.widgets.progress > 0.05 {
+                let sched = sidebar.widgets.game_schedule();
+                if let games::Schedule::WakeAfter(dur) = sched {
+                    min_t = min_t.min(dur.as_millis().clamp(1, 250) as i32);
+                }
+            }
             if let Some(deadline) = sidebar.retract_at {
                 if now >= deadline {
                     min_t = 0;

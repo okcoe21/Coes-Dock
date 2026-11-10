@@ -87,6 +87,11 @@ pub enum WidgetAction {
     ScrollClipboardUp,
     ScrollClipboardDown,
     FocusClipboardSearch,
+    LaunchGame(&'static str),
+    GameBack,
+    GameRestart,
+    GameKeepGoing,
+    GameRetry,
     #[allow(dead_code)]
     FocusInput,
 }
@@ -113,6 +118,7 @@ pub struct RenderCtx<'a> {
     pub mask: Option<&'a tiny_skia::Mask>,
     pub clip_rect: Option<Rect>,
     pub is_pinned: bool,
+    pub has_keyboard_focus: bool,
 }
 
 #[allow(dead_code)]
@@ -205,6 +211,9 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_clipboard(&mut self) -> Option<&mut super::cards::clipboard::ClipboardCard> {
+        None
+    }
+    fn as_any_mut_game_host(&mut self) -> Option<&mut crate::games::GameHostCard> {
         None
     }
 }

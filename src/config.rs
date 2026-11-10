@@ -187,6 +187,18 @@ pub struct CalendarConfig {
     pub source: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GamesConfig {
+    pub frame_cap: u32,
+}
+
+impl Default for GamesConfig {
+    fn default() -> Self {
+        Self { frame_cap: 60 }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -198,6 +210,7 @@ pub struct Config {
     pub notif: NotifConfig,
     pub weather: WeatherConfig,
     pub calendar: CalendarConfig,
+    pub games: GamesConfig,
 }
 
 impl Config {
@@ -286,6 +299,15 @@ impl Config {
             })
             .unwrap_or_default();
 
+        let games: GamesConfig = value
+            .get("games")
+            .and_then(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| eprintln!("[CONFIG] Type error in 'games' section: {e}; using defaults"))
+                    .ok()
+            })
+            .unwrap_or_default();
+
         let mut config = Config {
             ui,
             quick,
@@ -295,12 +317,19 @@ impl Config {
             notif,
             weather,
             calendar,
+            games,
         };
         config.validate_and_clamp();
         config
     }
 
     pub fn validate_and_clamp(&mut self) {
+        if self.games.frame_cap < 45 {
+            self.games.frame_cap = 30;
+        } else {
+            self.games.frame_cap = 60;
+        }
+
         self.stats.interval_ms = self.stats.interval_ms.clamp(250, 10000);
         self.notif.max_history = self.notif.max_history.clamp(0, 100);
         self.notif.max_age_days = self.notif.max_age_days.clamp(0, 90);

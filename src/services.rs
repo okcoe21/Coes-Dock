@@ -720,6 +720,14 @@ impl Services {
         });
     }
 
+    pub fn save_scores(&self, scores: crate::games::Scores) {
+        let path = crate::paths::scores_path();
+        self.spawn("save_scores", move || {
+            let _ = scores.save_atomic(&path);
+            Box::new(())
+        });
+    }
+
     pub fn fetch_brightness(&self) {
         self.spawn("brightness_fetch", || {
             let data = read_brightness_displays();

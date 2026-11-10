@@ -13,6 +13,7 @@ pub struct PlaceholderCard {
 }
 
 impl PlaceholderCard {
+    #[allow(dead_code)]
     pub fn new(id: &'static str, title: &'static str, subtitle: &'static str) -> Self {
         Self {
             id,

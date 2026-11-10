@@ -22,8 +22,8 @@ pub use card::{ButtonPressState, Card, Page, PowerProfile, RenderCtx, WidgetActi
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
-    BatteryCard, BrightnessCard, ClipboardCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
-    NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard,
+    BatteryCard, BrightnessCard, ClipboardCard, ClockCard, CpuCard, DiskCard, GameHostCard, GpuCard, MediaCard, MemoryCard,
+    NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PowerProfileCard,
     QuickActionsCard, TemperatureCard, TogglesCard, VolumeCard, WeatherCard,
 };
 #[allow(unused_imports)]
@@ -47,6 +47,7 @@ pub struct WidgetsDrawer {
     // Page state
     pub active_page: Page,
     pub is_pinned: bool,
+    pub has_keyboard_focus: bool,
     pub scroll_offset: f32,
     pub target_scroll_offset: f32,
     pub scrollbar_opacity: f32,
@@ -120,11 +121,7 @@ impl WidgetsDrawer {
 
         cards.insert(
             Page::Fun,
-            vec![Box::new(PlaceholderCard::new(
-                "fun_placeholder",
-                "ENTERTAINMENT",
-                "Games & Amusements",
-            ))],
+            vec![Box::new(GameHostCard::new())],
         );
 
         let mut card_progress = HashMap::new();
@@ -154,6 +151,7 @@ impl WidgetsDrawer {
             last_periodic_draw: Instant::now(),
             active_page,
             is_pinned: false,
+            has_keyboard_focus: false,
             scroll_offset: 0.0,
             target_scroll_offset: 0.0,
             scrollbar_opacity: 0.0,
@@ -190,6 +188,15 @@ impl WidgetsDrawer {
             return;
         }
         self.unfocus_all();
+        if self.active_page == Page::Fun && new_page != Page::Fun {
+            if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_mut_game_host() {
+                        gh.on_drawer_hidden();
+                    }
+                }
+            }
+        }
         if new_page == Page::Tools {
             self.unread_notifications = 0;
             if let Some(cards) = self.cards.get_mut(&Page::Tools) {
@@ -520,6 +527,34 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn game_schedule(&mut self) -> crate::games::Schedule {
+        if self.active_page == Page::Fun {
+            if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_mut_game_host() {
+                        return gh.step_game(Instant::now());
+                    }
+                }
+            }
+        }
+        crate::games::Schedule::Idle
+    }
+
+    pub fn forward_game_pointer(&mut self, action: crate::games::PointerAction, pos: (f32, f32)) -> bool {
+        if self.active_page == Page::Fun {
+            if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+                if !self.cached_rects.is_empty() {
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            return gh.forward_pointer(action, pos, rect);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn is_mic_muted(&self) -> bool {
         if let Some(cards) = self.cards.get(&Page::Controls) {
             for card in cards {
@@ -619,11 +654,26 @@ impl WidgetsDrawer {
         self.is_pinned = !self.is_pinned;
         if !self.is_pinned {
             self.unfocus_all();
+            if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_mut_game_host() {
+                        gh.on_user_unpin();
+                    }
+                }
+            }
+            self.target_drawer_height = self.compute_page_height(self.active_page);
         }
         if let Some(cards) = self.cards.get_mut(&Page::Tools) {
             for card in cards {
                 if let Some(clip) = card.as_any_mut_clipboard() {
                     clip.is_pinned = self.is_pinned;
+                }
+            }
+        }
+        if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if let Some(gh) = card.as_any_mut_game_host() {
+                    gh.set_pinned(self.is_pinned);
                 }
             }
         }
@@ -974,6 +1024,50 @@ impl WidgetsDrawer {
                     }
                 }
             }
+            WidgetAction::LaunchGame(_) => {
+                let mut should_pin = false;
+                if let Some(cards) = self.cards.get_mut(&self.active_page) {
+                    if self.cached_rects.len() != cards.len() {
+                        let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                        let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                        self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+                    }
+
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            gh.set_pinned(self.is_pinned);
+                            gh.on_event(action, cursor_x, rect);
+                            should_pin = gh.pin_state.is_pinned;
+                            break;
+                        }
+                    }
+                }
+                if should_pin {
+                    self.is_pinned = true;
+                }
+                self.target_drawer_height = self.compute_page_height(self.active_page);
+            }
+            WidgetAction::GameBack => {
+                let mut restore_pin = self.is_pinned;
+                if let Some(cards) = self.cards.get_mut(&self.active_page) {
+                    if self.cached_rects.len() != cards.len() {
+                        let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                        let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                        self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+                    }
+
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            gh.on_event(action, cursor_x, rect);
+                            restore_pin = gh.pin_state.is_pinned;
+                            break;
+                        }
+                    }
+                }
+                self.is_pinned = restore_pin;
+                self.unfocus_all();
+                self.target_drawer_height = self.compute_page_height(self.active_page);
+            }
             _ => {
                 self.unfocus_all();
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
@@ -1196,6 +1290,7 @@ impl WidgetsDrawer {
                         mask: Some(&mask),
                         clip_rect: Some(vp_rect),
                         is_pinned: self.is_pinned,
+                        has_keyboard_focus: self.has_keyboard_focus && self.is_input_focused(),
                     };
 
                     card.render(pixmap, r, &ctx);
@@ -1602,6 +1697,7 @@ pub mod tests {
             mask: None,
             clip_rect: None,
             is_pinned: false,
+            has_keyboard_focus: false,
         };
         let rect = Rect::from_xywh(0.0, 0.0, 270.0, 70.0).unwrap();
         configured.render(&mut pixmap.as_mut(), &rect, &ctx);
@@ -1648,6 +1744,7 @@ pub mod tests {
             mask: None,
             clip_rect: None,
             is_pinned: false,
+            has_keyboard_focus: false,
         };
         let rect = Rect::from_xywh(0.0, 0.0, 270.0, 56.0).unwrap();
         configured.render(&mut pixmap.as_mut(), &rect, &ctx);
