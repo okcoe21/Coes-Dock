@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -28,7 +28,7 @@ use smithay_client_toolkit::{
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{
-        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers},
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers, RawModifiers, RepeatInfo},
         pointer::{PointerEvent, PointerEventKind, PointerHandler},
         Capability, SeatHandler, SeatState,
     },
@@ -283,6 +283,35 @@ struct KeyPressState {
     frames_in_down: u32,
 }
 
+#[inline]
+pub fn desired_interactivity(pinned: bool) -> KeyboardInteractivity {
+    if pinned {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::None
+    }
+}
+
+fn is_repeatable(event: &KeyEvent, modifiers: &Modifiers) -> bool {
+    if modifiers.ctrl || modifiers.alt {
+        return false;
+    }
+    match event.keysym {
+        Keysym::BackSpace | Keysym::Delete | Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End => true,
+        Keysym::Escape | Keysym::Tab | Keysym::Return | Keysym::KP_Enter => false,
+        Keysym::Shift_L | Keysym::Shift_R | Keysym::Control_L | Keysym::Control_R
+        | Keysym::Alt_L | Keysym::Alt_R | Keysym::Super_L | Keysym::Super_R
+        | Keysym::Caps_Lock | Keysym::Num_Lock => false,
+        _ => {
+            if let Some(ref s) = event.utf8 {
+                s.chars().any(|c| !c.is_control())
+            } else {
+                false
+            }
+        }
+    }
+}
+
 struct CurvedSidebar {
     registry_state: RegistryState,
     seat_state: SeatState,
@@ -303,6 +332,16 @@ struct CurvedSidebar {
     bound_to_primary: bool,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    keyboard_interactivity: KeyboardInteractivity,
+    keyboard_focused: bool,
+    modifiers: Modifiers,
+    repeat_enabled: bool,
+    repeat_rate: u32,
+    repeat_delay: u32,
+    repeating_key: Option<KeyEvent>,
+    next_repeat_at: Option<Instant>,
+    paste_tx: Sender<String>,
+    paste_rx: Receiver<String>,
 
     // Theme & Wallpaper State
     palette: NeobrutalistPalette,
@@ -594,6 +633,26 @@ fn draw_fallback_icon(
 }
 
 impl CurvedSidebar {
+    pub fn clear_repeat(&mut self) {
+        self.repeating_key = None;
+        self.next_repeat_at = None;
+    }
+
+    pub fn update_keyboard_interactivity(&mut self) {
+        let desired = desired_interactivity(self.widgets.is_pinned);
+        if self.keyboard_interactivity != desired {
+            self.keyboard_interactivity = desired;
+            if let Some(ref layer) = self.layer {
+                layer.set_keyboard_interactivity(desired);
+                layer.commit();
+            }
+            if desired == KeyboardInteractivity::None {
+                self.clear_repeat();
+                self.widgets.unfocus_all();
+            }
+        }
+    }
+
     fn ensure_icon_cached(&mut self, app_class: &str) {
         if self.icon_cache.contains_key(app_class) {
             return;
@@ -1146,6 +1205,8 @@ impl CurvedSidebar {
                 self.widgets_retract_at = None;
                 if self.widgets.target_progress != 0.0 {
                     self.widgets.target_progress = 0.0;
+                    self.widgets.unfocus_all();
+                    self.clear_repeat();
                     self.request_animation_step(qh);
                     changed = true;
                 }
@@ -1158,6 +1219,8 @@ impl CurvedSidebar {
                 if self.target_progress != 0.0 {
                     self.target_progress = 0.0;
                     self.widgets.target_progress = 0.0;
+                    self.widgets.unfocus_all();
+                    self.clear_repeat();
                     self.request_animation_step(qh);
                     changed = true;
                 }
@@ -1260,7 +1323,7 @@ impl CurvedSidebar {
         );
 
         layer.set_anchor(Anchor::LEFT | Anchor::TOP | Anchor::BOTTOM);
-        layer.set_keyboard_interactivity(KeyboardInteractivity::None);
+        layer.set_keyboard_interactivity(self.keyboard_interactivity);
         layer.set_size(SURFACE_WIDTH, 0);
         layer.set_exclusive_zone(0);
         layer.commit();
@@ -2192,6 +2255,8 @@ impl SeatHandler for CurvedSidebar {
     fn remove_capability(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat, capability: Capability) {
         if capability == Capability::Keyboard && self.keyboard.is_some() {
             self.keyboard.take().unwrap().release();
+            self.keyboard_focused = false;
+            self.clear_repeat();
         }
         if capability == Capability::Pointer && self.pointer.is_some() {
             self.pointer.take().unwrap().release();
@@ -2201,17 +2266,164 @@ impl SeatHandler for CurvedSidebar {
 }
 
 impl KeyboardHandler for CurvedSidebar {
-    fn enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32, _: &[u32], _: &[Keysym]) {}
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: &wl_surface::WlSurface, _: u32) {}
-    fn press_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, event: KeyEvent) {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+        println!("[KEYBOARD] enter surface at {:?}", std::time::SystemTime::now());
+        self.keyboard_focused = true;
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        println!("[KEYBOARD] leave surface at {:?}", std::time::SystemTime::now());
+        self.keyboard_focused = false;
+        self.clear_repeat();
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        // Two-stage Esc: if input is focused, Esc only unfocuses it; if nothing is focused, Esc unpins and closes drawer.
         if event.keysym == Keysym::Escape {
-            println!("[SIDEBAR] Escape pressed, exiting...");
-            self.exit = true;
+            if self.widgets.is_input_focused() {
+                self.widgets.unfocus_all();
+                self.needs_redraw = true;
+            } else {
+                self.widgets.is_pinned = false;
+                self.widgets.target_progress = 0.0;
+                self.update_keyboard_interactivity();
+                self.request_animation_step(qh);
+            }
+            self.clear_repeat();
+            return;
+        }
+
+        // Tab: move focus
+        if event.keysym == Keysym::Tab {
+            if self.widgets.cycle_focus(self.modifiers.shift) {
+                self.needs_redraw = true;
+            }
+            self.clear_repeat();
+            return;
+        }
+
+        // Ctrl+V: paste
+        if self.modifiers.ctrl && !self.modifiers.alt && (event.keysym == Keysym::v || event.keysym == Keysym::V) {
+            if self.widgets.is_input_focused() {
+                // TODO: Migrate paste service to services layer in Prompt 4
+                let tx = self.paste_tx.clone();
+                std::thread::spawn(move || {
+                    let output = std::process::Command::new("wl-paste")
+                        .arg("-n")
+                        .output();
+                    if let Ok(out) = output {
+                        if out.status.success() {
+                            if let Ok(text) = String::from_utf8(out.stdout) {
+                                let cleaned: String = text
+                                    .chars()
+                                    .filter(|c| !c.is_control() || *c == ' ')
+                                    .take(1024)
+                                    .collect();
+                                let _ = tx.send(cleaned);
+                            }
+                        }
+                    }
+                });
+            }
+            self.clear_repeat();
+            return;
+        }
+
+        // Forward to widget drawer
+        let handled = self.widgets.handle_key(&event, &self.modifiers);
+        if handled {
+            self.needs_redraw = true;
+            if self.repeat_enabled && self.repeat_rate > 0 && is_repeatable(&event, &self.modifiers) {
+                self.repeating_key = Some(event);
+                self.next_repeat_at = Some(Instant::now() + Duration::from_millis(self.repeat_delay as u64));
+            } else {
+                self.clear_repeat();
+            }
+        } else {
+            self.clear_repeat();
         }
     }
-    fn repeat_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn release_key(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: KeyEvent) {}
-    fn update_modifiers(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_keyboard::WlKeyboard, _: u32, _: Modifiers, _: RawModifiers, _: u32) {}
+
+    fn repeat_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        if let Some(ref rep_key) = self.repeating_key {
+            if rep_key.raw_code == event.raw_code {
+                self.clear_repeat();
+            }
+        }
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: RawModifiers,
+        _: u32,
+    ) {
+        self.modifiers = modifiers;
+    }
+
+    fn update_repeat_info(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        info: RepeatInfo,
+    ) {
+        match info {
+            RepeatInfo::Repeat { rate, delay } => {
+                self.repeat_enabled = true;
+                self.repeat_rate = rate.get();
+                self.repeat_delay = delay;
+            }
+            RepeatInfo::Disable => {
+                self.repeat_enabled = false;
+                self.clear_repeat();
+            }
+        }
+    }
 }
 
 impl PointerHandler for CurvedSidebar {
@@ -2315,9 +2527,13 @@ impl PointerHandler for CurvedSidebar {
                         if let Some(action) = self.widgets.hovered_action {
                             let cx = event.position.0 as f32;
                             self.widgets.handle_click(action, cx, TAB_WIDTH);
+                            self.update_keyboard_interactivity();
                             self.request_animation_step(qh);
                             return;
                         }
+
+                        // Clicking outside widgets: clear input focus
+                        self.widgets.unfocus_all();
 
                         // Left click on dock item
                         self.pressed_item = self.hovered_item;
@@ -2342,6 +2558,7 @@ impl PointerHandler for CurvedSidebar {
                                 if self.widgets.target_progress > 0.5 {
                                     self.widgets.target_progress = 0.0;
                                     self.widgets.is_pinned = false; // Closed via item 0 unpins
+                                    self.update_keyboard_interactivity();
                                 } else {
                                     self.widgets.target_progress = 1.0;
                                     self.widgets_retract_at = None;
@@ -2566,6 +2783,7 @@ fn main() {
 
     let items = pinned_items.clone();
     let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;
+    let (paste_tx, paste_rx) = channel();
 
     let mut sidebar = CurvedSidebar {
         registry_state: RegistryState::new(&globals),
@@ -2590,6 +2808,16 @@ fn main() {
         bound_to_primary: false,
         keyboard: None,
         pointer: None,
+        keyboard_interactivity: KeyboardInteractivity::None,
+        keyboard_focused: false,
+        modifiers: Modifiers::default(),
+        repeat_enabled: false,
+        repeat_rate: 25,
+        repeat_delay: 400,
+        repeating_key: None,
+        next_repeat_at: None,
+        paste_tx,
+        paste_rx,
         palette,
         current_wallpaper,
         last_wallpaper_check: Instant::now(),
@@ -2647,6 +2875,28 @@ fn main() {
     while !sidebar.exit {
         let dispatched = event_queue.dispatch_pending(&mut sidebar).expect("dispatch error");
 
+        // Drain any pasted text from the background paste thread
+        while let Ok(pasted) = sidebar.paste_rx.try_recv() {
+            if sidebar.widgets.paste_text(&pasted) {
+                sidebar.needs_redraw = true;
+            }
+        }
+
+        // Check synthetic key repeat (re-checking keyboard_focused!)
+        if sidebar.keyboard_focused && sidebar.repeat_enabled && sidebar.repeat_rate > 0 {
+            if let (Some(event), Some(deadline)) = (&sidebar.repeating_key, sidebar.next_repeat_at) {
+                let now = Instant::now();
+                if now >= deadline {
+                    let event_clone = event.clone();
+                    if sidebar.widgets.handle_key(&event_clone, &sidebar.modifiers) {
+                        sidebar.needs_redraw = true;
+                    }
+                    let interval_ms = (1000 / sidebar.repeat_rate).max(1);
+                    sidebar.next_repeat_at = Some(now + Duration::from_millis(interval_ms as u64));
+                }
+            }
+        }
+
         let retract_changed = sidebar.check_retract(&qh);
         let win_changed = sidebar.update_windows();
         let wp_changed = sidebar.check_wallpaper();
@@ -2700,6 +2950,19 @@ fn main() {
             if sidebar.widgets.progress > 0.05 {
                 // Poll at 100ms when widgets drawer is open so seconds tick accurately without delay
                 min_t = min_t.min(100);
+            }
+            if sidebar.keyboard_focused {
+                if let Some(repeat_at) = sidebar.next_repeat_at {
+                    if now >= repeat_at {
+                        min_t = 0;
+                    } else {
+                        let rem = repeat_at.duration_since(now).as_millis() as i32;
+                        min_t = min_t.min(rem.clamp(1, 250));
+                    }
+                }
+                if sidebar.widgets.is_input_focused() {
+                    min_t = min_t.min(sidebar.widgets.time_until_caret_blink_ms());
+                }
             }
             min_t
         };
@@ -2884,5 +3147,54 @@ mod tests {
         }
 
         assert_eq!(cycle_sequence, vec!["w0", "w1", "w2", "w0"]);
+    }
+
+    #[test]
+    fn test_interactivity_flip() {
+        assert_eq!(desired_interactivity(false), KeyboardInteractivity::None);
+        assert_eq!(desired_interactivity(true), KeyboardInteractivity::OnDemand);
+    }
+
+    #[test]
+    fn test_repeatable_key_filter() {
+        let no_mods = Modifiers::default();
+        let mut ctrl_mods = Modifiers::default();
+        ctrl_mods.ctrl = true;
+        let mut alt_mods = Modifiers::default();
+        alt_mods.alt = true;
+
+        let char_event = KeyEvent {
+            time: 0,
+            raw_code: 38,
+            keysym: Keysym::a,
+            utf8: Some("a".into()),
+        };
+        assert!(is_repeatable(&char_event, &no_mods));
+        assert!(!is_repeatable(&char_event, &ctrl_mods));
+        assert!(!is_repeatable(&char_event, &alt_mods));
+
+        let bs_event = KeyEvent {
+            time: 0,
+            raw_code: 22,
+            keysym: Keysym::BackSpace,
+            utf8: None,
+        };
+        assert!(is_repeatable(&bs_event, &no_mods));
+
+        let esc_event = KeyEvent {
+            time: 0,
+            raw_code: 9,
+            keysym: Keysym::Escape,
+            utf8: None,
+        };
+        assert!(!is_repeatable(&esc_event, &no_mods));
+
+        let tab_event = KeyEvent {
+            time: 0,
+            raw_code: 23,
+            keysym: Keysym::Tab,
+            utf8: None,
+        };
+        assert!(!is_repeatable(&tab_event, &no_mods));
     }
 }

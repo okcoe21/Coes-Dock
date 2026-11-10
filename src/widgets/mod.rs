@@ -2,9 +2,11 @@ pub mod card;
 pub mod layout;
 pub mod draw;
 pub mod cards;
+pub mod text_input;
 
 use std::collections::HashMap;
 use std::time::Instant;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 use tiny_skia::{FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
 
 use crate::theme::NeobrutalistPalette;
@@ -13,6 +15,8 @@ pub use card::{ButtonPressState, Card, Page, RenderCtx, WidgetAction};
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{ClockCard, QuickActionsCard, MediaCard, SystemMonitorCard, VolumeCard, PlaceholderCard};
+#[allow(unused_imports)]
+pub use text_input::TextInput;
 
 pub const DRAWER_WIDTH: f32 = 270.0;
 #[allow(dead_code)]
@@ -131,6 +135,7 @@ impl WidgetsDrawer {
         if self.active_page == new_page {
             return;
         }
+        self.unfocus_all();
         self.active_page = new_page;
         self.page_fade = 0.0;
         self.scroll_offset = 0.0;
@@ -150,6 +155,9 @@ impl WidgetsDrawer {
 
     pub fn toggle_pin(&mut self) {
         self.is_pinned = !self.is_pinned;
+        if !self.is_pinned {
+            self.unfocus_all();
+        }
     }
 
     pub fn active_content_height(&self) -> f32 {
@@ -438,12 +446,27 @@ impl WidgetsDrawer {
 
         match action {
             WidgetAction::SwitchPage(page) => {
+                self.unfocus_all();
                 self.switch_page(page);
             }
             WidgetAction::TogglePin => {
                 self.toggle_pin();
             }
+            WidgetAction::FocusInput => {
+                if let Some(cards) = self.cards.get_mut(&self.active_page) {
+                    if self.cached_rects.len() != cards.len() {
+                        let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                        let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                        self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+                    }
+
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        card.on_event(action, cursor_x, rect);
+                    }
+                }
+            }
             _ => {
+                self.unfocus_all();
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
                     if self.cached_rects.len() != cards.len() {
                         let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
@@ -457,6 +480,96 @@ impl WidgetsDrawer {
                 }
             }
         }
+    }
+
+    pub fn handle_key(&mut self, event: &KeyEvent, modifiers: &Modifiers) -> bool {
+        if let Some(cards) = self.cards.get_mut(&self.active_page) {
+            for card in cards.iter_mut() {
+                if card.is_focused() {
+                    return card.on_key(event, modifiers);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        if let Some(cards) = self.cards.get_mut(&self.active_page) {
+            for card in cards.iter_mut() {
+                if card.is_focused() {
+                    return card.paste_text(text);
+                }
+            }
+        }
+        false
+    }
+
+    pub fn is_input_focused(&self) -> bool {
+        if let Some(cards) = self.cards.get(&self.active_page) {
+            cards.iter().any(|c| c.is_focused())
+        } else {
+            false
+        }
+    }
+
+    pub fn unfocus_all(&mut self) {
+        for cards in self.cards.values_mut() {
+            for card in cards {
+                card.set_focused(false);
+            }
+        }
+    }
+
+    pub fn cycle_focus(&mut self, reverse: bool) -> bool {
+        if let Some(cards) = self.cards.get_mut(&self.active_page) {
+            let focusable_indices: Vec<usize> = cards
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.is_focusable())
+                .map(|(i, _)| i)
+                .collect();
+
+            if focusable_indices.is_empty() {
+                return false;
+            }
+
+            let current_focused = cards.iter().position(|c| c.is_focused());
+
+            let next_idx = match current_focused {
+                Some(cur) => {
+                    if let Some(pos) = focusable_indices.iter().position(|&i| i == cur) {
+                        if reverse {
+                            focusable_indices[(pos + focusable_indices.len() - 1) % focusable_indices.len()]
+                        } else {
+                            focusable_indices[(pos + 1) % focusable_indices.len()]
+                        }
+                    } else {
+                        focusable_indices[0]
+                    }
+                }
+                None => {
+                    if reverse {
+                        *focusable_indices.last().unwrap()
+                    } else {
+                        focusable_indices[0]
+                    }
+                }
+            };
+
+            for (i, card) in cards.iter_mut().enumerate() {
+                card.set_focused(i == next_idx);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn time_until_caret_blink_ms(&self) -> i32 {
+        if !self.is_input_focused() {
+            return 250;
+        }
+        100
     }
 
     pub fn tick(&mut self, now: Instant, visible: bool) -> bool {
@@ -975,5 +1088,59 @@ pub mod tests {
         if let Ok(mut guard) = MOCK_UPTIME.lock() {
             *guard = None;
         }
+    }
+
+    #[test]
+    fn test_drawer_focus_cycling_and_unfocus() {
+        struct MockFocusCard {
+            focused: bool,
+        }
+        impl Card for MockFocusCard {
+            fn id(&self) -> &'static str { "mock_focus" }
+            fn height(&self) -> f32 { 30.0 }
+            fn tick(&mut self, _: Instant, _: bool) -> bool { false }
+            fn step_animation(&mut self) -> bool { false }
+            fn render(&self, _: &mut PixmapMut, _: &Rect, _: &RenderCtx) {}
+            fn hit_test(&self, _: &Rect, _: (f32, f32)) -> Option<WidgetAction> { None }
+            fn on_event(&mut self, _: WidgetAction, _: f32, _: &Rect) {}
+            fn release_press(&mut self) {}
+            fn is_focused(&self) -> bool { self.focused }
+            fn set_focused(&mut self, f: bool) { self.focused = f; }
+            fn is_focusable(&self) -> bool { true }
+        }
+
+        let mut drawer = WidgetsDrawer::new();
+        drawer.cards.insert(Page::Tools, vec![Box::new(MockFocusCard { focused: false })]);
+        drawer.active_page = Page::Tools;
+
+        // MockFocusCard is focusable on Tools page
+        assert!(!drawer.is_input_focused());
+
+        // Cycle focus forward (Tab)
+        assert!(drawer.cycle_focus(false));
+        assert!(drawer.is_input_focused());
+
+        // Cycle focus reverse (Shift+Tab)
+        assert!(drawer.cycle_focus(true));
+        assert!(drawer.is_input_focused());
+
+        // Unfocus all
+        drawer.unfocus_all();
+        assert!(!drawer.is_input_focused());
+
+        // Switching page clears focus
+        assert!(drawer.cycle_focus(false));
+        assert!(drawer.is_input_focused());
+        drawer.switch_page(Page::Controls);
+        assert!(!drawer.is_input_focused());
+
+        // Unpin clears focus
+        drawer.switch_page(Page::Tools);
+        drawer.is_pinned = true;
+        drawer.cycle_focus(false);
+        assert!(drawer.is_input_focused());
+        drawer.toggle_pin(); // now false
+        assert!(!drawer.is_pinned);
+        assert!(!drawer.is_input_focused());
     }
 }

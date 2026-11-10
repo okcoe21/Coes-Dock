@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::time::Instant;
+use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 use tiny_skia::{PixmapMut, Rect};
 
 use crate::theme::NeobrutalistPalette;
@@ -31,6 +32,8 @@ pub enum WidgetAction {
     QuickLock,
     SwitchPage(Page),
     TogglePin,
+    #[allow(dead_code)]
+    FocusInput,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +69,20 @@ pub trait Card: Send {
     fn hit_test(&self, rect: &Rect, cursor_pos: (f32, f32)) -> Option<WidgetAction>;
     fn on_event(&mut self, action: WidgetAction, cursor_x: f32, rect: &Rect);
     fn release_press(&mut self);
+
+    fn on_key(&mut self, _event: &KeyEvent, _modifiers: &Modifiers) -> bool {
+        false
+    }
+    fn is_focused(&self) -> bool {
+        false
+    }
+    fn set_focused(&mut self, _focused: bool) {}
+    fn paste_text(&mut self, _text: &str) -> bool {
+        false
+    }
+    fn is_focusable(&self) -> bool {
+        false
+    }
 
     // Downcasting hooks for testing / inspection
     fn as_any_mut_media(&mut self) -> Option<&mut super::cards::media::MediaCard> {
