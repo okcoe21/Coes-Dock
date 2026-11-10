@@ -1122,4 +1122,77 @@ mod tests {
         assert_eq!(game.grid[0][0], 0);
         assert!(game.grid[3][0] >= 4);
     }
+
+    #[test]
+    fn test_swipe_fires_exactly_once_per_gesture_and_cancel_resets() {
+        let mut game = Game2048::new_with_rng(0, Rng::new_seeded(1234));
+        game.grid = [
+            [2, 2, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ];
+
+        let rect = Rect::from_xywh(10.0, 10.0, 246.0, 246.0).unwrap();
+
+        // 1. Pointer Down
+        assert!(!game.on_pointer(PointerAction::Down, (100.0, 100.0), &rect));
+        assert_eq!(game.drag_start, Some((100.0, 100.0)));
+        assert!(!game.swipe_fired);
+
+        // 2. Motion past 28px threshold -> fires move exactly once
+        let moved = game.on_pointer(PointerAction::Motion, (60.0, 100.0), &rect); // dx = -40px
+        assert!(moved);
+        assert!(game.swipe_fired);
+        assert_eq!(game.grid[0][0], 4);
+
+        // 3. Further Motion within the same gesture must NOT fire another move
+        let moved_again = game.on_pointer(PointerAction::Motion, (30.0, 100.0), &rect);
+        assert!(!moved_again);
+
+        // 4. Pointer Up finishes the stroke
+        assert!(!game.on_pointer(PointerAction::Up, (30.0, 100.0), &rect));
+        assert!(!game.swipe_fired);
+        assert_eq!(game.drag_start, None);
+
+        // 5. Test PointerAction::Cancel resets in-progress gesture
+        assert!(!game.on_pointer(PointerAction::Down, (100.0, 100.0), &rect));
+        assert_eq!(game.drag_start, Some((100.0, 100.0)));
+        assert!(!game.on_pointer(PointerAction::Cancel, (0.0, 0.0), &rect));
+        assert_eq!(game.drag_start, None);
+        assert!(!game.swipe_fired);
+
+        // Motion after Cancel without Down does nothing
+        assert!(!game.on_pointer(PointerAction::Motion, (50.0, 100.0), &rect));
+    }
+
+    #[test]
+    fn test_win_banner_appears_once_and_keep_going_dismisses() {
+        let mut game = Game2048::new_with_rng(0, Rng::new_seeded(777));
+        game.grid = [
+            [1024, 1024, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+        ];
+
+        assert!(!game.has_won);
+        assert!(!game.show_win_banner);
+
+        // Merge to reach 2048
+        assert!(game.make_move(Direction::Left));
+        assert!(game.has_won);
+        assert!(game.show_win_banner);
+
+        // Player clicks "Keep Going"
+        game.dismiss_win_banner();
+        assert!(!game.show_win_banner);
+        assert!(game.win_banner_dismissed);
+
+        // Subsequent moves must NOT re-trigger the win banner
+        game.grid[1][0] = 2;
+        game.grid[1][1] = 2;
+        assert!(game.make_move(Direction::Left));
+        assert!(!game.show_win_banner, "Win banner must not appear again after Keep Going");
+    }
 }

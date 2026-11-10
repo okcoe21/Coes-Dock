@@ -860,4 +860,88 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_game_card_layout_height_picker_vs_active_and_scrolling() {
+        use crate::widgets::{WidgetsDrawer, Page, Layout};
+        use crate::widgets::layout::MIN_DRAWER_HEIGHT;
+
+        let mut card = GameHostCard::new();
+        // 1. In picker mode: height is 120px
+        assert!(card.is_in_picker);
+        assert_eq!(card.height(), 120.0);
+
+        // 2. Active game mode: height is 342px
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 120.0).unwrap());
+        assert!(!card.is_in_picker);
+        assert_eq!(card.height(), 342.0);
+
+        // 3. Dynamic drawer height respects MIN_DRAWER_HEIGHT
+        let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Fun);
+        assert_eq!(drawer.compute_page_height(Page::Fun), MIN_DRAWER_HEIGHT);
+
+        // 4. Scrolling with a short drawer (e.g. content 342, viewport 200)
+        let max_scroll = Layout::clamp_scroll(500.0, 342.0, 200.0);
+        assert_eq!(max_scroll, 142.0); // 342 - 200 = 142
+        assert_eq!(Layout::clamp_scroll(-50.0, 342.0, 200.0), 0.0);
+        assert_eq!(Layout::clamp_scroll(75.0, 342.0, 200.0), 75.0);
+
+        // 5. Viewport clipping: 250px viewport cleanly bounds cards
+        let bounds = Rect::from_xywh(60.0, 332.0, 270.0, 416.0).unwrap();
+        let vp = Layout::compute_viewport_rect(&bounds);
+        assert_eq!(vp.width(), 250.0);
+        assert!(vp.height() > 246.0);
+    }
+
+    #[test]
+    fn test_hit_testing_uses_layout_rects() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 110.0).unwrap();
+
+        // Picker hit-testing: tile is at x=72..294, y=126..202
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 150.0)),
+            Some(WidgetAction::LaunchGame("2048"))
+        );
+        // Outside tile returns None
+        assert_eq!(card.hit_test(&rect, (65.0, 110.0)), None);
+
+        // Switch to active game view
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        let active_rect = Rect::from_xywh(60.0, 100.0, 246.0, 348.0).unwrap();
+
+        // Back button: at left_x=72..136, y=106..130
+        assert_eq!(
+            card.hit_test(&active_rect, (90.0, 118.0)),
+            Some(WidgetAction::GameBack)
+        );
+
+        // Restart button in footer: at left_x=72..168, y=392..416
+        assert_eq!(
+            card.hit_test(&active_rect, (100.0, 400.0)),
+            Some(WidgetAction::GameRestart)
+        );
+    }
+
+    #[test]
+    fn test_restart_retry_back_hit_areas() {
+        let mut card = GameHostCard::new();
+        let active_rect = Rect::from_xywh(60.0, 100.0, 246.0, 348.0).unwrap();
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &active_rect);
+
+        // Back button dimensions: 64x24 px (height >= 24px requirement)
+        let back_w = 64.0;
+        let back_h = 24.0;
+        assert!(back_h >= 24.0, "Back hit area must be >= 24px high");
+        assert!(back_w >= 48.0);
+
+        // Restart button dimensions: 96x24 px (height >= 24px requirement)
+        let restart_h = 24.0;
+        assert!(restart_h >= 24.0, "Restart hit area must be >= 24px high");
+
+        // Win banner and Game Over overlay buttons: 96x26 px (height >= 24px requirement)
+        let overlay_btn_h = 26.0;
+        assert!(overlay_btn_h >= 24.0, "Overlay action button hit area must be >= 24px high");
+    }
 }

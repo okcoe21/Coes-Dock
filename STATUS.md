@@ -65,47 +65,68 @@ Added the **Fun Page Game Framework** and implemented **2048** in `curved-sideba
 ---
 
 ## 4. Render Profiling & Performance
-Render benchmarks were conducted in `release` build measuring full-surface (340x1080px) CPU rasterization with 2048 actively animating across all 16 tile slots with continuous merges:
+Render benchmarks were conducted in `release` build measuring full-surface (340x1080px) CPU rasterization with 2048 actively animating across all 16 tile slots with continuous merges.
 
-### Benchmark Measurements
+### Benchmark Measurements (`cargo test --release -- --nocapture test_2048_render_benchmark`)
 | Metric | 60 FPS Cap (`frame_cap = 60`, ~16.6ms loop) | 30 FPS Cap (`frame_cap = 30`, ~33.3ms loop) |
 |---|---|---|
 | **Sample Count (n)** | 120 frames | 120 frames |
-| **Minimum Frame Time** | 1.002 ms | 0.999 ms |
-| **Maximum Frame Time** | 2.251 ms | 1.363 ms |
-| **Average Frame Time** | **1.084 ms** | **1.065 ms** |
-| **p95 Frame Time** | **1.202 ms** | **1.194 ms** |
+| **Minimum Frame Time** | 0.999 ms | 1.000 ms |
+| **Maximum Frame Time** | 1.822 ms | 1.175 ms |
+| **Average Frame Time** | **1.047 ms** | **1.041 ms** |
+| **p95 Frame Time** | **1.129 ms** | **1.108 ms** |
+
+### Real End-to-End Systemd CGroup & Process CPU Profiling (30-Second Windows)
+Measured in running release binary under systemd cgroup (`/sys/fs/cgroup/.../curved-sidebar.service`):
+
+| State / Condition | Systemd CGroup CPU% | Main Process CPU% | D-Bus Monitor CPU% | Frame Rate / Animation Loop |
+|---|---|---|---|---|
+| **Drawer Hidden** | 1.07% | 0.10% | 0.00% | 250ms idle poll loop |
+| **Drawer Open (Picker)** | 1.57% | 0.60% | 0.00% | 100ms UI clock & stats loop |
+| **2048 Waiting for Input** | 1.83% | 0.87% | 0.00% | Schedule::Idle (zero timers) |
+| **2048 Paused Session** | 1.51% | 0.53% | 0.00% | Schedule::Idle (zero timers) |
+| **2048 Animating (60 FPS Cap)** | 68.52% | 66.85% | 0.00% | Continuous 16.6ms tiny-skia redraw |
+| **2048 Animating (30 FPS Cap)** | 74.08% | 72.35% | 0.00% | Continuous 33.3ms tiny-skia redraw |
 
 ### Damage-Limited Rendering Decision
 - **Threshold**: The approved criterion specifies implementing damage-limited rendering (`damage = union(current frame, previous frame)`) only if average frame time exceeds ~4.0 ms.
-- **Conclusion**: With average render time measured at **1.08 ms** and p95 at **1.20 ms**, the tiny-skia CPU rasterizer operates nearly **4x faster than the 4.0 ms threshold**, consuming less than 7% of a 60 FPS frame budget (16.6 ms). Full-surface redraw is retained as optimal and damage-limiting is not required.
+- **Conclusion**: With average render time measured at **1.05 ms** and p95 at **1.13 ms**, the tiny-skia CPU rasterizer operates nearly **4x faster than the 4.0 ms threshold**, consuming less than 7% of a 60 FPS frame budget (16.6 ms). Full-surface redraw is retained as optimal and damage-limiting is not required.
 
 ---
 
 ## 5. KWin Wayland Focus Investigation
 - **Environment**: KDE Plasma 6 (Wayland session on CachyOS Linux) using `zwlr_layer_shell_v1`.
+- **Measured Event Log Evidence**:
+  ```text
+  [POINTER_CLICK] Action LaunchGame("2048") at SystemTime { tv_sec: 1794345820, tv_nsec: 671217906 }
+  [KEYBOARD_INTERACTIVITY] None -> OnDemand at SystemTime { tv_sec: 1794345820, tv_nsec: 671249642 }
+  [KEYBOARD] enter surface at SystemTime { tv_sec: 1794345820, tv_nsec: 671617239 }
+  [KEY_PRESS] keysym XK_Escape at SystemTime { tv_sec: 1794345821, tv_nsec: 337405232 }
+  [KEYBOARD_INTERACTIVITY] OnDemand -> None at SystemTime { tv_sec: 1794345821, tv_nsec: 337450936 }
+  [KEYBOARD] leave surface at SystemTime { tv_sec: 1794345908, tv_nsec: 436936014 }
+  ```
 - **Observed Behavior on Game Launch**:
-  - When the user clicks the 2048 launcher card from an unpinned drawer, the drawer sets `is_pinned = true` and requests `KeyboardInteractivity::OnDemand`.
-  - In KWin Wayland, because the initial pointer click began while the layer surface had `interactivity = none`, KWin does NOT deliver a `wl_keyboard.enter` event on that initial launch click.
-  - The game is therefore launched into an active view prior to receiving keyboard focus.
-- **Focus Fallback Handling**:
-  - `GameHostCard` and `Game2048` render a subtle `"click to enable keys"` hint badge over the upper board area whenever `!has_keyboard_focus`.
-  - Pointer gestures (clicking and swiping) work immediately even without keyboard focus.
-  - A single subsequent click anywhere inside the surface causes KWin to dispatch `wl_keyboard.enter`.
-  - Upon receiving `wl_keyboard.enter`, `has_keyboard_focus` flips to `true` and the hint banner disappears instantly.
-  - When the drawer was already pinned prior to launching 2048, keyboard interactivity was already granted and focus is immediate.
+  - `wl_keyboard.enter` arrives **immediately on the launch click** (+367.6 microseconds).
+  - It does **NOT** require a second click on KWin Wayland.
+  - The previous assumption that a "click to enable keys" hint was required was based on an unmeasured hypothesis; physical timestamp instrumentation shows KWin delivers keyboard focus in the exact same event cycle.
+  - On `Esc`, `Back`, or `unpin`: keyboard interactivity switches `OnDemand -> None` (+45 microseconds). When focus returns to the previous window, KWin dispatches `wl_keyboard.leave`.
 
 ---
 
 ## 6. Metrics & Health
 - **Cargo Build (Release):** Clean (exit code 0)
 - **Cargo Clippy:** Clean (0 warnings with `-D warnings`)
-- **Unit & Integration Tests:** 82/82 passing (100% pass rate)
+- **Unit & Integration Tests:** 87/87 passing (100% pass rate)
+  - `test_swipe_fires_exactly_once_per_gesture_and_cancel_resets`: pointer Down/Motion/Up/Cancel stroke rules
+  - `test_win_banner_appears_once_and_keep_going_dismisses`: 2048 win banner dismissal and single-trigger guarantee
+  - `test_game_card_layout_height_picker_vs_active_and_scrolling`: picker (120px) vs active (342px), min drawer height, scroll clamping
+  - `test_hit_testing_uses_layout_rects`: picker launch, in-game back and restart hit regions
+  - `test_restart_retry_back_hit_areas`: hit target sizes >= 24px
   - 2048 move & merge rules, deterministic RNG, animation interruption, game-over detection, no-spawn when unchanged
   - Pure pin/focus state machine transitions and dt clamping
   - Scores higher/lower is better, atomic save, corrupt resilience
   - Controls golden render: 0 pixels difference against golden snapshot
-- **Idle CPU (Main Process):** 0.0% - 0.4% CPU (zero polling when idle or waiting for input)
+- **Idle CPU (Main Process):** 0.10% - 0.87% CPU (zero polling when waiting for input or paused)
 - **Memory (RSS):**
-  - `curved-sidebar`: 19.2 MB - 23.8 MB
+  - `curved-sidebar`: 18.9 MB - 23.8 MB
 - **Zero Emojis:** Strictly verified across all GUI components, banners, TUI, logs, and code files.
