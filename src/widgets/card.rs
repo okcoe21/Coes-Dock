@@ -81,6 +81,12 @@ pub enum WidgetAction {
     ToggleCpuCollapse,
     ClearAllNotifications,
     DismissNotification(u64),
+    ClearClipboardHistory,
+    CopyClipboardItem(usize),
+    DismissClipboardItem(usize),
+    ScrollClipboardUp,
+    ScrollClipboardDown,
+    FocusClipboardSearch,
     #[allow(dead_code)]
     FocusInput,
 }
@@ -106,6 +112,7 @@ pub struct RenderCtx<'a> {
     pub button_press_states: &'a HashMap<WidgetAction, ButtonPressState>,
     pub mask: Option<&'a tiny_skia::Mask>,
     pub clip_rect: Option<Rect>,
+    pub is_pinned: bool,
 }
 
 #[allow(dead_code)]
@@ -195,6 +202,9 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_notifications(&mut self) -> Option<&mut super::cards::notifications::NotificationCard> {
+        None
+    }
+    fn as_any_mut_clipboard(&mut self) -> Option<&mut super::cards::clipboard::ClipboardCard> {
         None
     }
 }

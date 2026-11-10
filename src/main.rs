@@ -871,6 +871,19 @@ impl CurvedSidebar {
                     while let Some(id) = n.pending_dismiss.pop() {
                         self.services.dismiss_notification(id);
                     }
+                } else if let Some(clip) = card.as_any_mut_clipboard() {
+                    if clip.needs_fetch {
+                        clip.needs_fetch = false;
+                        clip.in_flight = true;
+                        self.services.fetch_clipboard();
+                    }
+                    if clip.pending_clear {
+                        clip.pending_clear = false;
+                        self.services.clear_clipboard_history();
+                    }
+                    if let Some(text) = clip.pending_copy.take() {
+                        self.services.set_clipboard_contents(text);
+                    }
                 }
             }
         }
@@ -1201,6 +1214,32 @@ impl CurvedSidebar {
                 }
                 "notif_unavailable" => {
                     self.widgets.set_notifications_available(false);
+                    if self.revealed_progress > 0.01 {
+                        self.needs_redraw = true;
+                    }
+                }
+                "clipboard_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(opt) = boxed.downcast::<Option<Vec<String>>>() {
+                            if let Some(items) = *opt {
+                                self.widgets.update_clipboard(items);
+                            } else {
+                                self.widgets.set_clipboard_available(false);
+                            }
+                            if self.revealed_progress > 0.01 {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Tools) {
+                        for card in cards {
+                            if let Some(clip) = card.as_any_mut_clipboard() {
+                                clip.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "clipboard_set" | "clipboard_clear" => {
                     if self.revealed_progress > 0.01 {
                         self.needs_redraw = true;
                     }

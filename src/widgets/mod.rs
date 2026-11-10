@@ -22,7 +22,7 @@ pub use card::{ButtonPressState, Card, Page, PowerProfile, RenderCtx, WidgetActi
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
-    BatteryCard, BrightnessCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
+    BatteryCard, BrightnessCard, ClipboardCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
     NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard,
     QuickActionsCard, TemperatureCard, TogglesCard, VolumeCard, WeatherCard,
 };
@@ -114,6 +114,7 @@ impl WidgetsDrawer {
                     config.calendar.source.clone(),
                 )),
                 Box::new(NotificationCard::new()),
+                Box::new(ClipboardCard::new()),
             ],
         );
 
@@ -191,6 +192,17 @@ impl WidgetsDrawer {
         self.unfocus_all();
         if new_page == Page::Tools {
             self.unread_notifications = 0;
+            if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+                for card in cards {
+                    if let Some(w) = card.as_any_mut_weather() {
+                        w.needs_fetch = true;
+                    } else if let Some(ev) = card.as_any_mut_next_event() {
+                        ev.needs_fetch = true;
+                    } else if let Some(clip) = card.as_any_mut_clipboard() {
+                        clip.needs_fetch = true;
+                    }
+                }
+            }
         }
         self.active_page = new_page;
         self.app_state.last_page = new_page;
@@ -484,6 +496,30 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn update_clipboard(&mut self, items: Vec<String>) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(clip) = card.as_any_mut_clipboard() {
+                    clip.update_items(items);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn set_clipboard_available(&mut self, avail: bool) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(clip) = card.as_any_mut_clipboard() {
+                    clip.set_available(avail);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
     pub fn is_mic_muted(&self) -> bool {
         if let Some(cards) = self.cards.get(&Page::Controls) {
             for card in cards {
@@ -565,12 +601,31 @@ impl WidgetsDrawer {
                 }
             }
         }
+
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(w) = card.as_any_mut_weather() {
+                    w.needs_fetch = true;
+                } else if let Some(ev) = card.as_any_mut_next_event() {
+                    ev.needs_fetch = true;
+                } else if let Some(clip) = card.as_any_mut_clipboard() {
+                    clip.needs_fetch = true;
+                }
+            }
+        }
     }
 
     pub fn toggle_pin(&mut self) {
         self.is_pinned = !self.is_pinned;
         if !self.is_pinned {
             self.unfocus_all();
+        }
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(clip) = card.as_any_mut_clipboard() {
+                    clip.is_pinned = self.is_pinned;
+                }
+            }
         }
     }
 
@@ -1140,6 +1195,7 @@ impl WidgetsDrawer {
                         button_press_states: &self.button_press_states,
                         mask: Some(&mask),
                         clip_rect: Some(vp_rect),
+                        is_pinned: self.is_pinned,
                     };
 
                     card.render(pixmap, r, &ctx);
@@ -1545,6 +1601,7 @@ pub mod tests {
             button_press_states: &std::collections::HashMap::new(),
             mask: None,
             clip_rect: None,
+            is_pinned: false,
         };
         let rect = Rect::from_xywh(0.0, 0.0, 270.0, 70.0).unwrap();
         configured.render(&mut pixmap.as_mut(), &rect, &ctx);
@@ -1590,6 +1647,7 @@ pub mod tests {
             button_press_states: &std::collections::HashMap::new(),
             mask: None,
             clip_rect: None,
+            is_pinned: false,
         };
         let rect = Rect::from_xywh(0.0, 0.0, 270.0, 56.0).unwrap();
         configured.render(&mut pixmap.as_mut(), &rect, &ctx);

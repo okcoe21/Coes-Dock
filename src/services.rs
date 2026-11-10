@@ -356,6 +356,8 @@ pub struct Services {
     mic_meter: Arc<MicMeter>,
     sampler_state: Arc<Mutex<crate::sampler::SamplerState>>,
     notif_cmd_tx: Sender<NotificationCommand>,
+    clipboard_fallback: Arc<Mutex<Vec<String>>>,
+    clipboard_watcher_child: Arc<Mutex<Option<u32>>>,
 }
 
 impl Services {
@@ -400,6 +402,61 @@ impl Services {
                 );
             })?;
 
+        let clipboard_fallback = Arc::new(Mutex::new(Vec::<String>::new()));
+        let clipboard_watcher_child: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+        // If Klipper is not available, check for wl-paste fallback
+        if !is_klipper_available() {
+            let has_wl_paste = Command::new("wl-paste")
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+
+            if has_wl_paste {
+                let fallback_clone = clipboard_fallback.clone();
+                let child_pid_clone = clipboard_watcher_child.clone();
+                let _ = std::thread::Builder::new()
+                    .name("clipboard_wl_watcher".to_string())
+                    .spawn(move || {
+                        let mut child = match Command::new("wl-paste")
+                            .args(["--watch", "cat"])
+                            .stdout(Stdio::piped())
+                            .stderr(Stdio::null())
+                            .spawn()
+                        {
+                            Ok(c) => c,
+                            Err(e) => {
+                                eprintln!("[SERVICES] Failed to spawn wl-paste --watch: {e}");
+                                return;
+                            }
+                        };
+
+                        if let Ok(mut lock) = child_pid_clone.lock() {
+                            *lock = Some(child.id());
+                        }
+
+                        if let Some(stdout) = child.stdout.take() {
+                            use std::io::{BufRead, BufReader};
+                            let reader = BufReader::new(stdout);
+                            for line in reader.lines().map_while(Result::ok) {
+                                let trimmed = line.trim();
+                                if !trimmed.is_empty() {
+                                    if let Ok(mut hist) = fallback_clone.lock() {
+                                        hist.retain(|item| item != trimmed);
+                                        hist.insert(0, trimmed.to_string());
+                                        hist.truncate(30);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = child.wait();
+                    });
+            }
+        }
+
         Ok(Self {
             shared,
             response_rx,
@@ -407,6 +464,8 @@ impl Services {
             mic_meter,
             sampler_state,
             notif_cmd_tx,
+            clipboard_fallback,
+            clipboard_watcher_child,
         })
     }
 
@@ -813,11 +872,156 @@ impl Services {
             Box::new(())
         });
     }
+
+    pub fn fetch_clipboard(&self) {
+        let fallback = self.clipboard_fallback.clone();
+        self.spawn("clipboard_fetch", move || {
+            // 1. Try Klipper first
+            let klipper_res = execute_command_timeout(
+                "busctl",
+                &[
+                    "--user",
+                    "--json=short",
+                    "call",
+                    "org.kde.klipper",
+                    "/klipper",
+                    "org.kde.klipper.klipper",
+                    "getClipboardHistoryMenu",
+                ],
+                Duration::from_secs(2),
+            );
+
+            if let Ok(out) = klipper_res {
+                if out.status.success() {
+                    if let Ok(json_str) = String::from_utf8(out.stdout) {
+                        if let Some(items) = parse_klipper_history_json(&json_str) {
+                            return Box::new(Some(items));
+                        }
+                    }
+                }
+            }
+
+            // 2. Try Fallback memory
+            if let Ok(lock) = fallback.lock() {
+                if !lock.is_empty() {
+                    return Box::new(Some(lock.clone()));
+                }
+            }
+
+            // Fallback attempt: single wl-paste -n
+            let wl_res = execute_command_timeout("wl-paste", &["-n"], Duration::from_secs(1));
+            if let Ok(out) = wl_res {
+                if out.status.success() {
+                    if let Ok(s) = String::from_utf8(out.stdout) {
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            return Box::new(Some(vec![trimmed.to_string()]));
+                        } else {
+                            return Box::new(Some(Vec::<String>::new()));
+                        }
+                    }
+                }
+            }
+
+            // 3. Neither works
+            Box::new(None as Option<Vec<String>>)
+        });
+    }
+
+    pub fn set_clipboard_contents(&self, text: String) {
+        let fallback = self.clipboard_fallback.clone();
+        self.spawn("clipboard_set", move || {
+            // Update fallback in memory
+            if let Ok(mut hist) = fallback.lock() {
+                hist.retain(|s| s != &text);
+                hist.insert(0, text.clone());
+                hist.truncate(30);
+            }
+
+            // Try Klipper D-Bus
+            let _ = execute_command_timeout(
+                "busctl",
+                &[
+                    "--user",
+                    "call",
+                    "org.kde.klipper",
+                    "/klipper",
+                    "org.kde.klipper.klipper",
+                    "setClipboardContents",
+                    "s",
+                    &text,
+                ],
+                Duration::from_secs(2),
+            );
+
+            // Also copy via wl-copy
+            if let Ok(mut child) = Command::new("wl-copy")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    use std::io::Write;
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+
+            Box::new(())
+        });
+    }
+
+    pub fn clear_clipboard_history(&self) {
+        let fallback = self.clipboard_fallback.clone();
+        self.spawn("clipboard_clear", move || {
+            // Clear fallback
+            if let Ok(mut hist) = fallback.lock() {
+                hist.clear();
+            }
+
+            // Clear Klipper
+            let _ = execute_command_timeout(
+                "busctl",
+                &[
+                    "--user",
+                    "call",
+                    "org.kde.klipper",
+                    "/klipper",
+                    "org.kde.klipper.klipper",
+                    "clearClipboardHistory",
+                ],
+                Duration::from_secs(2),
+            );
+            let _ = execute_command_timeout(
+                "busctl",
+                &[
+                    "--user",
+                    "call",
+                    "org.kde.klipper",
+                    "/klipper",
+                    "org.kde.klipper.klipper",
+                    "clearClipboardContents",
+                ],
+                Duration::from_secs(2),
+            );
+
+            // Clear wl-copy
+            let _ = execute_command_timeout("wl-copy", &["--clear"], Duration::from_secs(2));
+
+            Box::new(())
+        });
+    }
 }
 
 impl Drop for Services {
     fn drop(&mut self) {
         self.mic_meter.stop();
+        if let Ok(lock) = self.clipboard_watcher_child.lock() {
+            if let Some(pid) = *lock {
+                unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+            }
+        }
         let _ = self.notif_cmd_tx.send(NotificationCommand::Shutdown);
         let mut q = self.shared.queue.lock().unwrap();
         q.shutdown = true;
@@ -1682,6 +1886,38 @@ fn which_exists(cmd: &str) -> bool {
             std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
         })
         .unwrap_or(false)
+}
+
+pub fn is_klipper_available() -> bool {
+    let out = execute_command_timeout(
+        "busctl",
+        &[
+            "--user",
+            "--json=short",
+            "call",
+            "org.kde.klipper",
+            "/klipper",
+            "org.kde.klipper.klipper",
+            "getClipboardHistoryMenu",
+        ],
+        Duration::from_millis(500),
+    );
+    match out {
+        Ok(o) => o.status.success(),
+        Err(_) => false,
+    }
+}
+
+pub fn parse_klipper_history_json(json_str: &str) -> Option<Vec<String>> {
+    #[derive(serde::Deserialize)]
+    struct KlipperMenuResp {
+        data: Option<Vec<Vec<String>>>,
+    }
+    let parsed: KlipperMenuResp = serde_json::from_str(json_str).ok()?;
+    let mut items = parsed.data?.into_iter().next()?;
+    items.retain(|s| !s.is_empty());
+    items.truncate(30);
+    Some(items)
 }
 
 // --- NOTIFICATION MONITOR & STORAGE ---
@@ -2629,5 +2865,38 @@ END:VCALENDAR
         assert!(loaded_corrupt.is_empty(), "Corrupt JSON should yield empty Vec without panic");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_klipper_history_json() {
+        let valid = r#"{"type":"as","data":[["hello world","line 1\nline 2","test 3"]]}"#;
+        let items = parse_klipper_history_json(valid).unwrap();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0], "hello world");
+        assert_eq!(items[1], "line 1\nline 2");
+        assert_eq!(items[2], "test 3");
+
+        let empty = r#"{"type":"as","data":[[]]}"#;
+        let items_empty = parse_klipper_history_json(empty).unwrap();
+        assert!(items_empty.is_empty());
+
+        // Oversized list (> 30)
+        let mut lots = Vec::new();
+        for i in 0..50 {
+            lots.push(format!("item {i}"));
+        }
+        let lots_json = serde_json::to_string(&serde_json::json!({
+            "type": "as",
+            "data": [lots],
+        })).unwrap();
+        let items_truncated = parse_klipper_history_json(&lots_json).unwrap();
+        assert_eq!(items_truncated.len(), 30);
+        assert_eq!(items_truncated[0], "item 0");
+        assert_eq!(items_truncated[29], "item 29");
+
+        // Invalid JSON & missing data
+        assert_eq!(parse_klipper_history_json(""), None);
+        assert_eq!(parse_klipper_history_json("{invalid"), None);
+        assert_eq!(parse_klipper_history_json(r#"{"type":"as"}"#), None);
     }
 }

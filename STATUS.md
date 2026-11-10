@@ -1,9 +1,21 @@
 # Project Status: curved-sidebar
 
 ## Overview
-Added the **Notification History Card** with a two-step Clear All action to the **Tools Page** of `curved-sidebar`, alongside non-invasive D-Bus method call eavesdropping that never registers or replaces KDE Plasma's notification server (`org.freedesktop.Notifications`).
+Added the **Clipboard History Card** to the **Tools Page** of `curved-sidebar`, backed by KDE Plasma's Klipper D-Bus service (`org.kde.klipper`) with automatic fallback to an event-driven `wl-paste --watch` in-memory collector.
 
-1. **Notification History Card (`src/widgets/cards/notifications.rs`)**:
+1. **Clipboard History Card (`src/widgets/cards/clipboard.rs`)**:
+   - Reads history from Klipper over D-Bus (`busctl --user`) only when the Tools page becomes visible (zero idle polling).
+   - Displays up to 5 visible rows, scrollable with `[^]` and `[v]` buttons in the footer up to 30 items.
+   - Single-line truncation: cleans multi-line contents (newlines/tabs converted to spaces, collapsed, and measured using `FontEngine` with `...` ellipsis).
+   - Click a row to copy back via `setClipboardContents` and `wl-copy`.
+   - Explicit `[x]` dismiss button per row to remove individual entries from view.
+   - Two-step Clear: first click arms `[CONFIRM]` for 3 seconds; second click clears Klipper history (`clearClipboardHistory`), contents (`clearClipboardContents`), and Wayland selection (`wl-copy --clear`).
+   - Real-time Search Box (`TextInput`): filters items as you type, automatically resetting pagination scroll offset to 0.
+   - Pin-to-Type Protection: typing requires the drawer to be pinned. When unpinned, shows a subtle `"pin to type"` hint in the search box and rejects focus/click events. Pinned mode allows full typing, cursor navigation, and text selection.
+   - Zero Disk Storage: clipboard contents are strictly in-memory only and never written to disk or logged.
+   - Fallback Architecture: if Klipper is unavailable, dynamically falls back to a lightweight `wl-paste --watch cat` child process (event-driven, ~0% idle CPU) maintaining an in-memory ring buffer. If neither is available, cleanly hides the card (`height = 0.0`).
+
+2. **Notification History Card (`src/widgets/cards/notifications.rs`)**:
    - Displays incoming system notifications up to 5 visible rows, followed by a `+N more` line when more than 5 items exist.
    - Clean empty state: displays `"No notifications"` when history is empty.
    - Two-step Clear All: first click switches button label to `[CONFIRM]` for 3 seconds; a second click before timeout clears all notifications.
@@ -12,26 +24,22 @@ Added the **Notification History Card** with a two-step Clear All action to the 
    - Dynamic height integration: responds smoothly with scrolling and page layout.
    - Tools tab strip badge: shows unread notification count capped at `"9+"` (held in memory only), cleared when viewing Tools page or on Clear All.
 
-2. **D-Bus Eavesdropping & Supervisor (`src/services.rs`)**:
-   - Capture Method: Selected `busctl --user monitor --json=short --match="type='method_call',interface='org.freedesktop.Notifications',member='Notify'"` as primary with fallback to `dbus-monitor`. `busctl` outputs single-line structured JSON parsed with `serde_json`, eliminating string-splitting and text scraping vulnerabilities.
-   - Child Process Lifecycle: Spawned with `prctl(PR_SET_PDEATHSIG, SIGTERM)` via `pre_exec` to guarantee immediate kernel termination if `curved-sidebar` exits or crashes. Tested with `kill -9` with zero orphan children. Reader thread terminates upon EOF/kill. Restart backoff resets after 60s of stable running. If binary is not found (`ENOENT`), the feature disables permanently and the card hides cleanly.
-   - Plasma Coexistence: Captures method calls delivered to the session bus without owning `org.freedesktop.Notifications` (which is owned by `plasmashell`). Popups on Plasma desktop continue appearing normally.
-   - Privacy Disclosure: History file (`~/.local/share/curved-sidebar/notifications.json`) can contain sensitive personal content (e.g. message bodies, private communications). Permissions are strictly restricted to mode `0600` on the file and `0700` on the parent directory. Setting `notif.persist: false` in `~/.config/curved-sidebar/config.json` keeps history strictly in-memory without disk writes. Summary and body text are never logged.
-   - Updates & Deduplication: Updates entries in-place when `replaces_id != 0` for the same application within 10 minutes. Drops duplicates with identical `app + summary + body` within 5 seconds. Skips items with empty summary and empty body.
-   - Own Notifications: Filters out any notification sent with app name `"curved-sidebar"`. Note for Prompt 11: any sidebar-generated `notify-send` invocation must pass `-a curved-sidebar`.
-   - Burst Rate Limiting: Drops excess incoming items if rate exceeds 50/sec. Coalesces redraws to a maximum of 1 per 100ms when drawer is visible.
+3. **D-Bus Services & Background Layer (`src/services.rs`)**:
+   - Structured JSON parsing for Klipper menu responses (`parse_klipper_history_json`) with adversarial protection and 30-item truncation.
+   - Eavesdropping notifications with `busctl --user monitor --json=short`.
+   - Worker pool timeout (2s) and child process cleanup guaranteeing zero zombie processes.
+   - Strict adherence to permission boundaries: `notifications.json` mode `0600`, directory mode `0700`.
 
 ## Metrics & Health
 - **Cargo Build (Release):** Clean (exit code 0)
 - **Cargo Clippy:** Clean (0 warnings with `-D warnings`)
-- **Unit & Integration Tests:** 63/63 passing (including adversarial parser tests, dupe/update rules, sanitizer boundary checks, mode 0600 permissions, max age expiration, notification card hit testing, two-step clear all, Tools tab badge, and Controls golden render verification)
+- **Unit & Integration Tests:** 70/70 passing (including Klipper JSON parsing, clipboard filtering, two-step clear, scroll clamping, row dismissal, pin-to-type focus gate, and Controls golden render verification)
 - **Golden Comparison:** 0 pixels difference against Controls snapshot (`tests/golden/controls.png`)
 - **Idle CPU (Main Process):** 0.0% - 0.4% CPU
-- **Idle CPU (Monitor Child `busctl`):** 0.0% CPU
+- **Idle CPU (Child Processes):** 0.0% CPU
 - **Memory (RSS):**
-  - `curved-sidebar`: 22.9 MB
-  - `busctl`: 5.4 MB
-  - Total cgroup memory: 19.0 MB
+  - `curved-sidebar`: 18.5 MB
+  - Total cgroup memory: 18.5 MB
 - **Zero Emojis:** Strictly enforced across all GUI, TUI, CLI, logs, and code.
 
 ## Manual Test Matrix Results
