@@ -25,6 +25,7 @@ use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -388,6 +389,7 @@ struct CurvedSidebar {
     // Keypress bounce animation state
     key_press_states: HashMap<String, KeyPressState>,
     last_focused_wids: HashMap<String, String>,
+    window_poller: Arc<(Mutex<bool>, Condvar)>,
 
     // Items & Icon Cache
     pinned_items: Vec<DockItem>,
@@ -957,6 +959,17 @@ impl CurvedSidebar {
         }
 
         min_t
+    }
+
+    pub fn notify_window_poller(&self, extended: bool) {
+        let (lock, cvar) = &*self.window_poller;
+        if let Ok(mut state) = lock.lock() {
+            let was_extended = *state;
+            *state = extended;
+            if extended && !was_extended {
+                cvar.notify_one();
+            }
+        }
     }
 
     pub fn clear_repeat(&mut self) {
@@ -3478,6 +3491,7 @@ impl PointerHandler for CurvedSidebar {
 
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
+                        self.notify_window_poller(true);
                         self.request_animation_step(qh);
                     } else {
                         let hover_changed = self.update_hover();
@@ -3526,6 +3540,7 @@ impl PointerHandler for CurvedSidebar {
 
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
+                        self.notify_window_poller(true);
                         self.request_animation_step(qh);
                     } else {
                         let win_changed = self.update_windows();
@@ -3786,6 +3801,9 @@ fn main() {
 
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("Failed to create SHM pool");
 
+    let poller_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let poller_worker_state = poller_state.clone();
+
     // Spawn background worker to track running KWin windows with zero UI lag
     let (window_tx, window_rx) = channel::<Vec<RawWindow>>();
     std::thread::spawn(move || {
@@ -3813,7 +3831,18 @@ fn main() {
                     eprintln!("[TASKBAR] kdotool spawn error: {e}");
                 }
             }
-            std::thread::sleep(Duration::from_millis(250));
+
+            let (lock, cvar) = &*poller_worker_state;
+            if let Ok(is_extended) = lock.lock() {
+                let timeout = if *is_extended {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_millis(2000)
+                };
+                let _ = cvar.wait_timeout(is_extended, timeout);
+            } else {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
     });
 
@@ -3897,6 +3926,7 @@ fn main() {
         pressed_item: None,
         key_press_states: HashMap::new(),
         last_focused_wids: HashMap::new(),
+        window_poller: poller_state,
         pinned_items,
         unpinned_items: vec![],
         items,
@@ -3961,6 +3991,12 @@ fn main() {
         let win_changed = sidebar.update_windows();
         let wp_changed = sidebar.check_wallpaper();
         let output_changed = sidebar.check_display_config(&qh);
+
+        let is_dock_extended = sidebar.revealed_progress > 0.01
+            || sidebar.target_progress > 0.0
+            || sidebar.widgets.is_pinned
+            || sidebar.widgets.progress > 0.01;
+        sidebar.notify_window_poller(is_dock_extended);
 
         if win_changed || wp_changed || retract_changed || output_changed {
             sidebar.needs_redraw = true;
