@@ -243,7 +243,7 @@ pub struct RawWindow {
 
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
-struct DockItem {
+pub struct DockItem {
     id: String,
     name: String,
     icon: String,
@@ -300,6 +300,27 @@ pub fn desired_interactivity(pinned: bool) -> KeyboardInteractivity {
     }
 }
 
+pub fn focus_restore_target(
+    prev_interactivity: KeyboardInteractivity,
+    desired_interactivity: KeyboardInteractivity,
+    keyboard_focused: bool,
+    last_active_wid: Option<&str>,
+    items: &[DockItem],
+) -> Option<String> {
+    if prev_interactivity == KeyboardInteractivity::OnDemand
+        && desired_interactivity == KeyboardInteractivity::None
+        && keyboard_focused
+    {
+        if let Some(wid) = last_active_wid {
+            let exists = items.iter().any(|item| item.windows.iter().any(|w| w.wid == wid));
+            if exists {
+                return Some(wid.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn is_repeatable(event: &KeyEvent, modifiers: &Modifiers) -> bool {
     if modifiers.ctrl || modifiers.alt {
         return false;
@@ -318,6 +339,90 @@ fn is_repeatable(event: &KeyEvent, modifiers: &Modifiers) -> bool {
             }
         }
     }
+}
+
+pub fn dispatch_key_event(
+    interactivity: KeyboardInteractivity,
+    event: &KeyEvent,
+    modifiers: &Modifiers,
+    widgets: &mut widgets::WidgetsDrawer,
+    repeating_key: &mut Option<KeyEvent>,
+    needs_redraw: &mut bool,
+    repeat_enabled: bool,
+    repeat_rate: u32,
+    mut on_interactivity_changed: impl FnMut(),
+    mut on_paste: impl FnMut(),
+) -> bool {
+    if interactivity == KeyboardInteractivity::None {
+        return false;
+    }
+
+    // Two-stage Esc: if input is focused, Esc only unfocuses it; if nothing is focused, Esc unpins and closes drawer.
+    if event.keysym == Keysym::Escape {
+        if widgets.is_input_focused() {
+            let handled = widgets.handle_key(event, modifiers);
+            if handled {
+                if let Some(cards) = widgets.cards.get_mut(&Page::Fun) {
+                    for card in cards {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            widgets.is_pinned = gh.pin_state.is_pinned;
+                        }
+                    }
+                }
+                widgets.target_drawer_height = widgets.compute_page_height(widgets.active_page);
+                *needs_redraw = true;
+                on_interactivity_changed();
+            } else {
+                widgets.unfocus_all();
+                *needs_redraw = true;
+            }
+        } else {
+            widgets.is_pinned = false;
+            widgets.target_progress = 0.0;
+            if let Some(cards) = widgets.cards.get_mut(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_mut_game_host() {
+                        gh.on_drawer_hidden();
+                    }
+                }
+            }
+            on_interactivity_changed();
+        }
+        *repeating_key = None;
+        return true;
+    }
+
+    // Tab: move focus
+    if event.keysym == Keysym::Tab {
+        if widgets.cycle_focus(modifiers.shift) {
+            *needs_redraw = true;
+        }
+        *repeating_key = None;
+        return true;
+    }
+
+    // Ctrl+V: paste
+    if modifiers.ctrl && !modifiers.alt && (event.keysym == Keysym::v || event.keysym == Keysym::V) {
+        if widgets.is_input_focused() {
+            on_paste();
+        }
+        *repeating_key = None;
+        return true;
+    }
+
+    // Forward to widget drawer
+    let handled = widgets.handle_key(event, modifiers);
+    if handled {
+        *needs_redraw = true;
+        if repeat_enabled && repeat_rate > 0 && is_repeatable(event, modifiers) {
+            *repeating_key = Some(event.clone());
+        } else {
+            *repeating_key = None;
+        }
+    } else {
+        *repeating_key = None;
+    }
+    true
 }
 
 struct CurvedSidebar {
@@ -389,6 +494,7 @@ struct CurvedSidebar {
     // Keypress bounce animation state
     key_press_states: HashMap<String, KeyPressState>,
     last_focused_wids: HashMap<String, String>,
+    last_active_window_wid: Option<String>,
     window_poller: Arc<(Mutex<bool>, Condvar)>,
 
     // Items & Icon Cache
@@ -977,9 +1083,50 @@ impl CurvedSidebar {
         self.next_repeat_at = None;
     }
 
+    pub fn process_key_event(&mut self, event: KeyEvent) -> (bool, bool) {
+        let mut interactivity_changed = false;
+        let mut do_paste = false;
+
+        let processed = dispatch_key_event(
+            self.keyboard_interactivity,
+            &event,
+            &self.modifiers,
+            &mut self.widgets,
+            &mut self.repeating_key,
+            &mut self.needs_redraw,
+            self.repeat_enabled,
+            self.repeat_rate,
+            || interactivity_changed = true,
+            || do_paste = true,
+        );
+
+        if !processed {
+            return (false, false);
+        }
+
+        if do_paste {
+            self.services.paste_text();
+        }
+
+        let mut request_step = false;
+        if interactivity_changed {
+            self.update_keyboard_interactivity();
+            request_step = true;
+        }
+
+        if self.repeating_key.is_some() {
+            self.next_repeat_at = Some(Instant::now() + Duration::from_millis(self.repeat_delay as u64));
+        } else {
+            self.next_repeat_at = None;
+        }
+
+        (true, request_step)
+    }
+
     pub fn update_keyboard_interactivity(&mut self) {
         let desired = desired_interactivity(self.widgets.is_pinned);
         if self.keyboard_interactivity != desired {
+            let prev = self.keyboard_interactivity;
             self.keyboard_interactivity = desired;
             if let Some(ref layer) = self.layer {
                 layer.set_keyboard_interactivity(desired);
@@ -988,6 +1135,19 @@ impl CurvedSidebar {
             if desired == KeyboardInteractivity::None {
                 self.clear_repeat();
                 self.widgets.unfocus_all();
+
+                if let Some(target_wid) = focus_restore_target(
+                    prev,
+                    desired,
+                    self.keyboard_focused,
+                    self.last_active_window_wid.as_deref(),
+                    &self.items,
+                ) {
+                    println!("[KEYBOARD] Restoring focus to previous window: {target_wid}");
+                    let mut cmd = std::process::Command::new("kdotool");
+                    cmd.args(["windowactivate", &target_wid]);
+                    spawn_detached(cmd);
+                }
             }
         }
     }
@@ -1976,6 +2136,10 @@ impl CurvedSidebar {
         }
 
         if let Some(raw_windows) = latest_windows {
+            if let Some(act) = raw_windows.iter().find(|w| w.active && !w.wid.is_empty()) {
+                self.last_active_window_wid = Some(act.wid.clone());
+            }
+
             let mut used_wids = HashSet::new();
 
             for item in &mut self.pinned_items {
@@ -3333,73 +3497,9 @@ impl KeyboardHandler for CurvedSidebar {
         _: u32,
         event: KeyEvent,
     ) {
-        // Two-stage Esc: if input is focused, Esc only unfocuses it; if nothing is focused, Esc unpins and closes drawer.
-        if event.keysym == Keysym::Escape {
-            if self.widgets.is_input_focused() {
-                let handled = self.widgets.handle_key(&event, &self.modifiers);
-                if handled {
-                    if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
-                        for card in cards {
-                            if let Some(gh) = card.as_any_mut_game_host() {
-                                self.widgets.is_pinned = gh.pin_state.is_pinned;
-                            }
-                        }
-                    }
-                    self.widgets.target_drawer_height = self.widgets.compute_page_height(self.widgets.active_page);
-                    self.update_keyboard_interactivity();
-                    self.needs_redraw = true;
-                    self.request_animation_step(qh);
-                } else {
-                    self.widgets.unfocus_all();
-                    self.needs_redraw = true;
-                }
-            } else {
-                self.widgets.is_pinned = false;
-                self.widgets.target_progress = 0.0;
-                if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
-                    for card in cards {
-                        if let Some(gh) = card.as_any_mut_game_host() {
-                            gh.on_drawer_hidden();
-                        }
-                    }
-                }
-                self.update_keyboard_interactivity();
-                self.request_animation_step(qh);
-            }
-            self.clear_repeat();
-            return;
-        }
-
-        // Tab: move focus
-        if event.keysym == Keysym::Tab {
-            if self.widgets.cycle_focus(self.modifiers.shift) {
-                self.needs_redraw = true;
-            }
-            self.clear_repeat();
-            return;
-        }
-
-        // Ctrl+V: paste
-        if self.modifiers.ctrl && !self.modifiers.alt && (event.keysym == Keysym::v || event.keysym == Keysym::V) {
-            if self.widgets.is_input_focused() {
-                self.services.paste_text();
-            }
-            self.clear_repeat();
-            return;
-        }
-
-        // Forward to widget drawer
-        let handled = self.widgets.handle_key(&event, &self.modifiers);
-        if handled {
-            self.needs_redraw = true;
-            if self.repeat_enabled && self.repeat_rate > 0 && is_repeatable(&event, &self.modifiers) {
-                self.repeating_key = Some(event);
-                self.next_repeat_at = Some(Instant::now() + Duration::from_millis(self.repeat_delay as u64));
-            } else {
-                self.clear_repeat();
-            }
-        } else {
-            self.clear_repeat();
+        let (_processed, step) = self.process_key_event(event);
+        if step {
+            self.request_animation_step(qh);
         }
     }
 
@@ -3421,6 +3521,9 @@ impl KeyboardHandler for CurvedSidebar {
         _: u32,
         event: KeyEvent,
     ) {
+        if self.keyboard_interactivity == KeyboardInteractivity::None {
+            return;
+        }
         if let Some(ref rep_key) = self.repeating_key {
             if rep_key.raw_code == event.raw_code {
                 self.clear_repeat();
@@ -3926,6 +4029,7 @@ fn main() {
         pressed_item: None,
         key_press_states: HashMap::new(),
         last_focused_wids: HashMap::new(),
+        last_active_window_wid: None,
         window_poller: poller_state,
         pinned_items,
         unpinned_items: vec![],
@@ -3973,7 +4077,7 @@ fn main() {
         sidebar.drain_service_responses();
 
         // Check synthetic key repeat (re-checking keyboard_focused!)
-        if sidebar.keyboard_focused && sidebar.repeat_enabled && sidebar.repeat_rate > 0 {
+        if sidebar.keyboard_focused && sidebar.keyboard_interactivity != KeyboardInteractivity::None && sidebar.repeat_enabled && sidebar.repeat_rate > 0 {
             if let (Some(event), Some(deadline)) = (&sidebar.repeating_key, sidebar.next_repeat_at) {
                 let now = Instant::now();
                 if now >= deadline {
@@ -4436,5 +4540,132 @@ mod tests {
 
         let second_call = next_action(state, t0);
         assert!(!second_call.render_now);
+    }
+
+    #[test]
+    fn test_drop_key_events_when_interactivity_none() {
+        let mut widgets = widgets::WidgetsDrawer::new();
+        widgets.is_pinned = true;
+        let mut repeating_key = None;
+        let mut needs_redraw = false;
+        let modifiers = Modifiers::default();
+        let esc_key = KeyEvent {
+            time: 0,
+            raw_code: 9,
+            keysym: Keysym::Escape,
+            utf8: None,
+        };
+
+        let mut interactivity_changed = false;
+        let mut paste_called = false;
+
+        // 1. With KeyboardInteractivity::None, simulated key event is dropped and produces NO state change
+        let processed = dispatch_key_event(
+            KeyboardInteractivity::None,
+            &esc_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || interactivity_changed = true,
+            || paste_called = true,
+        );
+
+        assert!(!processed, "Key event must be dropped when interactivity is None");
+        assert!(widgets.is_pinned, "is_pinned must NOT change when interactivity is None");
+        assert!(!needs_redraw, "needs_redraw must remain false");
+        assert!(repeating_key.is_none(), "No repeating key scheduled");
+        assert!(!interactivity_changed, "Interactivity must not change");
+        assert!(!paste_called, "Paste must not be called");
+
+        // 2. With KeyboardInteractivity::OnDemand, key event is processed and updates state
+        let processed_ondemand = dispatch_key_event(
+            KeyboardInteractivity::OnDemand,
+            &esc_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || interactivity_changed = true,
+            || paste_called = true,
+        );
+
+        assert!(processed_ondemand, "Key event must be processed when interactivity is OnDemand");
+        assert!(!widgets.is_pinned, "is_pinned should be unpinned by Escape");
+        assert!(interactivity_changed, "Interactivity change must be triggered by Escape unpin");
+    }
+
+    #[test]
+    fn test_focus_restore_target() {
+        let items = vec![DockItem {
+            id: "kate".into(),
+            name: "Kate".into(),
+            icon: "kate".into(),
+            command: vec![],
+            match_classes: vec![],
+            is_menu: false,
+            is_pinned: true,
+            is_running: true,
+            is_active: false,
+            windows: vec![RawWindow {
+                wid: "win-kate-101".into(),
+                class: "kate".into(),
+                active: false,
+                title: "Kate".into(),
+            }],
+            entry_progress: 1.0,
+        }];
+
+        // 1. Restores focus when transitioning OnDemand -> None, surface was keyboard focused, and window exists
+        assert_eq!(
+            focus_restore_target(
+                KeyboardInteractivity::OnDemand,
+                KeyboardInteractivity::None,
+                true,
+                Some("win-kate-101"),
+                &items
+            ),
+            Some("win-kate-101".into())
+        );
+
+        // 2. Does not restore if our surface was not keyboard focused
+        assert_eq!(
+            focus_restore_target(
+                KeyboardInteractivity::OnDemand,
+                KeyboardInteractivity::None,
+                false,
+                Some("win-kate-101"),
+                &items
+            ),
+            None
+        );
+
+        // 3. Does not restore if target window no longer exists
+        assert_eq!(
+            focus_restore_target(
+                KeyboardInteractivity::OnDemand,
+                KeyboardInteractivity::None,
+                true,
+                Some("win-closed-999"),
+                &items
+            ),
+            None
+        );
+
+        // 4. Does not restore if transition was not OnDemand -> None
+        assert_eq!(
+            focus_restore_target(
+                KeyboardInteractivity::None,
+                KeyboardInteractivity::OnDemand,
+                true,
+                Some("win-kate-101"),
+                &items
+            ),
+            None
+        );
     }
 }
