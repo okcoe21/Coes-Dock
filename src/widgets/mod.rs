@@ -5,10 +5,12 @@ pub mod cards;
 pub mod text_input;
 
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 use tiny_skia::{FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
 
+use crate::config::{AppState, Config};
+use crate::services::{MediaStateData, SysStatsData, VolumeStateData};
 use crate::theme::NeobrutalistPalette;
 
 pub use card::{ButtonPressState, Card, Page, RenderCtx, WidgetAction};
@@ -46,17 +48,24 @@ pub struct WidgetsDrawer {
 
     pub cards: HashMap<Page, Vec<Box<dyn Card>>>,
     pub cached_rects: Vec<Rect>,
+    pub config: Config,
+    pub app_state: AppState,
+    pub state_dirty: bool,
+    pub state_save_at: Option<Instant>,
 }
 
 impl WidgetsDrawer {
     pub fn new() -> Self {
+        let config = Config::load_or_create();
+        let app_state = AppState::load();
+
         let mut cards: HashMap<Page, Vec<Box<dyn Card>>> = HashMap::new();
 
         cards.insert(
             Page::Controls,
             vec![
                 Box::new(ClockCard::new()),
-                Box::new(QuickActionsCard::new()),
+                Box::new(QuickActionsCard::with_actions(config.quick.actions.clone())),
                 Box::new(MediaCard::new()),
                 Box::new(VolumeCard::new()),
             ],
@@ -93,6 +102,13 @@ impl WidgetsDrawer {
             card_velocity.insert(*page, vec![0.0; n]);
         }
 
+        let active_page = app_state.last_page;
+        let initial_height = if let Some(pc) = cards.get(&active_page) {
+            Layout::compute_ideal_drawer_height(pc, 1080.0)
+        } else {
+            layout::MIN_DRAWER_HEIGHT
+        };
+
         Self {
             progress: 0.0,
             target_progress: 0.0,
@@ -103,17 +119,21 @@ impl WidgetsDrawer {
             hover_opacities: HashMap::new(),
             button_press_states: HashMap::new(),
             last_periodic_draw: Instant::now(),
-            active_page: Page::Controls,
+            active_page,
             is_pinned: false,
             scroll_offset: 0.0,
             target_scroll_offset: 0.0,
             scrollbar_opacity: 0.0,
             scrollbar_fade_at: None,
-            current_drawer_height: layout::MIN_DRAWER_HEIGHT,
-            target_drawer_height: layout::MIN_DRAWER_HEIGHT,
+            current_drawer_height: initial_height,
+            target_drawer_height: initial_height,
             page_fade: 1.0,
             cards,
             cached_rects: Vec::new(),
+            config,
+            app_state,
+            state_dirty: false,
+            state_save_at: None,
         }
     }
 
@@ -137,6 +157,9 @@ impl WidgetsDrawer {
         }
         self.unfocus_all();
         self.active_page = new_page;
+        self.app_state.last_page = new_page;
+        self.state_dirty = true;
+        self.state_save_at = Some(Instant::now() + Duration::from_millis(500));
         self.page_fade = 0.0;
         self.scroll_offset = 0.0;
         self.target_scroll_offset = 0.0;
@@ -150,6 +173,72 @@ impl WidgetsDrawer {
             let n = cards.len();
             self.card_progress.insert(new_page, vec![0.0; n]);
             self.card_velocity.insert(new_page, vec![0.0; n]);
+        }
+    }
+
+    pub fn update_media(&mut self, data: MediaStateData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(media) = card.as_any_mut_media() {
+                    media.update_media(data);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn update_volume(&mut self, data: VolumeStateData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(vol) = card.as_any_mut_vol() {
+                    vol.update_volume(data);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn update_sys_stats(&mut self, data: SysStatsData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(sys) = card.as_any_mut_sys() {
+                    sys.update_sys_stats(data);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn update_uptime(&mut self, uptime: String) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(clock) = card.as_any_mut_clock() {
+                    clock.update_uptime(uptime);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn update_config(&mut self, new_config: Config) {
+        self.config = new_config;
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(quick) = card.as_any_mut_quick() {
+                    quick.update_actions(self.config.quick.actions.clone());
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn reset_sys_stats_baseline(&mut self) {
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(sys) = card.as_any_mut_sys() {
+                    sys.reset_baseline();
+                }
+            }
         }
     }
 
@@ -1142,5 +1231,72 @@ pub mod tests {
         drawer.toggle_pin(); // now false
         assert!(!drawer.is_pinned);
         assert!(!drawer.is_input_focused());
+    }
+
+    #[test]
+    fn test_async_race_ignore_window() {
+        // 1. Volume Card ignore window
+        let mut vol_card = VolumeCard::new();
+        vol_card.volume.volume = 0.5;
+        let card_rect = Rect::from_xywh(0.0, 0.0, 270.0, 78.0).unwrap();
+        // Trigger a seek to 0.75
+        vol_card.on_event(WidgetAction::VolumeSeek, 12.0 + (270.0 - 24.0) * 0.75, &card_rect);
+        assert!((vol_card.volume.volume - 0.75).abs() < 0.01);
+        assert!(vol_card.ignore_volume_until.is_some());
+
+        // Stale fetch arrives immediately (e.g. 0.4 volume from background query before user change)
+        vol_card.update_volume(VolumeStateData {
+            volume: 0.4,
+            muted: false,
+            mic_muted: false,
+        });
+        // Must still be 0.75, not overwritten by stale 0.4!
+        assert!((vol_card.volume.volume - 0.75).abs() < 0.01);
+
+        // Advance time past the 400ms ignore window
+        vol_card.ignore_volume_until = Some(Instant::now() - Duration::from_millis(1));
+        vol_card.update_volume(VolumeStateData {
+            volume: 0.8,
+            muted: false,
+            mic_muted: false,
+        });
+        // Now it accepts the new fetch
+        assert!((vol_card.volume.volume - 0.8).abs() < 0.01);
+
+        // 2. Media Card seek ignore window
+        let mut media_card = MediaCard::new();
+        media_card.media.length_secs = 200.0;
+        media_card.media.position_secs = 50.0;
+        media_card.media.status = "Playing".to_string();
+
+        let media_rect = Rect::from_xywh(0.0, 0.0, 270.0, 120.0).unwrap();
+        // Seek to 80% (160s)
+        media_card.on_event(WidgetAction::MediaSeek, 12.0 + (270.0 - 24.0) * 0.8, &media_rect);
+        assert!((media_card.media.position_secs - 160.0).abs() < 0.5);
+        assert!(media_card.ignore_seek_until.is_some());
+
+        // Stale background fetch arrives (position 52s)
+        media_card.update_media(crate::services::MediaStateData {
+            title: "Title".to_string(),
+            artist: "Artist".to_string(),
+            status: "Playing".to_string(),
+            player_name: "Spotify".to_string(),
+            position_secs: 52.0,
+            length_secs: 200.0,
+        });
+        // Must still be 160.0s!
+        assert!((media_card.media.position_secs - 160.0).abs() < 0.5);
+
+        // Expire ignore window
+        media_card.ignore_seek_until = Some(Instant::now() - Duration::from_millis(1));
+        media_card.update_media(crate::services::MediaStateData {
+            title: "Title".to_string(),
+            artist: "Artist".to_string(),
+            status: "Playing".to_string(),
+            player_name: "Spotify".to_string(),
+            position_secs: 161.0,
+            length_secs: 200.0,
+        });
+        assert!((media_card.media.position_secs - 161.0).abs() < 0.5);
     }
 }

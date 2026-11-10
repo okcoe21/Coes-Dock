@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::time::Instant;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 use tiny_skia::{PixmapMut, Rect};
 
@@ -13,6 +14,36 @@ pub enum Page {
     Stats,
     Tools,
     Fun,
+}
+
+impl Serialize for Page {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self {
+            Page::Controls => serializer.serialize_str("controls"),
+            Page::Stats => serializer.serialize_str("stats"),
+            Page::Tools => serializer.serialize_str("tools"),
+            Page::Fun => serializer.serialize_str("fun"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Page {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        match s.to_lowercase().as_str() {
+            "controls" => Ok(Page::Controls),
+            "stats" => Ok(Page::Stats),
+            "tools" => Ok(Page::Tools),
+            "fun" => Ok(Page::Fun),
+            _ => Ok(Page::Controls), // safe fallback to Controls
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -30,6 +61,7 @@ pub enum WidgetAction {
     QuickSearch,
     QuickTerminal,
     QuickLock,
+    QuickAction(usize),
     SwitchPage(Page),
     TogglePin,
     #[allow(dead_code)]
@@ -85,6 +117,12 @@ pub trait Card: Send {
     }
 
     // Downcasting hooks for testing / inspection
+    fn as_any_mut_clock(&mut self) -> Option<&mut super::cards::clock::ClockCard> {
+        None
+    }
+    fn as_any_mut_quick(&mut self) -> Option<&mut super::cards::quick_actions::QuickActionsCard> {
+        None
+    }
     fn as_any_mut_media(&mut self) -> Option<&mut super::cards::media::MediaCard> {
         None
     }

@@ -26,7 +26,7 @@ pub struct MediaState {
 
 impl MediaState {
     pub fn new() -> Self {
-        let mut m = Self {
+        Self {
             title: "No Media Playing".to_string(),
             artist: "System Audio".to_string(),
             status: "Idle".to_string(),
@@ -34,106 +34,6 @@ impl MediaState {
             position_secs: 0.0,
             length_secs: 0.0,
             last_check: Instant::now() - Duration::from_secs(10),
-        };
-        m.update();
-        m
-    }
-
-    pub fn update(&mut self) {
-        if self.last_check.elapsed().as_millis() < 750 {
-            return;
-        }
-        self.last_check = Instant::now();
-
-        let output = std::process::Command::new("playerctl")
-            .args([
-                "metadata",
-                "--format",
-                "{{playerName}};;{{status}};;{{title}};;{{artist}};;{{position}};;{{mpris:length}}",
-            ])
-            .output();
-
-        if let Ok(out) = output {
-            if out.status.success() {
-                let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                let parts: Vec<&str> = text.split(";;").collect();
-                if parts.len() >= 4 {
-                    let p = parts[0].trim();
-                    self.player_name = p.to_string();
-
-                    let st = parts[1].trim();
-                    self.status = if st.is_empty() {
-                        "Idle".to_string()
-                    } else {
-                        st.to_string()
-                    };
-
-                    let t = parts[2].trim();
-                    self.title = if t.is_empty() {
-                        "Unknown Track".to_string()
-                    } else {
-                        t.to_string()
-                    };
-
-                    let a = parts[3].trim();
-                    self.artist = if a.is_empty() {
-                        "Unknown Artist".to_string()
-                    } else {
-                        a.to_string()
-                    };
-
-                    self.position_secs = 0.0;
-                    self.length_secs = 0.0;
-
-                    if parts.len() >= 5 {
-                        let pos_us: f32 = parts[4].trim().parse().unwrap_or(0.0);
-                        self.position_secs = pos_us / 1_000_000.0;
-                    }
-                    if parts.len() >= 6 {
-                        let len_us: f32 = parts[5].trim().parse().unwrap_or(0.0);
-                        self.length_secs = len_us / 1_000_000.0;
-                    }
-                    return;
-                }
-            }
-        }
-
-        self.status = "Idle".to_string();
-        self.title = "No Media Playing".to_string();
-        self.artist = "System Audio".to_string();
-        self.player_name = String::new();
-        self.position_secs = 0.0;
-        self.length_secs = 0.0;
-    }
-
-    pub fn play_pause(&mut self) {
-        let mut cmd = std::process::Command::new("playerctl");
-        cmd.arg("play-pause");
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now() - Duration::from_millis(600);
-    }
-
-    pub fn next(&mut self) {
-        let mut cmd = std::process::Command::new("playerctl");
-        cmd.arg("next");
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now() - Duration::from_millis(600);
-    }
-
-    pub fn previous(&mut self) {
-        let mut cmd = std::process::Command::new("playerctl");
-        cmd.arg("previous");
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now() - Duration::from_millis(600);
-    }
-
-    pub fn seek(&mut self, pct: f32) {
-        if self.length_secs > 0.0 {
-            let target_sec = (pct * self.length_secs).max(0.0);
-            self.position_secs = target_sec;
-            let mut cmd = std::process::Command::new("playerctl");
-            cmd.args(["position", &format!("{:.2}", target_sec)]);
-            crate::spawn_detached(cmd);
         }
     }
 }
@@ -144,9 +44,21 @@ impl Default for MediaState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MediaAction {
+    PlayPause,
+    Next,
+    Previous,
+    Seek(f32),
+}
+
 pub struct MediaCard {
     pub media: MediaState,
     pub animated_media_prog: f32,
+    pub in_flight: bool,
+    pub needs_fetch: bool,
+    pub pending_action: Option<MediaAction>,
+    pub ignore_seek_until: Option<Instant>,
 }
 
 impl MediaCard {
@@ -154,6 +66,26 @@ impl MediaCard {
         Self {
             media: MediaState::new(),
             animated_media_prog: 0.0,
+            in_flight: false,
+            needs_fetch: true,
+            pending_action: None,
+            ignore_seek_until: None,
+        }
+    }
+
+    pub fn update_media(&mut self, data: crate::services::MediaStateData) {
+        self.in_flight = false;
+        let now = Instant::now();
+        let ignore_seek = self.ignore_seek_until.map(|d| now < d).unwrap_or(false);
+
+        self.media.title = data.title;
+        self.media.artist = data.artist;
+        self.media.player_name = data.player_name;
+        self.media.length_secs = data.length_secs;
+
+        if !ignore_seek {
+            self.media.status = data.status;
+            self.media.position_secs = data.position_secs;
         }
     }
 }
@@ -173,12 +105,17 @@ impl Card for MediaCard {
         120.0
     }
 
-    fn tick(&mut self, _now: Instant, visible: bool) -> bool {
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
         if !visible {
             return false;
         }
-        self.media.update();
-        true
+        if !self.in_flight && now.duration_since(self.media.last_check).as_millis() >= 750 {
+            self.needs_fetch = true;
+            self.media.last_check = now;
+            true
+        } else {
+            false
+        }
     }
 
     fn step_animation(&mut self) -> bool {
@@ -367,14 +304,32 @@ impl Card for MediaCard {
 
     fn on_event(&mut self, action: WidgetAction, cursor_x: f32, rect: &Rect) {
         match action {
-            WidgetAction::MediaPrev => self.media.previous(),
-            WidgetAction::MediaPlayPause => self.media.play_pause(),
-            WidgetAction::MediaNext => self.media.next(),
+            WidgetAction::MediaPrev => {
+                self.pending_action = Some(MediaAction::Previous);
+            }
+            WidgetAction::MediaPlayPause => {
+                // Optimistic toggle
+                if self.media.status == "Playing" {
+                    self.media.status = "Paused".to_string();
+                } else {
+                    self.media.status = "Playing".to_string();
+                }
+                self.ignore_seek_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(MediaAction::PlayPause);
+            }
+            WidgetAction::MediaNext => {
+                self.pending_action = Some(MediaAction::Next);
+            }
             WidgetAction::MediaSeek => {
                 let bar_x = rect.left() + 12.0;
                 let bar_w = rect.width() - 24.0;
                 let pct = ((cursor_x - bar_x) / bar_w).clamp(0.0, 1.0);
-                self.media.seek(pct);
+                if self.media.length_secs > 0.0 {
+                    let target_sec = (pct * self.media.length_secs).max(0.0);
+                    self.media.position_secs = target_sec;
+                    self.ignore_seek_until = Some(Instant::now() + Duration::from_millis(400));
+                    self.pending_action = Some(MediaAction::Seek(target_sec));
+                }
             }
             _ => {}
         }

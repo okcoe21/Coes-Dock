@@ -12,12 +12,17 @@
 
 mod theme;
 mod widgets;
+mod paths;
+mod config;
+mod services;
+
+use widgets::{cards, Page, WidgetAction};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::num::NonZeroU32;
 use std::os::fd::{AsFd, AsRawFd};
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -340,8 +345,9 @@ struct CurvedSidebar {
     repeat_delay: u32,
     repeating_key: Option<KeyEvent>,
     next_repeat_at: Option<Instant>,
-    paste_tx: Sender<String>,
-    paste_rx: Receiver<String>,
+    services: services::Services,
+    last_config_check: Instant,
+    last_config_mtime: Option<std::time::SystemTime>,
 
     // Theme & Wallpaper State
     palette: NeobrutalistPalette,
@@ -653,6 +659,197 @@ impl CurvedSidebar {
         }
     }
 
+    pub fn dispatch_service_tasks(&mut self) {
+        // 1. Quick actions
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(quick) = card.as_any_mut_quick() {
+                    if let Some(cmd) = quick.pending_command.take() {
+                        self.services.run_quick_action(cmd);
+                    }
+                }
+            }
+        }
+
+        // 2. Volume
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(vol) = card.as_any_mut_vol() {
+                    if let Some(act) = vol.pending_action.take() {
+                        match act {
+                            cards::volume::VolumeAction::SetVolume(v) => self.services.set_volume(v),
+                            cards::volume::VolumeAction::ToggleMute => self.services.toggle_mute(),
+                            cards::volume::VolumeAction::ToggleMicMute => self.services.toggle_mic_mute(),
+                        }
+                    }
+                    if vol.needs_fetch {
+                        vol.needs_fetch = false;
+                        vol.in_flight = true;
+                        self.services.fetch_volume();
+                    }
+                }
+            }
+        }
+
+        // 3. Media
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(media) = card.as_any_mut_media() {
+                    if let Some(act) = media.pending_action.take() {
+                        match act {
+                            cards::media::MediaAction::PlayPause => self.services.media_play_pause(),
+                            cards::media::MediaAction::Next => self.services.media_next(),
+                            cards::media::MediaAction::Previous => self.services.media_previous(),
+                            cards::media::MediaAction::Seek(s) => self.services.media_seek(s),
+                        }
+                    }
+                    if media.needs_fetch {
+                        media.needs_fetch = false;
+                        media.in_flight = true;
+                        self.services.fetch_media();
+                    }
+                }
+            }
+        }
+
+        // 4. System Monitor
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Stats) {
+            for card in cards_list {
+                if let Some(sys) = card.as_any_mut_sys() {
+                    if sys.needs_fetch {
+                        sys.needs_fetch = false;
+                        sys.in_flight = true;
+                        self.services.fetch_sys_stats(sys.sys_stats.last_total, sys.sys_stats.last_idle);
+                    }
+                }
+            }
+        }
+
+        // 5. Clock (uptime)
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(clock) = card.as_any_mut_clock() {
+                    if clock.needs_fetch {
+                        clock.needs_fetch = false;
+                        clock.in_flight = true;
+                        self.services.fetch_uptime();
+                    }
+                }
+            }
+        }
+
+        // 6. State saving (debounced 500ms)
+        if self.widgets.state_dirty {
+            if let Some(save_at) = self.widgets.state_save_at {
+                if Instant::now() >= save_at {
+                    self.widgets.state_dirty = false;
+                    self.widgets.state_save_at = None;
+                    self.services.save_state(self.widgets.app_state.clone());
+                }
+            }
+        }
+
+        // 7. Live config reload (check mtime every 2s while drawer is visible)
+        if self.widgets.progress >= 0.01 {
+            let now = Instant::now();
+            if now.duration_since(self.last_config_check) >= Duration::from_secs(2) {
+                self.last_config_check = now;
+                let cfg_path = paths::config_path();
+                if let Ok(meta) = std::fs::metadata(&cfg_path) {
+                    if let Ok(mtime) = meta.modified() {
+                        if self.last_config_mtime.map(|m| mtime > m).unwrap_or(false) {
+                            self.last_config_mtime = Some(mtime);
+                            self.services.reload_config(&cfg_path);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn drain_service_responses(&mut self) {
+        while let Ok(resp) = self.services.try_recv() {
+            match resp.key {
+                "media_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::MediaStateData>() {
+                            self.widgets.update_media(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(m) = card.as_any_mut_media() {
+                                m.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "volume_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::VolumeStateData>() {
+                            self.widgets.update_volume(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(v) = card.as_any_mut_vol() {
+                                v.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "sys_stats_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::SysStatsData>() {
+                            self.widgets.update_sys_stats(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Stats) {
+                        for card in cards_list {
+                            if let Some(s) = card.as_any_mut_sys() {
+                                s.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "uptime_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(up) = boxed.downcast::<String>() {
+                            self.widgets.update_uptime(*up);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(c) = card.as_any_mut_clock() {
+                                c.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "paste_text" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(text) = boxed.downcast::<String>() {
+                            if self.widgets.paste_text(&text) {
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                "reload_config" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(res) = boxed.downcast::<Result<config::Config, String>>() {
+                            if let Ok(cfg) = *res {
+                                self.widgets.update_config(cfg);
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     fn ensure_icon_cached(&mut self, app_class: &str) {
         if self.icon_cache.contains_key(app_class) {
             return;
@@ -759,6 +956,7 @@ impl CurvedSidebar {
         if self.hovered_item == Some(0) || in_widgets_area || self.widgets.is_pinned {
             if self.widgets.target_progress != 1.0 {
                 self.widgets.target_progress = 1.0;
+                self.widgets.reset_sys_stats_baseline();
             }
             self.widgets_retract_at = None;
             self.retract_at = None; // Keep dock open while interacting with widgets or pinned
@@ -2328,25 +2526,7 @@ impl KeyboardHandler for CurvedSidebar {
         // Ctrl+V: paste
         if self.modifiers.ctrl && !self.modifiers.alt && (event.keysym == Keysym::v || event.keysym == Keysym::V) {
             if self.widgets.is_input_focused() {
-                // TODO: Migrate paste service to services layer in Prompt 4
-                let tx = self.paste_tx.clone();
-                std::thread::spawn(move || {
-                    let output = std::process::Command::new("wl-paste")
-                        .arg("-n")
-                        .output();
-                    if let Ok(out) = output {
-                        if out.status.success() {
-                            if let Ok(text) = String::from_utf8(out.stdout) {
-                                let cleaned: String = text
-                                    .chars()
-                                    .filter(|c| !c.is_control() || *c == ' ')
-                                    .take(1024)
-                                    .collect();
-                                let _ = tx.send(cleaned);
-                            }
-                        }
-                    }
-                });
+                self.services.paste_text();
             }
             self.clear_repeat();
             return;
@@ -2527,6 +2707,13 @@ impl PointerHandler for CurvedSidebar {
                         if let Some(action) = self.widgets.hovered_action {
                             let cx = event.position.0 as f32;
                             self.widgets.handle_click(action, cx, TAB_WIDTH);
+                            if self.widgets.config.ui.close_after_action
+                                && matches!(action, WidgetAction::QuickAction(_))
+                            {
+                                self.widgets.is_pinned = false;
+                                self.widgets.target_progress = 0.0;
+                                self.widgets.unfocus_all();
+                            }
                             self.update_keyboard_interactivity();
                             self.request_animation_step(qh);
                             return;
@@ -2561,6 +2748,7 @@ impl PointerHandler for CurvedSidebar {
                                     self.update_keyboard_interactivity();
                                 } else {
                                     self.widgets.target_progress = 1.0;
+                                    self.widgets.reset_sys_stats_baseline();
                                     self.widgets_retract_at = None;
                                 }
                                 self.request_animation_step(qh);
@@ -2783,7 +2971,10 @@ fn main() {
 
     let items = pinned_items.clone();
     let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;
-    let (paste_tx, paste_rx) = channel();
+    let services = services::Services::new().expect("Failed to initialize background services");
+    let last_config_mtime = std::fs::metadata(paths::config_path())
+        .and_then(|m| m.modified())
+        .ok();
 
     let mut sidebar = CurvedSidebar {
         registry_state: RegistryState::new(&globals),
@@ -2816,8 +3007,9 @@ fn main() {
         repeat_delay: 400,
         repeating_key: None,
         next_repeat_at: None,
-        paste_tx,
-        paste_rx,
+        services,
+        last_config_check: Instant::now(),
+        last_config_mtime,
         palette,
         current_wallpaper,
         last_wallpaper_check: Instant::now(),
@@ -2875,12 +3067,8 @@ fn main() {
     while !sidebar.exit {
         let dispatched = event_queue.dispatch_pending(&mut sidebar).expect("dispatch error");
 
-        // Drain any pasted text from the background paste thread
-        while let Ok(pasted) = sidebar.paste_rx.try_recv() {
-            if sidebar.widgets.paste_text(&pasted) {
-                sidebar.needs_redraw = true;
-            }
-        }
+        // Drain service responses
+        sidebar.drain_service_responses();
 
         // Check synthetic key repeat (re-checking keyboard_focused!)
         if sidebar.keyboard_focused && sidebar.repeat_enabled && sidebar.repeat_rate > 0 {
@@ -2914,6 +3102,9 @@ fn main() {
                 sidebar.needs_redraw = true;
             }
         }
+
+        // Dispatch any newly requested service jobs
+        sidebar.dispatch_service_tasks();
 
         if sidebar.animating {
             if !sidebar.frame_pending {
@@ -2967,19 +3158,32 @@ fn main() {
             min_t
         };
 
+        let notifier_fd = sidebar.services.notifier_fd();
         if let Some(guard) = conn.prepare_read() {
-            let fd = conn.as_fd().as_raw_fd();
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let ret = unsafe { libc::poll(&mut pfd, 1, timeout) };
+            let mut pfds = [
+                libc::pollfd {
+                    fd: conn.as_fd().as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: notifier_fd,
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
             if ret > 0 {
-                let _ = guard.read();
+                if pfds[0].revents & libc::POLLIN != 0 {
+                    let _ = guard.read();
+                }
+                if pfds[1].revents & libc::POLLIN != 0 {
+                    sidebar.services.drain_notifier();
+                    sidebar.drain_service_responses();
+                }
             }
         } else if dispatched == 0 {
-            // Safety: if prepare_read is None and nothing was dispatched, sleep 1ms to prevent busy-spinning
+            sidebar.drain_service_responses();
             std::thread::sleep(Duration::from_millis(1));
         }
     }

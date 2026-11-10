@@ -1,4 +1,3 @@
-use std::fs;
 use std::time::Instant;
 use tiny_skia::{Color, Paint, PixmapMut, Rect, Stroke, Transform};
 
@@ -42,6 +41,7 @@ pub fn get_current_time_and_date() -> (String, &'static str, String) {
     (time_str, am_pm, date_str)
 }
 
+#[allow(dead_code)]
 pub fn get_system_uptime() -> String {
     #[cfg(test)]
     if let Ok(guard) = MOCK_UPTIME.lock() {
@@ -50,30 +50,31 @@ pub fn get_system_uptime() -> String {
         }
     }
 
-    if let Ok(content) = fs::read_to_string("/proc/uptime") {
-        if let Some(first) = content.split_whitespace().next() {
-            if let Ok(secs) = first.parse::<f64>() {
-                let total_secs = secs as u64;
-                let hours = total_secs / 3600;
-                let mins = (total_secs % 3600) / 60;
-                if hours > 0 {
-                    return format!("up {}h {}m", hours, mins);
-                } else {
-                    return format!("up {}m", mins);
-                }
-            }
-        }
-    }
-    "up 1m".to_string()
+    crate::services::read_proc_uptime()
 }
 
 pub struct ClockCard {
     pub last_second: u8,
+    pub uptime: String,
+    pub in_flight: bool,
+    pub last_uptime_req: Instant,
+    pub needs_fetch: bool,
 }
 
 impl ClockCard {
     pub fn new() -> Self {
-        Self { last_second: 0 }
+        Self {
+            last_second: 0,
+            uptime: "up 1m".to_string(),
+            in_flight: false,
+            last_uptime_req: Instant::now() - std::time::Duration::from_secs(10),
+            needs_fetch: true,
+        }
+    }
+
+    pub fn update_uptime(&mut self, uptime: String) {
+        self.in_flight = false;
+        self.uptime = uptime;
     }
 }
 
@@ -92,19 +93,26 @@ impl Card for ClockCard {
         66.0
     }
 
-    fn tick(&mut self, _now: Instant, _visible: bool) -> bool {
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
         let current_sec = unsafe {
             let mut tm: libc::tm = std::mem::zeroed();
-            let now = libc::time(std::ptr::null_mut());
-            libc::localtime_r(&now, &mut tm);
+            let now_time = libc::time(std::ptr::null_mut());
+            libc::localtime_r(&now_time, &mut tm);
             tm.tm_sec as u8
         };
-        if current_sec != self.last_second {
+        let sec_changed = if current_sec != self.last_second {
             self.last_second = current_sec;
             true
         } else {
             false
+        };
+
+        if visible && !self.in_flight && now.duration_since(self.last_uptime_req).as_millis() >= 5000 {
+            self.needs_fetch = true;
+            self.last_uptime_req = now;
         }
+
+        sec_changed
     }
 
     fn step_animation(&mut self) -> bool {
@@ -123,7 +131,20 @@ impl Card for ClockCard {
         render_card_background(pixmap, card_x, clock_y, card_w, clock_h, c0_alpha, ctx.mask);
 
         let (time_str, am_pm, date_str) = get_current_time_and_date();
-        let uptime_str = get_system_uptime();
+        let uptime_str = {
+            #[cfg(test)]
+            if let Ok(guard) = MOCK_UPTIME.lock() {
+                if let Some(ref u) = *guard {
+                    u.clone()
+                } else {
+                    self.uptime.clone()
+                }
+            } else {
+                self.uptime.clone()
+            }
+            #[cfg(not(test))]
+            self.uptime.clone()
+        };
 
         if let Some(f) = ctx.font {
             // Left: Big modern 12-hour Clock text with seconds
@@ -238,4 +259,8 @@ impl Card for ClockCard {
     fn on_event(&mut self, _action: WidgetAction, _cursor_x: f32, _rect: &Rect) {}
 
     fn release_press(&mut self) {}
+
+    fn as_any_mut_clock(&mut self) -> Option<&mut ClockCard> {
+        Some(self)
+    }
 }

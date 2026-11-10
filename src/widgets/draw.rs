@@ -615,6 +615,33 @@ pub fn draw_lock_icon(
     }
 }
 
+pub fn draw_generic_action_icon(
+    pixmap: &mut PixmapMut,
+    cx: f32,
+    cy: f32,
+    scale: f32,
+    alpha: f32,
+    mask: Option<&Mask>,
+) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
+
+    let s = 2.5 * scale;
+    let offset = 4.0 * scale;
+    let dots = [
+        (cx - offset, cy - offset),
+        (cx + offset, cy - offset),
+        (cx - offset, cy + offset),
+        (cx + offset, cy + offset),
+    ];
+    for (dx, dy) in dots {
+        if let Some(r) = build_rounded_rect(dx - s / 2.0, dy - s / 2.0, s, s, 0.8) {
+            pixmap.fill_path(&r, &paint, FillRule::Winding, Transform::identity(), mask);
+        }
+    }
+}
+
 pub fn draw_play_icon(
     pixmap: &mut PixmapMut,
     cx: f32,

@@ -1,12 +1,14 @@
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, PixmapMut, Rect};
 
+use crate::services::VolumeStateData;
 use crate::widgets::card::{Card, RenderCtx, WidgetAction};
 use crate::widgets::draw::{
     draw_minus_icon, draw_plus_icon, rect_contains, render_button_frame, render_card_background,
     SliderBar,
 };
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct VolumeState {
     pub volume: f32,
     pub muted: bool,
@@ -16,78 +18,12 @@ pub struct VolumeState {
 
 impl VolumeState {
     pub fn new() -> Self {
-        let mut v = Self {
+        Self {
             volume: 0.5,
             muted: false,
             mic_muted: false,
             last_check: Instant::now() - Duration::from_secs(10),
-        };
-        v.update();
-        v
-    }
-
-    pub fn update(&mut self) {
-        if self.last_check.elapsed().as_millis() < 800 {
-            return;
         }
-        self.last_check = Instant::now();
-
-        // Check sink volume & mute status
-        if let Ok(output) = std::process::Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                self.muted = text.contains("[MUTED]");
-                if let Some(vol_str) = text.split_whitespace().nth(1) {
-                    if let Ok(vol) = vol_str.parse::<f32>() {
-                        self.volume = vol.clamp(0.0, 1.5);
-                    }
-                }
-            }
-        }
-
-        // Check mic source mute status
-        if let Ok(output) = std::process::Command::new("wpctl")
-            .args(["get-volume", "@DEFAULT_AUDIO_SOURCE@"])
-            .output()
-        {
-            if output.status.success() {
-                let text = String::from_utf8_lossy(&output.stdout);
-                self.mic_muted = text.contains("[MUTED]");
-            }
-        }
-    }
-
-    pub fn set_volume(&mut self, vol: f32) {
-        self.volume = vol.clamp(0.0, 1.0);
-        let vol_str = format!("{:.2}", self.volume);
-        let mut cmd = std::process::Command::new("wpctl");
-        cmd.args(["set-volume", "@DEFAULT_AUDIO_SINK@", &vol_str]);
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now();
-    }
-
-    pub fn step_volume(&mut self, delta: f32) {
-        let new_vol = (self.volume + delta).clamp(0.0, 1.0);
-        self.set_volume(new_vol);
-    }
-
-    pub fn toggle_mute(&mut self) {
-        self.muted = !self.muted;
-        let mut cmd = std::process::Command::new("wpctl");
-        cmd.args(["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"]);
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now();
-    }
-
-    pub fn toggle_mic_mute(&mut self) {
-        self.mic_muted = !self.mic_muted;
-        let mut cmd = std::process::Command::new("wpctl");
-        cmd.args(["set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]);
-        crate::spawn_detached(cmd);
-        self.last_check = Instant::now();
     }
 }
 
@@ -97,9 +33,21 @@ impl Default for VolumeState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum VolumeAction {
+    SetVolume(f32),
+    ToggleMute,
+    ToggleMicMute,
+}
+
 pub struct VolumeCard {
     pub volume: VolumeState,
     pub animated_vol: f32,
+    pub in_flight: bool,
+    pub needs_fetch: bool,
+    pub pending_action: Option<VolumeAction>,
+    pub ignore_volume_until: Option<Instant>,
+    pub ignore_mute_until: Option<Instant>,
 }
 
 impl VolumeCard {
@@ -107,6 +55,26 @@ impl VolumeCard {
         Self {
             volume: VolumeState::new(),
             animated_vol: 0.5,
+            in_flight: false,
+            needs_fetch: true,
+            pending_action: None,
+            ignore_volume_until: None,
+            ignore_mute_until: None,
+        }
+    }
+
+    pub fn update_volume(&mut self, data: VolumeStateData) {
+        self.in_flight = false;
+        let now = Instant::now();
+        let ignore_vol = self.ignore_volume_until.map(|d| now < d).unwrap_or(false);
+        let ignore_mute = self.ignore_mute_until.map(|d| now < d).unwrap_or(false);
+
+        if !ignore_vol {
+            self.volume.volume = data.volume;
+        }
+        if !ignore_mute {
+            self.volume.muted = data.muted;
+            self.volume.mic_muted = data.mic_muted;
         }
     }
 }
@@ -126,12 +94,17 @@ impl Card for VolumeCard {
         78.0
     }
 
-    fn tick(&mut self, _now: Instant, visible: bool) -> bool {
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
         if !visible {
             return false;
         }
-        self.volume.update();
-        true
+        if !self.in_flight && now.duration_since(self.volume.last_check).as_millis() >= 800 {
+            self.needs_fetch = true;
+            self.volume.last_check = now;
+            true
+        } else {
+            false
+        }
     }
 
     fn step_animation(&mut self) -> bool {
@@ -284,15 +257,35 @@ impl Card for VolumeCard {
 
     fn on_event(&mut self, action: WidgetAction, cursor_x: f32, rect: &Rect) {
         match action {
-            WidgetAction::VolumeDec => self.volume.step_volume(-0.05),
-            WidgetAction::VolumeInc => self.volume.step_volume(0.05),
-            WidgetAction::VolumeMute => self.volume.toggle_mute(),
-            WidgetAction::MicMute => self.volume.toggle_mic_mute(),
+            WidgetAction::VolumeDec => {
+                let new_vol = (self.volume.volume - 0.05).clamp(0.0, 1.0);
+                self.volume.volume = new_vol;
+                self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::SetVolume(new_vol));
+            }
+            WidgetAction::VolumeInc => {
+                let new_vol = (self.volume.volume + 0.05).clamp(0.0, 1.0);
+                self.volume.volume = new_vol;
+                self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::SetVolume(new_vol));
+            }
+            WidgetAction::VolumeMute => {
+                self.volume.muted = !self.volume.muted;
+                self.ignore_mute_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::ToggleMute);
+            }
+            WidgetAction::MicMute => {
+                self.volume.mic_muted = !self.volume.mic_muted;
+                self.ignore_mute_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::ToggleMicMute);
+            }
             WidgetAction::VolumeSeek => {
                 let bar_x = rect.left() + 12.0;
                 let bar_w = rect.width() - 24.0;
                 let pct = ((cursor_x - bar_x) / bar_w).clamp(0.0, 1.0);
-                self.volume.set_volume(pct);
+                self.volume.volume = pct;
+                self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::SetVolume(pct));
             }
             _ => {}
         }

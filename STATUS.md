@@ -1,53 +1,58 @@
 # Project Status: curved-sidebar
 
 ## Overview
-Added on-demand Wayland keyboard focus (`KeyboardInteractivity::OnDemand`), manual key repeat engine driven by compositor `RepeatInfo`, two-stage Escape key navigation, Tab focus cycling, asynchronous Ctrl+V paste, and a modular reusable `TextInput` component with full UTF-8 character boundary handling.
+Decoupled the render and main event loop from all blocking child process spawns (`wpctl`, `playerctl`, `wl-paste`) and synchronous filesystem reads (`/proc/stat`, `/proc/meminfo`, `/proc/uptime`). Implemented a 3-thread worker pool (`services.rs`) driven by `libc::eventfd` integrated directly into the `libc::poll` loop, an XDG-compliant JSON config (`config.json`) with live reload and section resilience, debounced atomic state persistence (`state.json`), and optimistic local updates with 400ms stale-fetch ignore windows.
 
 ## Metrics & Health
 - **Cargo Build (Release):** Clean (exit code 0)
 - **Cargo Clippy:** Clean (0 warnings with `-D warnings`)
-- **Unit & Integration Tests:** 27/27 passing (including text input typing, multi-byte UTF-8, paste capping & newline cleaning, Ctrl/Alt/control char rejection, caret blink, focus cycling, pure interactivity flip, repeatable key filter, and pixel-by-pixel golden render verification)
+- **Unit & Integration Tests:** 36/36 passing (including generic spawn & coalescing, command timeout kill & reap, detached spawns zero zombies, async race ignore window, eventfd notifier, config resilience & clamping, state serialization, and golden render verification)
 - **Golden Comparison:** 0 pixels difference against Controls snapshot (`tests/golden/controls_golden.png`)
-- **Idle CPU:** 0.0% CPU
-- **Memory (RSS):** 22.2 MB (vs baseline 26.0 MB)
+- **Idle CPU (Main Process):** 0.0% CPU
+- **Memory (RSS):** 17.7 MB (vs baseline 26.0 MB)
 
 ## Features & Implementation
-- **On-Demand Keyboard Interactivity:**
-  - `KeyboardInteractivity::OnDemand` is requested via `layer.set_keyboard_interactivity()` strictly while the drawer is pinned.
-  - Reverts to `KeyboardInteractivity::None` on drawer unpin, retraction, or closing via dock item 0, ensuring the dock never steals keyboard focus from normal application windows.
-  - Pure helper function `desired_interactivity(pinned)` verified by unit testing.
-- **KWin Wayland Interactivity Verification:**
-  - KWin Layer-Shell protocol integration: surface receives keyboard focus on demand when clicked while pinned.
-  - Transition back to `KeyboardInteractivity::None` revokes surface focus and restores active window focus cleanly.
-  - `wl_keyboard` enter and leave events tracked with timestamps.
-- **Client-Side Key Repeat Engine:**
-  - Integrates compositor-provided `RepeatInfo` (rate and delay) into the `libc::poll` loop without relying on `calloop`.
-  - Clamps poll timeout accurately to the next scheduled synthetic repeat tick.
-  - Strictly repeats text keys, Backspace, Delete, Left/Right arrows, Home, and End.
-  - Modifiers, Ctrl/Alt shortcuts, Esc, and Tab are never repeated.
-  - Re-checks `keyboard_focused` before every synthetic repeat dispatch.
-  - Repeat state is immediately cleared on surface `leave`, drawer retraction, unpin, interactivity flip, or release of the repeating key.
-- **Two-Stage Escape & Tab Focus Cycling:**
-  - Esc pressed while an input is focused: clears input focus only.
-  - Esc pressed with no input focused: unpins and closes the widgets drawer.
-  - Tab and Shift+Tab cycle focus between focusable cards on the active page via `WidgetsDrawer::cycle_focus()`.
-  - Switching pages or clicking outside interactive card inputs automatically calls `unfocus_all()`.
-- **Reusable `TextInput` Component (`src/widgets/text_input.rs`):**
-  - Character-to-byte and byte-to-character indexing for all string manipulations, guaranteeing safety with multi-byte UTF-8 characters (e.g. accented Latin, CJK).
-  - Editing operations: character insertion, Backspace, Delete, Left/Right navigation (with Shift selection extension), Home, End, and Ctrl+A select-all.
-  - Ctrl and Alt combinations (outside of Ctrl+A and Ctrl+V) and control characters produce zero text insertion.
-  - Asynchronous Ctrl+V paste: spawns a detached worker thread to run `wl-paste -n`, sends results through an `mpsc` channel, drains non-blockingly on the next event loop iteration, normalizes CRLF/newlines to spaces, strips control characters, and caps input at 1024 characters.
-  - 500ms caret blink timer with adaptive poll clamping only while focused; reverts to idle timeouts (100ms open, 250ms closed) when unfocused.
+- **Non-Blocking Background Services Layer (`src/services.rs`):**
+  - 3-thread worker pool sharing a synchronized task queue with condition variable signalling.
+  - Generic job API: `spawn(key, task)` returning typed/boxed payloads. Key-based task coalescing ensures that rapid slider drags or periodic ticks replace pending queued jobs and remember at most one pending job while running.
+  - Hard 2-second command execution timeout (`execute_command_timeout`) using non-blocking `try_wait` polling loops; automatically kills and reaps processes that exceed timeout, returning an error response to clear card `in_flight` flags.
+  - Zombie-free detached command execution (`spawn_detached_reaped`): setsid session detachment, null stdio redirection, and background reaper threads guarantee zero zombie child processes remain (verified by 20-process burst test).
+  - High-performance event loop notification via `libc::eventfd` (`EventFdNotifier`): immediate poll wakeup with non-blocking `O_NONBLOCK`, `EFD_CLOEXEC`, `EAGAIN`, and `EINTR` resilience.
+- **XDG JSON Configuration System (`src/config.rs` & `src/paths.rs`):**
+  - XDG Base Directory specification compliance: `~/.config/curved-sidebar/config.json` for user-editable configuration and `~/.local/share/curved-sidebar/state.json` for runtime state.
+  - Section-level error resilience: invalid sections or type errors in `config.json` log diagnostics and fall back to section defaults without failing the entire file.
+  - Field clamping: ensures sane boundaries (e.g. `stats.interval_ms >= 100`, `notif.max_history` clamped to `0..=100`, thresholds clamped to `0.0..=100.0`, dynamic quick actions capped at 8).
+  - Live configuration reload: mtime checked at most once every 2 seconds while the drawer is visible; configuration file parsing runs asynchronously on worker threads.
+  - Atomic runtime state saving: 500ms debounce timer triggers atomic tempfile write and atomic rename to `state.json` on the worker pool.
+- **Async Race Prevention & Optimistic Slider Updates:**
+  - Sliders and toggle buttons (`VolumeCard`, `MediaCard`) update local state immediately on user input.
+  - 400ms ignore window (`ignore_volume_until`, `ignore_mute_until`, `ignore_seek_until`) ignores incoming background fetch results that were in flight prior to the user's action, preventing slider jumps and jitter.
+- **UI & UX Behaviors:**
+  - `ui.close_after_action`: when enabled, triggering any quick action automatically unpins and retracts the drawer.
+  - Dynamic quick action rendering: supports arbitrary actions from config with fallback 4-dot glyph for unrecognized icon names and label truncation to prevent card overflows.
+  - System monitor CPU baseline reset: resetting CPU utilization baseline when the drawer becomes visible prevents spikes averaged over long hidden periods.
 - **Design Rules:**
   - Strictly zero emojis in GUI, TUI, CLI, logs, and code.
 
-## Dependency Audit
-No new crate dependencies added. Existing dependencies retained:
-- `smithay-client-toolkit` 0.21
-- `wayland-client` 0.31
-- `tiny-skia` 0.12
-- `image` 0.25
-- `serde` / `serde_json` 1.0
-- `libc` 0.2
-- `resvg` 0.48.1
-- `fontdue` 0.9
+## File & Command Audit Grep Review
+Audited all occurrences of `Command::new|std::fs|fs::read|File::open|read_to_string` in `src/`:
+- **Hits in `src/widgets/cards/`:** 0 (zero blocking commands or filesystem reads on the render thread).
+- **Accepted Exceptions Outside `services.rs`, `config.rs`, `paths.rs`:**
+  - `src/widgets/draw.rs`: Startup font loading in `FontEngine::load()` (runs once at initialization).
+  - `src/main.rs`:
+    - Display configuration detection (`kscreen-doctor` / `kwinoutputconfig.json`) invoked only upon display layout changes.
+    - Application launching via `systemd-run` in `launch_app` triggered upon explicit user click on dock app items.
+    - Application icon pixmap loading (`load_app_pixmap`).
+    - Stat/mtime checks for live reload (kwin output config, wallpaper, config.json).
+    - Taskbar `kdotool` commands for window minimization and activation.
+  - `src/theme.rs`: Wallpaper path inspection via Plasma configuration and `qdbus6`.
+  - `src/app_menu.rs`: Desktop entry and application icon scanning at startup.
+
+## `kdotool` Taskbar Polling Audit & Proposed Fix
+- **Measurement (60-second baseline with drawer hidden):**
+  - Elapsed: 60.017s
+  - Main Process CPU: 0.0% reported (baseline `0.0%` excluded spawned child processes)
+  - Cgroup CPU Delta: 597,253,000 ns = 0.5973s of CPU time (~0.995% continuous cgroup load)
+  - Child Spawns: 240 processes in 60s (4.0 spawns/second due to 250ms polling loop)
+- **Proposed Architectural Fix:**
+  - Replace the 250ms child-process fork loop with a persistent D-Bus connection subscribing to KWin window state changes (`org.kde.KWin`), or implement adaptive polling backoff (increasing sleep interval up to 2-5 seconds when no window focus or mouse movement occurs, dropping back to 100ms only during dock interaction or active focus transitions).

@@ -1,10 +1,11 @@
-use std::fs;
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, PixmapMut, Rect};
 
+use crate::services::SysStatsData;
 use crate::widgets::card::{Card, RenderCtx, WidgetAction};
 use crate::widgets::draw::{render_card_background, SliderBar};
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct SysStats {
     pub last_total: u64,
     pub last_idle: u64,
@@ -17,7 +18,7 @@ pub struct SysStats {
 
 impl SysStats {
     pub fn new() -> Self {
-        let mut s = Self {
+        Self {
             last_total: 0,
             last_idle: 0,
             cpu_pct: 0.0,
@@ -25,72 +26,19 @@ impl SysStats {
             ram_total_gb: 0.0,
             ram_pct: 0.0,
             last_check: Instant::now() - Duration::from_secs(10),
-        };
-        s.update();
-        s
+        }
     }
 
+    #[allow(dead_code)]
     pub fn update(&mut self) {
-        if self.last_check.elapsed().as_millis() < 750 {
-            return;
-        }
+        let data = crate::services::read_proc_sys_stats(self.last_total, self.last_idle);
+        self.last_total = data.last_total;
+        self.last_idle = data.last_idle;
+        self.cpu_pct = data.cpu_pct;
+        self.ram_used_gb = data.ram_used_gb;
+        self.ram_total_gb = data.ram_total_gb;
+        self.ram_pct = data.ram_pct;
         self.last_check = Instant::now();
-
-        // 1. CPU utilization from /proc/stat
-        if let Ok(content) = fs::read_to_string("/proc/stat") {
-            if let Some(line) = content.lines().next() {
-                let parts: Vec<u64> = line
-                    .split_whitespace()
-                    .skip(1)
-                    .filter_map(|s| s.parse().ok())
-                    .collect();
-                if parts.len() >= 4 {
-                    let idle = parts[3] + parts.get(4).copied().unwrap_or(0);
-                    let total: u64 = parts.iter().sum();
-                    if self.last_total > 0 && total > self.last_total {
-                        let total_delta = (total - self.last_total) as f32;
-                        let idle_delta = (idle - self.last_idle) as f32;
-                        let usage = ((total_delta - idle_delta) / total_delta) * 100.0;
-                        self.cpu_pct = usage.clamp(0.0, 100.0);
-                    }
-                    self.last_total = total;
-                    self.last_idle = idle;
-                }
-            }
-        }
-
-        // 2. RAM utilization from /proc/meminfo
-        if let Ok(content) = fs::read_to_string("/proc/meminfo") {
-            let mut total_kb = 0u64;
-            let mut avail_kb = 0u64;
-            for line in content.lines() {
-                if line.starts_with("MemTotal:") {
-                    total_kb = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                } else if line.starts_with("MemAvailable:") {
-                    avail_kb = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|s| s.parse().ok())
-                        .unwrap_or(0);
-                }
-            }
-            if total_kb > 0 {
-                let used_kb = total_kb.saturating_sub(avail_kb);
-                self.ram_total_gb = total_kb as f32 / (1024.0 * 1024.0);
-                self.ram_used_gb = used_kb as f32 / (1024.0 * 1024.0);
-                self.ram_pct = (used_kb as f32 / total_kb as f32 * 100.0).clamp(0.0, 100.0);
-            }
-        }
-    }
-}
-
-impl Default for SysStats {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -98,6 +46,8 @@ pub struct SystemMonitorCard {
     pub sys_stats: SysStats,
     pub animated_cpu: f32,
     pub animated_ram: f32,
+    pub in_flight: bool,
+    pub needs_fetch: bool,
 }
 
 impl SystemMonitorCard {
@@ -106,7 +56,24 @@ impl SystemMonitorCard {
             sys_stats: SysStats::new(),
             animated_cpu: 0.0,
             animated_ram: 0.0,
+            in_flight: false,
+            needs_fetch: true,
         }
+    }
+
+    pub fn reset_baseline(&mut self) {
+        self.sys_stats.last_total = 0;
+        self.sys_stats.last_idle = 0;
+    }
+
+    pub fn update_sys_stats(&mut self, data: SysStatsData) {
+        self.in_flight = false;
+        self.sys_stats.last_total = data.last_total;
+        self.sys_stats.last_idle = data.last_idle;
+        self.sys_stats.cpu_pct = data.cpu_pct;
+        self.sys_stats.ram_used_gb = data.ram_used_gb;
+        self.sys_stats.ram_total_gb = data.ram_total_gb;
+        self.sys_stats.ram_pct = data.ram_pct;
     }
 }
 
@@ -125,12 +92,17 @@ impl Card for SystemMonitorCard {
         85.0
     }
 
-    fn tick(&mut self, _now: Instant, visible: bool) -> bool {
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
         if !visible {
             return false;
         }
-        self.sys_stats.update();
-        true
+        if !self.in_flight && now.duration_since(self.sys_stats.last_check).as_millis() >= 750 {
+            self.needs_fetch = true;
+            self.sys_stats.last_check = now;
+            true
+        } else {
+            false
+        }
     }
 
     fn step_animation(&mut self) -> bool {
