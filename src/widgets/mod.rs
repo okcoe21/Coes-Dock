@@ -11,8 +11,8 @@ use tiny_skia::{FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
 
 use crate::config::{AppState, Config};
 use crate::services::{
-    BatteryStateData, DisplayBrightnessData, MediaStateData, PowerProfileStateData, SysStatsData,
-    VolumeStateData,
+    AudioSinkData, BatteryStateData, DisplayBrightnessData, MediaStateData, PowerProfileStateData,
+    SysStatsData, TogglesStateData, VolumeStateData,
 };
 use crate::theme::NeobrutalistPalette;
 
@@ -21,8 +21,8 @@ pub use card::{ButtonPressState, Card, Page, PowerProfile, RenderCtx, WidgetActi
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
-    BatteryCard, BrightnessCard, ClockCard, MediaCard, PlaceholderCard, PowerProfileCard,
-    QuickActionsCard, SystemMonitorCard, VolumeCard,
+    BatteryCard, BrightnessCard, ClockCard, MediaCard, OutputSwitcherCard, PlaceholderCard,
+    PowerProfileCard, QuickActionsCard, SystemMonitorCard, TogglesCard, VolumeCard,
 };
 #[allow(unused_imports)]
 pub use text_input::TextInput;
@@ -71,10 +71,12 @@ impl WidgetsDrawer {
         cards.insert(
             Page::Controls,
             vec![
+                Box::new(TogglesCard::with_config(config.cards.toggles.clone(), &config.cards.hidden)),
                 Box::new(ClockCard::new()),
                 Box::new(QuickActionsCard::with_actions(config.quick.actions.clone())),
                 Box::new(MediaCard::new()),
                 Box::new(VolumeCard::new()),
+                Box::new(OutputSwitcherCard::new()),
                 Box::new(BrightnessCard::new()),
                 Box::new(BatteryCard::new()),
                 Box::new(PowerProfileCard::new()),
@@ -266,12 +268,60 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn update_toggles(&mut self, data: TogglesStateData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(t) = card.as_any_mut_toggles() {
+                    t.update_toggles(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_audio_sinks(&mut self, data: Vec<AudioSinkData>) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(s) = card.as_any_mut_output_switcher() {
+                    s.update_sinks(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn is_mic_muted(&self) -> bool {
+        if let Some(cards) = self.cards.get(&Page::Controls) {
+            for card in cards {
+                if let Some(vol) = card.as_any_vol() {
+                    return vol.volume.mic_muted;
+                }
+            }
+        }
+        false
+    }
+
+    pub fn set_mic_level(&mut self, level: f32) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(vol) = card.as_any_mut_vol() {
+                    vol.mic_level = level;
+                    break;
+                }
+            }
+        }
+    }
+
     pub fn update_config(&mut self, new_config: Config) {
         self.config = new_config;
         if let Some(cards) = self.cards.get_mut(&Page::Controls) {
             for card in cards {
                 if let Some(quick) = card.as_any_mut_quick() {
                     quick.update_actions(self.config.quick.actions.clone());
+                } else if let Some(tog) = card.as_any_mut_toggles() {
+                    tog.update_configured_toggles(self.config.cards.toggles.clone(), &self.config.cards.hidden);
                 }
             }
         }
@@ -305,6 +355,10 @@ impl WidgetsDrawer {
                     bat.needs_fetch = true;
                 } else if let Some(p) = card.as_any_mut_power_profile() {
                     p.needs_fetch = true;
+                } else if let Some(tog) = card.as_any_mut_toggles() {
+                    tog.needs_fetch = true;
+                } else if let Some(sink) = card.as_any_mut_output_switcher() {
+                    sink.needs_fetch = true;
                 }
             }
         }
@@ -1076,6 +1130,7 @@ pub mod tests {
     #[test]
     fn test_page_switching_and_no_hidden_ticks() {
         let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Controls);
         assert_eq!(drawer.active_page, Page::Controls);
 
         drawer.switch_page(Page::Stats);
@@ -1189,25 +1244,24 @@ pub mod tests {
         if let Some(cards) = drawer.cards.get_mut(&Page::Controls) {
             drawer.card_progress.insert(Page::Controls, vec![1.0; cards.len()]);
 
-            // Populate media card mock state
-            if let Some(media_card) = cards[2].as_any_mut_media() {
-                media_card.animated_media_prog = 0.3504673;
-                media_card.media.last_check = future;
-                media_card.media.title = "Starboy".to_string();
-                media_card.media.artist = "The Weeknd".to_string();
-                media_card.media.status = "Playing".to_string();
-                media_card.media.player_name = "Spotify".to_string();
-                media_card.media.position_secs = 75.0;
-                media_card.media.length_secs = 214.0;
-            }
-
-            // Populate volume mock state
-            if let Some(vol_card) = cards[3].as_any_mut_vol() {
-                vol_card.animated_vol = 0.70;
-                vol_card.volume.last_check = future;
-                vol_card.volume.volume = 0.70;
-                vol_card.volume.muted = false;
-                vol_card.volume.mic_muted = false;
+            for card in cards.iter_mut() {
+                // Populate media card mock state
+                if let Some(media_card) = card.as_any_mut_media() {
+                    media_card.animated_media_prog = 0.3504673;
+                    media_card.media.last_check = future;
+                    media_card.media.title = "Starboy".to_string();
+                    media_card.media.artist = "The Weeknd".to_string();
+                    media_card.media.status = "Playing".to_string();
+                    media_card.media.player_name = "Spotify".to_string();
+                    media_card.media.position_secs = 75.0;
+                    media_card.media.length_secs = 214.0;
+                } else if let Some(vol_card) = card.as_any_mut_vol() {
+                    vol_card.animated_vol = 0.70;
+                    vol_card.volume.last_check = future;
+                    vol_card.volume.volume = 0.70;
+                    vol_card.volume.muted = false;
+                    vol_card.volume.mic_muted = false;
+                }
             }
         }
 
@@ -1545,5 +1599,90 @@ pub mod tests {
         }
         assert_eq!(card.active, PowerProfile::Performance);
         assert_eq!(card.pending_profile, Some(PowerProfile::Performance));
+    }
+
+    #[test]
+    fn test_toggles_card_filtering_and_actions() {
+        let mut card = TogglesCard::new();
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+
+        card.update_toggles(TogglesStateData {
+            available: true,
+            wifi: true,
+            bluetooth: false,
+            nightlight: false,
+            airplane: false,
+        });
+
+        assert_eq!(card.height(), 36.0);
+        assert!(card.is_visible());
+
+        card.update_configured_toggles(
+            vec!["bluetooth".to_string(), "wifi".to_string()],
+            &["wifi".to_string()],
+        );
+        assert_eq!(card.visible_toggles, vec!["bluetooth".to_string()]);
+
+        card.update_configured_toggles(
+            vec![
+                "wifi".to_string(),
+                "bluetooth".to_string(),
+                "nightlight".to_string(),
+                "airplane".to_string(),
+            ],
+            &[],
+        );
+
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, 36.0).unwrap();
+        let bar_x = 12.0;
+        let bar_w = 270.0 - 24.0;
+        let btn_gap = 6.0;
+        let btn_w = (bar_w - 3.0 * btn_gap) / 4.0;
+        let bt_center_x = bar_x + (btn_w + btn_gap) * 1.5;
+
+        let act = card.hit_test(&rect, (bt_center_x, 18.0));
+        assert_eq!(act, Some(WidgetAction::ToggleBluetooth));
+
+        if let Some(a) = act {
+            card.on_event(a, bt_center_x, &rect);
+        }
+        assert_eq!(card.pending_toggle, Some(WidgetAction::ToggleBluetooth));
+        assert!(card.bluetooth);
+    }
+
+    #[test]
+    fn test_output_switcher_interaction() {
+        let mut card = OutputSwitcherCard::new();
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+
+        card.update_sinks(vec![
+            AudioSinkData {
+                id: 52,
+                name: "HDMI Output".to_string(),
+                is_default: false,
+            },
+            AudioSinkData {
+                id: 55,
+                name: "Speaker".to_string(),
+                is_default: true,
+            },
+        ]);
+
+        assert!(card.height() > 0.0);
+        assert!(card.is_visible());
+        assert_eq!(card.sinks.len(), 2);
+
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
+        let act = card.hit_test(&rect, (50.0, 36.0));
+        assert_eq!(act, Some(WidgetAction::SetAudioSink(52)));
+
+        if let Some(a) = act {
+            card.on_event(a, 50.0, &rect);
+        }
+        assert_eq!(card.pending_sink, Some(52));
+        assert!(card.sinks[0].is_default);
+        assert!(!card.sinks[1].is_default);
     }
 }

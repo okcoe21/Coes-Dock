@@ -4,8 +4,8 @@ use tiny_skia::{Color, PixmapMut, Rect};
 use crate::services::VolumeStateData;
 use crate::widgets::card::{Card, RenderCtx, WidgetAction};
 use crate::widgets::draw::{
-    draw_minus_icon, draw_plus_icon, rect_contains, render_button_frame, render_card_background,
-    SliderBar,
+    build_rounded_rect, draw_minus_icon, draw_plus_icon, rect_contains, render_button_frame,
+    render_card_background, SliderBar,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -43,6 +43,8 @@ pub enum VolumeAction {
 pub struct VolumeCard {
     pub volume: VolumeState,
     pub animated_vol: f32,
+    pub mic_level: f32,
+    pub animated_mic_level: f32,
     pub in_flight: bool,
     pub needs_fetch: bool,
     pub pending_action: Option<VolumeAction>,
@@ -55,6 +57,8 @@ impl VolumeCard {
         Self {
             volume: VolumeState::new(),
             animated_vol: 0.5,
+            mic_level: 0.0,
+            animated_mic_level: 0.0,
             in_flight: false,
             needs_fetch: true,
             pending_action: None,
@@ -110,13 +114,24 @@ impl Card for VolumeCard {
     fn step_animation(&mut self) -> bool {
         let target_vol = if self.volume.muted { 0.0 } else { self.volume.volume.clamp(0.0, 1.0) };
         let vol_diff = target_vol - self.animated_vol;
-        if vol_diff.abs() > 0.004 {
+        let vol_changed = if vol_diff.abs() > 0.004 {
             self.animated_vol += vol_diff * 0.20;
             true
         } else {
             self.animated_vol = target_vol;
             false
-        }
+        };
+
+        let mic_diff = self.mic_level - self.animated_mic_level;
+        let mic_changed = if mic_diff.abs() > 0.005 {
+            self.animated_mic_level += mic_diff * 0.35;
+            true
+        } else {
+            self.animated_mic_level = self.mic_level;
+            false
+        };
+
+        vol_changed || mic_changed
     }
 
     fn render(&self, pixmap: &mut PixmapMut, rect: &Rect, ctx: &RenderCtx) {
@@ -213,6 +228,31 @@ impl Card for VolumeCard {
             f.draw_text_center(pixmap, mic_label, draw_cx, cy_mic, 9.5 * mic_scale, mic_color, true);
         }
 
+        // Live Mic Meter Bar (rendered at bottom of mic button while unmuted and sampling)
+        if !self.volume.mic_muted && (self.mic_level > 0.001 || self.animated_mic_level > 0.001) {
+            let meter_track_y = v_btn_y + v_btn_h - 4.0;
+            let meter_w = v_btn_w - 8.0;
+            let meter_x = mic_r.left() + 4.0;
+            if let Some(tp) = build_rounded_rect(meter_x, meter_track_y, meter_w, 2.0, 1.0) {
+                let mut track_paint = tiny_skia::Paint::default();
+                track_paint.anti_alias = true;
+                track_paint.set_color_rgba8(255, 255, 255, (30.0 * c4_alpha) as u8);
+                pixmap.fill_path(&tp, &track_paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), ctx.mask);
+            }
+            let fill_w = (meter_w * self.animated_mic_level.clamp(0.0, 1.0)).max(0.0);
+            if fill_w > 1.0 {
+                if let Some(fp) = build_rounded_rect(meter_x, meter_track_y, fill_w, 2.0, 1.0) {
+                    let mut fill_paint = tiny_skia::Paint::default();
+                    fill_paint.anti_alias = true;
+                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                    fill_paint.set_color_rgba8(ar, ag, ab, (240.0 * c4_alpha) as u8);
+                    pixmap.fill_path(&fp, &fill_paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), ctx.mask);
+                }
+            }
+        }
+
         // Button 4: Volume step [+] button
         let inc_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 3.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
         render_button_frame(pixmap, &inc_r, Some(WidgetAction::VolumeInc), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
@@ -294,6 +334,10 @@ impl Card for VolumeCard {
     fn release_press(&mut self) {}
 
     fn as_any_mut_vol(&mut self) -> Option<&mut VolumeCard> {
+        Some(self)
+    }
+
+    fn as_any_vol(&self) -> Option<&VolumeCard> {
         Some(self)
     }
 }

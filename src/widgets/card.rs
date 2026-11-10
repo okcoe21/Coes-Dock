@@ -66,6 +66,11 @@ pub enum WidgetAction {
     VolumeSeek,
     BrightnessSeek(usize),
     SetPowerProfile(PowerProfile),
+    ToggleWifi,
+    ToggleBluetooth,
+    ToggleNightLight,
+    ToggleAirplane,
+    SetAudioSink(u32),
     QuickScreenshot,
     QuickSearch,
     QuickTerminal,
@@ -144,6 +149,9 @@ pub trait Card: Send {
     fn as_any_mut_vol(&mut self) -> Option<&mut super::cards::volume::VolumeCard> {
         None
     }
+    fn as_any_vol(&self) -> Option<&super::cards::volume::VolumeCard> {
+        None
+    }
     fn as_any_mut_brightness(&mut self) -> Option<&mut super::cards::brightness::BrightnessCard> {
         None
     }
@@ -151,6 +159,12 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_power_profile(&mut self) -> Option<&mut super::cards::power_profile::PowerProfileCard> {
+        None
+    }
+    fn as_any_mut_toggles(&mut self) -> Option<&mut super::cards::toggles::TogglesCard> {
+        None
+    }
+    fn as_any_mut_output_switcher(&mut self) -> Option<&mut super::cards::output_switcher::OutputSwitcherCard> {
         None
     }
 }

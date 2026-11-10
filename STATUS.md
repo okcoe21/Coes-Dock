@@ -1,17 +1,32 @@
 # Project Status: curved-sidebar
 
 ## Overview
-Added dual-display brightness sliders, a battery status card with threshold color shifting, and a power profile selector to the Controls page. All operations run non-blockingly via the background services layer (`src/services.rs`) using KDE Plasma 6 D-Bus services (`org.kde.ScreenBrightness`), `/sys/class/power_supply`, and `powerprofilesctl`. Zero IO or command execution occurs on the render thread.
+Added a quick-toggles pill button row (Wi-Fi, Bluetooth, Night Light, Airplane mode), an audio output sink switcher card (`wpctl`), and an active microphone level meter to the Controls page. All actions and state reads run non-blockingly via the background services layer (`src/services.rs`) across worker threads. Zero IO, shell commands, or audio sampling runs on the render thread.
 
 ## Metrics & Health
 - **Cargo Build (Release):** Clean (exit code 0)
 - **Cargo Clippy:** Clean (0 warnings with `-D warnings`)
-- **Unit & Integration Tests:** 39/39 passing (including brightness slider drag & 30ms debouncing, battery thresholds & time remaining, power profile clean hide, generic spawn & coalescing, command timeout kill & reap, detached spawns zero zombies, async race ignore window, eventfd notifier, config resilience & clamping, state serialization, and golden render verification)
+- **Unit & Integration Tests:** 43/43 passing (including `wpctl` sink parser, mic meter lifecycle, toggles filtering & action dispatch, output switcher selection, brightness slider debouncing, battery thresholds, power profile clean hide, and golden render verification)
 - **Golden Comparison:** 0 pixels difference against Controls snapshot (`tests/golden/controls_golden.png`)
 - **Idle CPU (Main Process):** 0.0% CPU
-- **Memory (RSS):** 17.9 MB (peak 47.6 MB)
+- **Memory (RSS):** 18.3 MB (peak 48.0 MB)
 
 ## Features & Implementation
+- **Quick-Toggles Row (`src/widgets/cards/toggles.rs`):**
+  - Pill button row supporting Wi-Fi (`nmcli radio wifi`), Bluetooth (`bluetoothctl`), Night Light (`org.kde.KWin.NightLight` D-Bus & `kwinrc`), and Airplane mode (`rfkill`).
+  - Active toggles highlighted with palette accent pill fill (`accent_primary`) and contrasting text.
+  - State is read only on drawer open and after each user toggle action; zero background polling.
+  - Toggle order and visibility are fully configurable via `cards.toggles` and `cards.hidden` in `~/.config/curved-sidebar/config.json`.
+  - **Do Not Disturb (DND) Note:** Omitted from the pill row because KDE Plasma 6's NotificationManager does not provide a persistent writable D-Bus property or CLI interface for DND. External D-Bus calls to `org.freedesktop.Notifications.Inhibit` automatically release when the calling process terminates, and `Inhibited` is a read-only property.
+- **Audio Output Switcher Card (`src/widgets/cards/output_switcher.rs`):**
+  - Parses `wpctl status` for audio sinks, displaying up to 4 sinks with simplified, human-readable labels (cleaning long ALSA chipset prefixes).
+  - Highlights the current default sink with an accent border, subtle background fill, and `[ACTIVE]` indicator.
+  - Clicking any sink row immediately executes `wpctl set-default <id>` asynchronously on worker threads and refreshes the sink list.
+- **Live Microphone Level Meter (`src/widgets/cards/volume.rs` & `src/services.rs`):**
+  - Integrated directly into the Microphone button in `VolumeCard`.
+  - Dedicated `MicMeter` background worker runs `parec` (`--latency-msec=50 --rate=8000 --channels=1 --format=s16le`) with atomic IPC (`AtomicU32`), consuming `< 0.01%` CPU.
+  - Lifecycle strictly enforced: sampling starts **only** when the drawer is visible (`progress >= 0.01`) **AND** the microphone is unmuted.
+  - When the drawer retracts or the user mutes the mic, the `parec` process is immediately terminated via `SIGTERM`, reaped, and the meter level resets to 0.0.
 - **Dual-Display Brightness Sliders (`src/widgets/cards/brightness.rs`):**
   - Reads and controls per-display brightness via KDE Plasma 6's `org.kde.ScreenBrightness` D-Bus service (`busctl --user`); falls back to `/sys/class/backlight` for internal panels.
   - Generates labeled sliders for all connected displays (e.g. "HP E231", "Built-in Screen") using `SliderBar::render_progress_bar`.

@@ -784,6 +784,55 @@ impl CurvedSidebar {
             }
         }
 
+        // 8.1 Toggles
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(tog) = card.as_any_mut_toggles() {
+                    if let Some(act) = tog.pending_toggle.take() {
+                        match act {
+                            WidgetAction::ToggleWifi => self.services.toggle_wifi(tog.wifi),
+                            WidgetAction::ToggleBluetooth => self.services.toggle_bluetooth(tog.bluetooth),
+                            WidgetAction::ToggleNightLight => self.services.toggle_night_light(tog.nightlight),
+                            WidgetAction::ToggleAirplane => self.services.toggle_airplane(tog.airplane),
+                            _ => {}
+                        }
+                    }
+                    if tog.needs_fetch {
+                        tog.needs_fetch = false;
+                        tog.in_flight = true;
+                        self.services.fetch_toggles();
+                    }
+                }
+            }
+        }
+
+        // 8.2 Audio Output Switcher
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(sink) = card.as_any_mut_output_switcher() {
+                    if let Some(id) = sink.pending_sink.take() {
+                        self.services.set_audio_sink(id);
+                    }
+                    if sink.needs_fetch {
+                        sink.needs_fetch = false;
+                        sink.in_flight = true;
+                        self.services.fetch_audio_sinks();
+                    }
+                }
+            }
+        }
+
+        // 8.3 Mic Meter (sample only while drawer is visible AND mic is unmuted)
+        let should_sample_mic = self.widgets.progress >= 0.01 && !self.widgets.is_mic_muted();
+        if should_sample_mic {
+            self.services.start_mic_meter();
+            let level = self.services.get_mic_level();
+            self.widgets.set_mic_level(level);
+        } else {
+            self.services.stop_mic_meter();
+            self.widgets.set_mic_level(0.0);
+        }
+
         // 9. State saving (debounced 500ms)
         if self.widgets.state_dirty {
             if let Some(save_at) = self.widgets.state_save_at {
@@ -935,6 +984,34 @@ impl CurvedSidebar {
                 }
                 "power_profile_set" => {
                     self.services.fetch_power_profile();
+                }
+                "toggles_fetch" | "toggles_action" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::TogglesStateData>() {
+                            self.widgets.update_toggles(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(t) = card.as_any_mut_toggles() {
+                                t.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "audio_sinks_fetch" | "audio_sink_set" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<Vec<services::AudioSinkData>>() {
+                            self.widgets.update_audio_sinks(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(s) = card.as_any_mut_output_switcher() {
+                                s.in_flight = false;
+                            }
+                        }
+                    }
                 }
                 _ => {}
             }

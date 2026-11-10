@@ -7,6 +7,8 @@ pub mod placeholder;
 pub mod brightness;
 pub mod battery;
 pub mod power_profile;
+pub mod toggles;
+pub mod output_switcher;
 
 pub use clock::ClockCard;
 pub use quick_actions::QuickActionsCard;
@@ -17,3 +19,5 @@ pub use placeholder::PlaceholderCard;
 pub use brightness::BrightnessCard;
 pub use battery::BatteryCard;
 pub use power_profile::PowerProfileCard;
+pub use toggles::TogglesCard;
+pub use output_switcher::OutputSwitcherCard;

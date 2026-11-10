@@ -2,8 +2,11 @@ use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
 use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -55,6 +58,22 @@ pub struct PowerProfileStateData {
     pub available: bool,
     pub active: crate::widgets::card::PowerProfile,
     pub profiles: Vec<crate::widgets::card::PowerProfile>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TogglesStateData {
+    pub available: bool,
+    pub wifi: bool,
+    pub bluetooth: bool,
+    pub nightlight: bool,
+    pub airplane: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AudioSinkData {
+    pub id: u32,
+    pub name: String,
+    pub is_default: bool,
 }
 
 pub struct ServiceResponse {
@@ -183,6 +202,105 @@ impl JobQueue {
     }
 }
 
+pub struct MicMeter {
+    running: Arc<AtomicBool>,
+    peak_level: Arc<AtomicU32>, // (peak * 1000.0) as u32
+    child_pid: Arc<Mutex<Option<u32>>>,
+}
+
+impl MicMeter {
+    pub fn new() -> Self {
+        Self {
+            running: Arc::new(AtomicBool::new(false)),
+            peak_level: Arc::new(AtomicU32::new(0)),
+            child_pid: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn start(&self) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+
+        let running = Arc::clone(&self.running);
+        let peak_level = Arc::clone(&self.peak_level);
+        let child_pid = Arc::clone(&self.child_pid);
+
+        thread::Builder::new()
+            .name("mic_meter_thread".to_string())
+            .spawn(move || {
+                let mut child = match Command::new("parec")
+                    .args(["--latency-msec=50", "--rate=8000", "--channels=1", "--format=s16le"])
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("[SERVICES] Failed to spawn parec for mic meter: {e}");
+                        running.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                };
+
+                if let Ok(mut lock) = child_pid.lock() {
+                    *lock = Some(child.id());
+                }
+
+                if let Some(mut stdout) = child.stdout.take() {
+                    use std::io::Read;
+                    let mut buf = [0u8; 512];
+                    let mut current_peak = 0.0f32;
+
+                    while running.load(Ordering::Relaxed) {
+                        match stdout.read_exact(&mut buf) {
+                            Ok(()) => {
+                                let mut max_sample = 0i16;
+                                for chunk in buf.as_chunks::<2>().0 {
+                                    let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+                                    let abs_s = s.saturating_abs();
+                                    if abs_s > max_sample {
+                                        max_sample = abs_s;
+                                    }
+                                }
+                                let sample_peak = max_sample as f32 / 32768.0;
+                                current_peak = sample_peak.max(current_peak * 0.80);
+                                let scaled = (current_peak * 1000.0).clamp(0.0, 1000.0) as u32;
+                                peak_level.store(scaled, Ordering::Relaxed);
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                let _ = child.kill();
+                let _ = child.wait();
+                peak_level.store(0, Ordering::SeqCst);
+                if let Ok(mut lock) = child_pid.lock() {
+                    *lock = None;
+                }
+            })
+            .expect("spawn mic_meter_thread");
+    }
+
+    pub fn stop(&self) {
+        if self.running.swap(false, Ordering::SeqCst) {
+            if let Ok(lock) = self.child_pid.lock() {
+                if let Some(pid) = *lock {
+                    unsafe {
+                        libc::kill(pid as i32, libc::SIGTERM);
+                    }
+                }
+            }
+            self.peak_level.store(0, Ordering::SeqCst);
+        }
+    }
+
+    pub fn get_level(&self) -> f32 {
+        self.peak_level.load(Ordering::Relaxed) as f32 / 1000.0
+    }
+}
+
 struct WorkerShared {
     queue: Mutex<JobQueue>,
     cond: Condvar,
@@ -194,12 +312,14 @@ pub struct Services {
     shared: Arc<WorkerShared>,
     response_rx: Receiver<ServiceResponse>,
     notifier: Arc<EventFdNotifier>,
+    mic_meter: Arc<MicMeter>,
 }
 
 impl Services {
     pub fn new() -> Result<Self, std::io::Error> {
         let notifier = Arc::new(EventFdNotifier::new()?);
         let (response_tx, response_rx) = channel();
+        let mic_meter = Arc::new(MicMeter::new());
 
         let shared = Arc::new(WorkerShared {
             queue: Mutex::new(JobQueue::new()),
@@ -220,6 +340,7 @@ impl Services {
             shared,
             response_rx,
             notifier,
+            mic_meter,
         })
     }
 
@@ -508,10 +629,77 @@ impl Services {
             Box::new(())
         });
     }
+
+    pub fn fetch_toggles(&self) {
+        self.spawn("toggles_fetch", || {
+            let data = read_toggles_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn toggle_wifi(&self, enabled: bool) {
+        self.spawn("toggles_action", move || {
+            set_wifi(enabled);
+            let data = read_toggles_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn toggle_bluetooth(&self, enabled: bool) {
+        self.spawn("toggles_action", move || {
+            set_bluetooth(enabled);
+            let data = read_toggles_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn toggle_night_light(&self, enabled: bool) {
+        self.spawn("toggles_action", move || {
+            set_night_light(enabled);
+            let data = read_toggles_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn toggle_airplane(&self, enabled: bool) {
+        self.spawn("toggles_action", move || {
+            set_airplane(enabled);
+            let data = read_toggles_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn fetch_audio_sinks(&self) {
+        self.spawn("audio_sinks_fetch", || {
+            let data = read_audio_sinks();
+            Box::new(data)
+        });
+    }
+
+    pub fn set_audio_sink(&self, id: u32) {
+        self.spawn("audio_sink_set", move || {
+            set_audio_sink(id);
+            let data = read_audio_sinks();
+            Box::new(data)
+        });
+    }
+
+    pub fn start_mic_meter(&self) {
+        self.mic_meter.start();
+    }
+
+    pub fn stop_mic_meter(&self) {
+        self.mic_meter.stop();
+    }
+
+    pub fn get_mic_level(&self) -> f32 {
+        self.mic_meter.get_level()
+    }
 }
 
 impl Drop for Services {
     fn drop(&mut self) {
+        self.mic_meter.stop();
         let mut q = self.shared.queue.lock().unwrap();
         q.shutdown = true;
         self.shared.cond.notify_all();
@@ -958,6 +1146,171 @@ pub fn set_power_profile_cmd(profile: crate::widgets::card::PowerProfile) {
     let _ = execute_command_timeout("powerprofilesctl", &["set", name], Duration::from_secs(2));
 }
 
+pub fn read_toggles_state() -> TogglesStateData {
+    // 1. Wi-Fi (nmcli radio wifi)
+    let wifi = if let Ok(out) = execute_command_timeout("nmcli", &["radio", "wifi"], Duration::from_secs(2)) {
+        String::from_utf8_lossy(&out.stdout).trim() == "enabled"
+    } else {
+        false
+    };
+
+    // 2. Bluetooth (bluetoothctl show)
+    let bluetooth = if let Ok(out) = execute_command_timeout("bluetoothctl", &["show"], Duration::from_secs(2)) {
+        String::from_utf8_lossy(&out.stdout).contains("Powered: yes")
+    } else {
+        false
+    };
+
+    // 3. Night Light (KWin D-Bus or kwinrc)
+    let nightlight = if let Ok(out) = execute_command_timeout(
+        "busctl",
+        &["--user", "get-property", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "running"],
+        Duration::from_secs(2),
+    ) {
+        let s = String::from_utf8_lossy(&out.stdout);
+        s.trim() == "b true"
+    } else if let Ok(out) = execute_command_timeout(
+        "kreadconfig6",
+        &["--file", "kwinrc", "--group", "NightColor", "--key", "Active"],
+        Duration::from_secs(2),
+    ) {
+        String::from_utf8_lossy(&out.stdout).trim() == "true"
+    } else {
+        false
+    };
+
+    // 4. Airplane mode (rfkill list all)
+    let airplane = if let Ok(out) = execute_command_timeout("rfkill", &["list", "all"], Duration::from_secs(2)) {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let mut has_devices = false;
+        let mut all_blocked = true;
+        for line in stdout.lines() {
+            if line.contains("Soft blocked:") {
+                has_devices = true;
+                if !line.contains("yes") {
+                    all_blocked = false;
+                    break;
+                }
+            }
+        }
+        has_devices && all_blocked
+    } else {
+        false
+    };
+
+    TogglesStateData {
+        available: true,
+        wifi,
+        bluetooth,
+        nightlight,
+        airplane,
+    }
+}
+
+pub fn set_wifi(enabled: bool) {
+    let arg = if enabled { "on" } else { "off" };
+    let _ = execute_command_timeout("nmcli", &["radio", "wifi", arg], Duration::from_secs(2));
+}
+
+pub fn set_bluetooth(enabled: bool) {
+    let arg = if enabled { "on" } else { "off" };
+    let _ = execute_command_timeout("bluetoothctl", &["power", arg], Duration::from_secs(2));
+}
+
+pub fn set_night_light(enabled: bool) {
+    let active_str = if enabled { "true" } else { "false" };
+    let _ = execute_command_timeout("kwriteconfig6", &["--file", "kwinrc", "--group", "NightColor", "--key", "Active", active_str], Duration::from_secs(2));
+    if enabled {
+        let _ = execute_command_timeout("busctl", &["--user", "call", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "preview", "u", "4500"], Duration::from_secs(2));
+    } else {
+        let _ = execute_command_timeout("busctl", &["--user", "call", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "stopPreview"], Duration::from_secs(2));
+    }
+    let _ = execute_command_timeout("qdbus6", &["org.kde.KWin", "/KWin", "reconfigure"], Duration::from_secs(2));
+}
+
+pub fn set_airplane(enabled: bool) {
+    let arg = if enabled { "block" } else { "unblock" };
+    let _ = execute_command_timeout("rfkill", &[arg, "all"], Duration::from_secs(2));
+}
+
+pub fn simplify_sink_name(desc: &str) -> String {
+    let trimmed = desc.trim();
+    let without_prefix = if let Some(idx) = trimmed.find("High Definition Audio (HD Audio)") {
+        &trimmed[idx + "High Definition Audio (HD Audio)".len()..]
+    } else if let Some(idx) = trimmed.find("HD Audio") {
+        &trimmed[idx + "HD Audio".len()..]
+    } else {
+        trimmed
+    };
+    let clean = without_prefix.trim_start_matches([' ', '-', ':']).trim();
+    if clean.is_empty() {
+        trimmed.to_string()
+    } else {
+        clean.to_string()
+    }
+}
+
+pub fn parse_wpctl_sinks(stdout: &str) -> Vec<AudioSinkData> {
+    let mut sinks = Vec::new();
+    let mut in_sinks = false;
+
+    for line in stdout.lines() {
+        if line.contains("Sinks:") {
+            in_sinks = true;
+            continue;
+        }
+        if in_sinks {
+            if line.contains("Sources:") || line.contains("Filters:") || line.contains("Streams:") || line.contains("Video") {
+                break;
+            }
+            let trimmed = line.trim_start_matches([' ', '│', '├', '└', '─']);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let is_default = trimmed.starts_with('*');
+            let content = if is_default {
+                trimmed.strip_prefix('*').unwrap_or(trimmed).trim()
+            } else {
+                trimmed.trim()
+            };
+
+            if let Some((id_str, rest)) = content.split_once('.') {
+                if let Ok(id) = id_str.trim().parse::<u32>() {
+                    let mut desc = rest.trim();
+                    if let Some((clean_name, _)) = desc.rsplit_once('[') {
+                        desc = clean_name.trim();
+                    }
+                    let name = simplify_sink_name(desc);
+                    sinks.push(AudioSinkData {
+                        id,
+                        name,
+                        is_default,
+                    });
+                    if sinks.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    sinks
+}
+
+pub fn read_audio_sinks() -> Vec<AudioSinkData> {
+    if let Ok(out) = execute_command_timeout("wpctl", &["status"], Duration::from_secs(2)) {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return parse_wpctl_sinks(&stdout);
+        }
+    }
+    Vec::new()
+}
+
+pub fn set_audio_sink(id: u32) {
+    let id_str = id.to_string();
+    let _ = execute_command_timeout("wpctl", &["set-default", &id_str], Duration::from_secs(2));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1030,5 +1383,47 @@ mod tests {
                 assert_eq!(count, 0, "No zombie processes should remain");
             }
         }
+    }
+
+    #[test]
+    fn test_parse_wpctl_sinks() {
+        let sample_output = r#"
+PipeWire 'pipewire-0' [1.6.10, coes@Coes, cookie:2118979738]
+ └─ Clients:
+        32. kwin_wayland                        [1.6.10, coes@Coes, pid:1830]
+
+Audio
+ ├─ Devices:
+ │      43. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) [alsa]
+ │  
+ ├─ Sinks:
+ │      52. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 3 Output (Stereo) [vol: 1.00]
+ │      53. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 2 Output (Stereo) [vol: 1.00]
+ │      54. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 1 Output (Stereo) [vol: 1.00]
+ │  *   55. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) Speaker [vol: 0.00]
+ │  
+ ├─ Sources:
+ │      56. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) Stereo Microphone [vol: 1.00]
+        "#;
+
+        let sinks = parse_wpctl_sinks(sample_output);
+        assert_eq!(sinks.len(), 4);
+        assert_eq!(sinks[0].id, 52);
+        assert_eq!(sinks[0].name, "HDMI / DisplayPort 3 Output (Stereo)");
+        assert!(!sinks[0].is_default);
+
+        assert_eq!(sinks[3].id, 55);
+        assert_eq!(sinks[3].name, "Speaker");
+        assert!(sinks[3].is_default);
+    }
+
+    #[test]
+    fn test_mic_meter_lifecycle() {
+        let meter = MicMeter::new();
+        assert_eq!(meter.get_level(), 0.0);
+
+        meter.start();
+        meter.stop();
+        assert_eq!(meter.get_level(), 0.0);
     }
 }

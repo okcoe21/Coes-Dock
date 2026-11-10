@@ -63,10 +63,25 @@ impl Default for QuickConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CardsConfig {
     pub hidden: Vec<String>,
+    pub toggles: Vec<String>,
+}
+
+impl Default for CardsConfig {
+    fn default() -> Self {
+        Self {
+            hidden: Vec::new(),
+            toggles: vec![
+                "wifi".to_string(),
+                "bluetooth".to_string(),
+                "nightlight".to_string(),
+                "airplane".to_string(),
+            ],
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -247,6 +262,15 @@ impl Config {
 
         self.thresholds.battery.elevated = self.thresholds.battery.elevated.clamp(0.0, 100.0);
         self.thresholds.battery.high = self.thresholds.battery.high.clamp(0.0, 100.0);
+
+        if self.cards.toggles.is_empty() {
+            self.cards.toggles = vec![
+                "wifi".to_string(),
+                "bluetooth".to_string(),
+                "nightlight".to_string(),
+                "airplane".to_string(),
+            ];
+        }
 
         if self.quick.actions.is_empty() {
             self.quick = QuickConfig::default();
