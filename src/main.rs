@@ -1,3 +1,15 @@
+#![allow(
+    clippy::too_many_arguments,
+    clippy::field_reassign_with_default,
+    clippy::collapsible_if,
+    clippy::collapsible_match,
+    clippy::manual_range_contains,
+    clippy::double_parens,
+    clippy::unnecessary_map_or,
+    clippy::double_ended_iterator_last,
+    clippy::type_complexity
+)]
+
 mod theme;
 mod widgets;
 
@@ -2610,22 +2622,15 @@ fn main() {
         let wp_changed = sidebar.check_wallpaper();
         let output_changed = sidebar.check_display_config(&qh);
 
-        if sidebar.widgets.progress > 0.05 && !sidebar.animating {
-            // Check if second has ticked to update clock display with zero jitter
-            let current_sec = unsafe {
-                let mut tm: libc::tm = std::mem::zeroed();
-                let now = libc::time(std::ptr::null_mut());
-                libc::localtime_r(&now, &mut tm);
-                tm.tm_sec as u8
-            };
-            if current_sec != sidebar.widgets.last_second {
-                sidebar.widgets.last_second = current_sec;
+        if sidebar.widgets.progress >= 0.01 && !sidebar.animating {
+            let now = Instant::now();
+            if sidebar.widgets.tick(now, true) {
                 sidebar.needs_redraw = true;
             }
 
-            // Periodic update for system stats and media player
+            // Periodic redraw for system stats and media player
             if sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000 {
-                sidebar.widgets.last_periodic_draw = Instant::now();
+                sidebar.widgets.last_periodic_draw = now;
                 sidebar.needs_redraw = true;
             }
         }

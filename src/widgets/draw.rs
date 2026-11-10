@@ -1,0 +1,676 @@
+#![allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
+
+use std::collections::HashMap;
+use std::fs;
+use fontdue::{Font, FontSettings};
+use tiny_skia::{
+    Color, FillRule, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect, Stroke, Transform,
+};
+
+use crate::theme::NeobrutalistPalette;
+use super::card::{ButtonPressState, WidgetAction};
+
+pub const CARD_RADIUS: f32 = 14.0;
+
+#[inline]
+pub fn rect_contains(r: &Rect, x: f32, y: f32) -> bool {
+    x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom()
+}
+
+pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+pub fn render_card_background(
+    pixmap: &mut PixmapMut,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    alpha: f32,
+) {
+    if let Some(p) = build_rounded_rect(x, y, w, h, 10.0) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color_rgba8(255, 255, 255, (14.0 * alpha) as u8);
+        pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        border.set_color_rgba8(255, 255, 255, (28.0 * alpha) as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        pixmap.stroke_path(&p, &border, &stroke, Transform::identity(), None);
+    }
+}
+
+pub fn render_button_frame(
+    pixmap: &mut PixmapMut,
+    r: &Rect,
+    action: Option<WidgetAction>,
+    palette: &NeobrutalistPalette,
+    alpha: f32,
+    disabled: bool,
+    hover_opacities: &HashMap<WidgetAction, f32>,
+    button_press_states: &HashMap<WidgetAction, ButtonPressState>,
+) {
+    if disabled {
+        if let Some(p) = build_rounded_rect(r.left(), r.top(), r.width(), r.height(), 7.0) {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            paint.set_color_rgba8(255, 255, 255, (8.0 * alpha) as u8);
+            pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+
+            let mut border = Paint::default();
+            border.anti_alias = true;
+            border.set_color_rgba8(255, 255, 255, (18.0 * alpha) as u8);
+            let mut stroke = Stroke::default();
+            stroke.width = 1.0;
+            pixmap.stroke_path(&p, &border, &stroke, Transform::identity(), None);
+        }
+        return;
+    }
+
+    let hover_amt = action
+        .and_then(|a| hover_opacities.get(&a).copied())
+        .unwrap_or(0.0);
+    let press_scale = action
+        .and_then(|a| button_press_states.get(&a).map(|s| s.scale))
+        .unwrap_or(1.0);
+
+    let cx = r.left() + r.width() / 2.0;
+    let cy = r.top() + r.height() / 2.0;
+
+    let transform = if (press_scale - 1.0).abs() > 0.002 {
+        Transform::from_row(
+            press_scale,
+            0.0,
+            0.0,
+            press_scale,
+            cx * (1.0 - press_scale),
+            cy * (1.0 - press_scale),
+        )
+    } else {
+        Transform::identity()
+    };
+
+    if let Some(p) = build_rounded_rect(r.left(), r.top(), r.width(), r.height(), 7.0) {
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        let fill_alpha = 18.0 + 34.0 * hover_amt;
+        paint.set_color_rgba8(255, 255, 255, (fill_alpha * alpha) as u8);
+        pixmap.fill_path(&p, &paint, FillRule::Winding, transform, None);
+
+        let mut border = Paint::default();
+        border.anti_alias = true;
+        let ar = (palette.accent_primary.red() * 255.0) as u8;
+        let ag = (palette.accent_primary.green() * 255.0) as u8;
+        let ab = (palette.accent_primary.blue() * 255.0) as u8;
+
+        let br = (255.0 * (1.0 - hover_amt) + ar as f32 * hover_amt) as u8;
+        let bg = (255.0 * (1.0 - hover_amt) + ag as f32 * hover_amt) as u8;
+        let bb = (255.0 * (1.0 - hover_amt) + ab as f32 * hover_amt) as u8;
+        let b_alpha = 36.0 + 200.0 * hover_amt;
+        border.set_color_rgba8(br, bg, bb, (b_alpha * alpha) as u8);
+
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0 + 0.4 * hover_amt;
+        pixmap.stroke_path(&p, &border, &stroke, transform, None);
+    }
+}
+
+pub struct SliderBar;
+
+impl SliderBar {
+    pub fn render_progress_bar(
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pct: f32,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+    ) {
+        let radius = h / 2.0;
+
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        let fill_w = (w * pct.clamp(0.0, 1.0)).max(radius * 2.0);
+        if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+            let ar = (palette.accent_primary.red() * 255.0) as u8;
+            let ag = (palette.accent_primary.green() * 255.0) as u8;
+            let ab = (palette.accent_primary.blue() * 255.0) as u8;
+            fill_paint.set_color_rgba8(ar, ag, ab, (235.0 * alpha) as u8);
+            pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+
+    pub fn render_volume_bar(
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        vol_pct: f32,
+        ghost_vol: f32,
+        muted: bool,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+    ) {
+        let radius = h / 2.0;
+
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            if muted {
+                track_paint.set_color_rgba8(48, 22, 24, (200.0 * alpha) as u8);
+            } else {
+                track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            }
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
+
+            if muted {
+                let mut track_border = Paint::default();
+                track_border.anti_alias = true;
+                track_border.set_color_rgba8(235, 85, 85, (180.0 * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.2;
+                pixmap.stroke_path(&tp, &track_border, &stroke, Transform::identity(), None);
+            }
+        }
+
+        if muted {
+            let ghost_pct = ghost_vol.clamp(0.0, 1.0);
+            let fill_w = (w * ghost_pct).max(radius * 2.0);
+            if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+                let mut ghost_paint = Paint::default();
+                ghost_paint.anti_alias = true;
+                ghost_paint.set_color_rgba8(235, 85, 85, (85.0 * alpha) as u8);
+                pixmap.fill_path(&fp, &ghost_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        } else {
+            let fill_w = (w * vol_pct.clamp(0.0, 1.0)).max(radius * 2.0);
+            if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+                let mut fill_paint = Paint::default();
+                fill_paint.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                fill_paint.set_color_rgba8(ar, ag, ab, (235.0 * alpha) as u8);
+                pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+
+    pub fn render_load_bar(
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pct: f32,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+    ) {
+        let radius = h / 2.0;
+
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), None);
+        }
+
+        let fill_w = (w * pct.clamp(0.0, 1.0)).max(radius * 2.0);
+        if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+
+            let ar = palette.accent_primary.red();
+            let ag = palette.accent_primary.green();
+            let ab = palette.accent_primary.blue();
+
+            let (r, g, b) = if pct <= 0.60 {
+                (ar, ag, ab)
+            } else if pct <= 0.85 {
+                let t = (pct - 0.60) / 0.25;
+                let (target_r, target_g, target_b) = (242.0 / 255.0, 175.0 / 255.0, 55.0 / 255.0);
+                (
+                    ar + (target_r - ar) * t,
+                    ag + (target_g - ag) * t,
+                    ab + (target_b - ab) * t,
+                )
+            } else {
+                let t = ((pct - 0.85) / 0.15).min(1.0);
+                let (start_r, start_g, start_b) = (242.0 / 255.0, 175.0 / 255.0, 55.0 / 255.0);
+                let (target_r, target_g, target_b) = (240.0 / 255.0, 75.0 / 255.0, 75.0 / 255.0);
+                (
+                    start_r + (target_r - start_r) * t,
+                    start_g + (target_g - start_g) * t,
+                    start_b + (target_b - start_b) * t,
+                )
+            };
+
+            fill_paint.set_color_rgba8(
+                (r * 255.0) as u8,
+                (g * 255.0) as u8,
+                (b * 255.0) as u8,
+                (240.0 * alpha) as u8,
+            );
+            pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+pub struct FontEngine {
+    pub regular: Font,
+    pub bold: Font,
+}
+
+impl FontEngine {
+    pub fn load() -> Option<Self> {
+        let regular_candidates = [
+            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+        ];
+
+        let bold_candidates = [
+            "/usr/share/fonts/TTF/JetBrainsMono-Bold.ttf",
+            "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
+            "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+        ];
+
+        let mut reg_bytes = None;
+        for c in &regular_candidates {
+            if let Ok(b) = fs::read(c) {
+                reg_bytes = Some(b);
+                break;
+            }
+        }
+
+        let mut bold_bytes = None;
+        for c in &bold_candidates {
+            if let Ok(b) = fs::read(c) {
+                bold_bytes = Some(b);
+                break;
+            }
+        }
+
+        let reg_data = reg_bytes?;
+        let bold_data = bold_bytes.unwrap_or_else(|| reg_data.clone());
+
+        let regular = Font::from_bytes(reg_data, FontSettings::default()).ok()?;
+        let bold = Font::from_bytes(bold_data, FontSettings::default()).ok()?;
+
+        Some(Self { regular, bold })
+    }
+
+    pub fn draw_text(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        start_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: Color,
+        use_bold: bool,
+    ) -> f32 {
+        let font = if use_bold { &self.bold } else { &self.regular };
+        let mut pen_x = start_x;
+        let c_r = color.red();
+        let c_g = color.green();
+        let c_b = color.blue();
+        let c_a = color.alpha();
+
+        let pix_w = pixmap.width() as i32;
+        let pix_h = pixmap.height() as i32;
+
+        for ch in text.chars() {
+            let (metrics, bitmap) = font.rasterize(ch, px_size);
+            if metrics.width > 0 && metrics.height > 0 {
+                let glyph_x0 = (pen_x + metrics.xmin as f32).round() as i32;
+                let glyph_y0 =
+                    (baseline_y - (metrics.ymin + metrics.height as i32) as f32).round() as i32;
+
+                for gy in 0..metrics.height {
+                    let py = glyph_y0 + gy as i32;
+                    if py < 0 || py >= pix_h {
+                        continue;
+                    }
+                    for gx in 0..metrics.width {
+                        let px = glyph_x0 + gx as i32;
+                        if px < 0 || px >= pix_w {
+                            continue;
+                        }
+
+                        let a_byte = bitmap[gy * metrics.width + gx];
+                        if a_byte == 0 {
+                            continue;
+                        }
+
+                        let glyph_alpha = (a_byte as f32 / 255.0) * c_a;
+                        let out_r = (c_r * glyph_alpha * 255.0) as u8;
+                        let out_g = (c_g * glyph_alpha * 255.0) as u8;
+                        let out_b = (c_b * glyph_alpha * 255.0) as u8;
+                        let out_a = (glyph_alpha * 255.0) as u8;
+
+                        let pixel = pixmap.pixels_mut()[(py * pix_w + px) as usize];
+                        let bg_r = pixel.red();
+                        let bg_g = pixel.green();
+                        let bg_b = pixel.blue();
+                        let bg_a = pixel.alpha();
+
+                        let inv_a = 1.0 - glyph_alpha;
+                        let final_r = out_r.saturating_add((bg_r as f32 * inv_a) as u8);
+                        let final_g = out_g.saturating_add((bg_g as f32 * inv_a) as u8);
+                        let final_b = out_b.saturating_add((bg_b as f32 * inv_a) as u8);
+                        let final_a = out_a.saturating_add((bg_a as f32 * inv_a) as u8);
+
+                        if let Some(color_u8) =
+                            PremultipliedColorU8::from_rgba(final_r, final_g, final_b, final_a)
+                        {
+                            pixmap.pixels_mut()[(py * pix_w + px) as usize] = color_u8;
+                        }
+                    }
+                }
+            }
+            pen_x += metrics.advance_width;
+        }
+
+        pen_x
+    }
+
+    pub fn draw_text_right(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        right_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: Color,
+        use_bold: bool,
+    ) -> f32 {
+        let total_w = self.measure_text(text, px_size, use_bold);
+        let start_x = right_x - total_w;
+        self.draw_text(pixmap, text, start_x, baseline_y, px_size, color, use_bold);
+        start_x
+    }
+
+    pub fn draw_text_center(
+        &self,
+        pixmap: &mut PixmapMut,
+        text: &str,
+        center_x: f32,
+        baseline_y: f32,
+        px_size: f32,
+        color: Color,
+        use_bold: bool,
+    ) {
+        let total_w = self.measure_text(text, px_size, use_bold);
+        let start_x = center_x - total_w / 2.0;
+        self.draw_text(pixmap, text, start_x, baseline_y, px_size, color, use_bold);
+    }
+
+    pub fn measure_text(&self, text: &str, px_size: f32, use_bold: bool) -> f32 {
+        let font = if use_bold { &self.bold } else { &self.regular };
+        let mut width = 0.0;
+        for ch in text.chars() {
+            let (metrics, _) = font.rasterize(ch, px_size);
+            width += metrics.advance_width;
+        }
+        width
+    }
+}
+
+// --- VECTOR ICONS (STRICTLY NO EMOJIS) ---
+pub fn draw_camera_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+    let mut stroke = Stroke::default();
+    stroke.width = 1.3;
+
+    // Camera body
+    if let Some(body) = build_rounded_rect(cx - 7.0, cy - 4.0, 14.0, 9.5, 2.0) {
+        pixmap.stroke_path(&body, &paint, &stroke, transform, None);
+    }
+    // Top bump / flash
+    let bump = Rect::from_xywh(cx - 4.0, cy - 6.0, 4.5, 2.0).unwrap();
+    pixmap.fill_rect(bump, &paint, transform, None);
+    // Center lens
+    if let Some(lens) = build_rounded_rect(cx - 2.5, cy - 1.7, 5.0, 5.0, 2.5) {
+        pixmap.stroke_path(&lens, &paint, &stroke, transform, None);
+    }
+}
+
+pub fn draw_search_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+    let mut stroke = Stroke::default();
+    stroke.width = 1.4;
+
+    // Magnifier lens circle
+    if let Some(lens) = build_rounded_rect(cx - 5.5, cy - 5.5, 8.5, 8.5, 4.25) {
+        pixmap.stroke_path(&lens, &paint, &stroke, transform, None);
+    }
+    // Handle line
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + 1.5, cy + 1.5);
+    pb.line_to(cx + 5.5, cy + 5.5);
+    if let Some(p) = pb.finish() {
+        let mut s = Stroke::default();
+        s.width = 1.7;
+        pixmap.stroke_path(&p, &paint, &s, transform, None);
+    }
+}
+
+pub fn draw_terminal_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+    let mut stroke = Stroke::default();
+    stroke.width = 1.5;
+
+    // Prompt chevron `>`
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.5, cy - 4.5);
+    pb.line_to(cx - 1.5, cy - 1.0);
+    pb.line_to(cx - 5.5, cy + 2.5);
+    if let Some(p) = pb.finish() {
+        pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+    }
+
+    // Underscore cursor `_`
+    let cursor = Rect::from_xywh(cx + 0.5, cy + 1.5, 5.0, 1.8).unwrap();
+    pixmap.fill_rect(cursor, &paint, transform, None);
+}
+
+pub fn draw_lock_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (225.0 * alpha) as u8);
+
+    // Padlock body
+    if let Some(body) = build_rounded_rect(cx - 5.0, cy - 1.0, 10.0, 7.5, 1.8) {
+        pixmap.fill_path(&body, &paint, FillRule::Winding, transform, None);
+    }
+
+    // Shackle arch
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 3.2, cy - 1.0);
+    pb.line_to(cx - 3.2, cy - 3.8);
+    pb.cubic_to(cx - 3.2, cy - 6.2, cx + 3.2, cy - 6.2, cx + 3.2, cy - 3.8);
+    pb.line_to(cx + 3.2, cy - 1.0);
+    if let Some(p) = pb.finish() {
+        let mut stroke = Stroke::default();
+        stroke.width = 1.4;
+        pixmap.stroke_path(&p, &paint, &stroke, transform, None);
+    }
+}
+
+pub fn draw_play_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 4.5, cy - 6.5);
+    pb.line_to(cx + 6.5, cy);
+    pb.line_to(cx - 4.5, cy + 6.5);
+    pb.close();
+
+    if let Some(p) = pb.finish() {
+        pixmap.fill_path(&p, &paint, FillRule::Winding, transform, None);
+    }
+}
+
+pub fn draw_pause_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (240.0 * alpha) as u8);
+
+    let bar1 = Rect::from_xywh(cx - 5.5, cy - 6.5, 3.5, 13.0).unwrap();
+    let bar2 = Rect::from_xywh(cx + 2.0, cy - 6.5, 3.5, 13.0).unwrap();
+    pixmap.fill_rect(bar1, &paint, transform, None);
+    pixmap.fill_rect(bar2, &paint, transform, None);
+}
+
+pub fn draw_prev_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
+
+    let bar = Rect::from_xywh(cx - 6.5, cy - 5.5, 2.0, 11.0).unwrap();
+    pixmap.fill_rect(bar, &paint, transform, None);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx + 5.5, cy - 5.5);
+    pb.line_to(cx - 3.5, cy);
+    pb.line_to(cx + 5.5, cy + 5.5);
+    pb.close();
+
+    if let Some(p) = pb.finish() {
+        pixmap.fill_path(&p, &paint, FillRule::Winding, transform, None);
+    }
+}
+
+pub fn draw_next_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
+
+    let bar = Rect::from_xywh(cx + 4.5, cy - 5.5, 2.0, 11.0).unwrap();
+    pixmap.fill_rect(bar, &paint, transform, None);
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(cx - 5.5, cy - 5.5);
+    pb.line_to(cx + 3.5, cy);
+    pb.line_to(cx - 5.5, cy + 5.5);
+    pb.close();
+
+    if let Some(p) = pb.finish() {
+        pixmap.fill_path(&p, &paint, FillRule::Winding, transform, None);
+    }
+}
+
+pub fn draw_minus_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
+    let bar = Rect::from_xywh(cx - 4.5, cy - 1.0, 9.0, 2.0).unwrap();
+    pixmap.fill_rect(bar, &paint, transform, None);
+}
+
+pub fn draw_plus_icon(pixmap: &mut PixmapMut, cx: f32, cy: f32, scale: f32, alpha: f32) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(255, 255, 255, (220.0 * alpha) as u8);
+    let h_bar = Rect::from_xywh(cx - 4.5, cy - 1.0, 9.0, 2.0).unwrap();
+    let v_bar = Rect::from_xywh(cx - 1.0, cy - 4.5, 2.0, 9.0).unwrap();
+    pixmap.fill_rect(h_bar, &paint, transform, None);
+    pixmap.fill_rect(v_bar, &paint, transform, None);
+}
