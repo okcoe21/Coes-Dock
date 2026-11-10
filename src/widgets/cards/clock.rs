@@ -120,7 +120,7 @@ impl Card for ClockCard {
         let left_x = card_x + 12.0;
         let right_x = card_x + card_w - 12.0;
 
-        render_card_background(pixmap, card_x, clock_y, card_w, clock_h, c0_alpha);
+        render_card_background(pixmap, card_x, clock_y, card_w, clock_h, c0_alpha, ctx.mask);
 
         let (time_str, am_pm, date_str) = get_current_time_and_date();
         let uptime_str = get_system_uptime();
@@ -150,14 +150,14 @@ impl Card for ClockCard {
                 let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
                 let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
                 pill_paint.set_color_rgba8(ar, ag, ab, (40.0 * c0_alpha) as u8);
-                pixmap.fill_path(&pp, &pill_paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&pp, &pill_paint, tiny_skia::FillRule::Winding, Transform::identity(), ctx.mask);
 
                 let mut pill_border = Paint::default();
                 pill_border.anti_alias = true;
                 pill_border.set_color_rgba8(ar, ag, ab, (210.0 * c0_alpha) as u8);
                 let mut stroke = Stroke::default();
                 stroke.width = 1.2;
-                pixmap.stroke_path(&pp, &pill_border, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&pp, &pill_border, &stroke, Transform::identity(), ctx.mask);
 
                 let am_pm_color = Color::from_rgba8(ar, ag, ab, (255.0 * c0_alpha) as u8);
                 f.draw_text_center(
@@ -184,14 +184,14 @@ impl Card for ClockCard {
                 let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
                 let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
                 up_paint.set_color_rgba8(ar, ag, ab, (30.0 * c0_alpha) as u8);
-                pixmap.fill_path(&up_p, &up_paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&up_p, &up_paint, tiny_skia::FillRule::Winding, Transform::identity(), ctx.mask);
 
                 let mut up_border = Paint::default();
                 up_border.anti_alias = true;
                 up_border.set_color_rgba8(ar, ag, ab, (180.0 * c0_alpha) as u8);
                 let mut stroke = Stroke::default();
                 stroke.width = 1.2;
-                pixmap.stroke_path(&up_p, &up_border, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&up_p, &up_border, &stroke, Transform::identity(), ctx.mask);
 
                 let up_color = Color::from_rgba8(ar, ag, ab, (240.0 * c0_alpha) as u8);
                 f.draw_text_center(

@@ -207,7 +207,7 @@ impl Card for MediaCard {
         let right_x = card_x + card_w - 12.0;
         let bar_w = card_w - 24.0;
 
-        render_card_background(pixmap, card_x, media_y, card_w, media_h, c2_alpha);
+        render_card_background(pixmap, card_x, media_y, card_w, media_h, c2_alpha, ctx.mask);
 
         let is_playing = self.media.status.eq_ignore_ascii_case("playing");
         let is_paused = self.media.status.eq_ignore_ascii_case("paused");
@@ -242,14 +242,14 @@ impl Card for MediaCard {
                     let mut pp_paint = Paint::default();
                     pp_paint.anti_alias = true;
                     pp_paint.set_color_rgba8(255, 255, 255, (25.0 * c2_alpha) as u8);
-                    pixmap.fill_path(&pp, &pp_paint, tiny_skia::FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&pp, &pp_paint, tiny_skia::FillRule::Winding, Transform::identity(), ctx.mask);
 
                     let mut pp_border = Paint::default();
                     pp_border.anti_alias = true;
                     pp_border.set_color_rgba8(255, 255, 255, (60.0 * c2_alpha) as u8);
                     let mut s = Stroke::default();
                     s.width = 1.0;
-                    pixmap.stroke_path(&pp, &pp_border, &s, Transform::identity(), None);
+                    pixmap.stroke_path(&pp, &pp_border, &s, Transform::identity(), ctx.mask);
 
                     let p_color = Color::from_rgba8(225, 232, 242, (220.0 * c2_alpha) as u8);
                     f.draw_text_center(pixmap, &p_name, p_pill_x + p_pill_w / 2.0, media_y + 19.0, 8.5, p_color, true);
@@ -281,7 +281,7 @@ impl Card for MediaCard {
 
         // Track Progress Scrub Bar
         let track_bar_y = media_y + 57.0;
-        SliderBar::render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, self.animated_media_prog, ctx.palette, c2_alpha);
+        SliderBar::render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, self.animated_media_prog, ctx.palette, c2_alpha, ctx.mask);
 
         if let Some(f) = ctx.font {
             let time_sub_color = Color::from_rgba8(200, 212, 228, (215.0 * c2_alpha) as u8);
@@ -311,23 +311,23 @@ impl Card for MediaCard {
         let icon_alpha = if is_idle { c2_alpha * 0.35 } else { c2_alpha };
 
         // Prev button
-        render_button_frame(pixmap, &prev_r, Some(WidgetAction::MediaPrev), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &prev_r, Some(WidgetAction::MediaPrev), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let prev_scale = ctx.button_press_states.get(&WidgetAction::MediaPrev).map(|s| s.scale).unwrap_or(1.0);
-        draw_prev_icon(pixmap, prev_r.left() + prev_r.width() / 2.0, btn_cy, prev_scale, icon_alpha);
+        draw_prev_icon(pixmap, prev_r.left() + prev_r.width() / 2.0, btn_cy, prev_scale, icon_alpha, ctx.mask);
 
         // Play / Pause button
-        render_button_frame(pixmap, &play_r, Some(WidgetAction::MediaPlayPause), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &play_r, Some(WidgetAction::MediaPlayPause), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let play_scale = ctx.button_press_states.get(&WidgetAction::MediaPlayPause).map(|s| s.scale).unwrap_or(1.0);
         if is_playing {
-            draw_pause_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha);
+            draw_pause_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha, ctx.mask);
         } else {
-            draw_play_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha);
+            draw_play_icon(pixmap, play_r.left() + play_r.width() / 2.0, btn_cy, play_scale, icon_alpha, ctx.mask);
         }
 
         // Next button
-        render_button_frame(pixmap, &next_r, Some(WidgetAction::MediaNext), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &next_r, Some(WidgetAction::MediaNext), ctx.palette, c2_alpha, is_idle, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let next_scale = ctx.button_press_states.get(&WidgetAction::MediaNext).map(|s| s.scale).unwrap_or(1.0);
-        draw_next_icon(pixmap, next_r.left() + next_r.width() / 2.0, btn_cy, next_scale, icon_alpha);
+        draw_next_icon(pixmap, next_r.left() + next_r.width() / 2.0, btn_cy, next_scale, icon_alpha, ctx.mask);
     }
 
     fn hit_test(&self, rect: &Rect, cursor_pos: (f32, f32)) -> Option<WidgetAction> {

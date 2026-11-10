@@ -47,7 +47,7 @@ impl Card for QuickActionsCard {
         let left_x = card_x + 12.0;
         let right_x = card_x + card_w - 12.0;
 
-        render_card_background(pixmap, card_x, quick_y, card_w, quick_h, c1_alpha);
+        render_card_background(pixmap, card_x, quick_y, card_w, quick_h, c1_alpha, ctx.mask);
 
         let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
         let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
@@ -84,27 +84,27 @@ impl Card for QuickActionsCard {
 
         // Button 1: Screenshot
         let r_shot = Rect::from_xywh(left_x, q_btn_y, q_btn_w, q_btn_h).unwrap();
-        render_button_frame(pixmap, &r_shot, Some(WidgetAction::QuickScreenshot), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &r_shot, Some(WidgetAction::QuickScreenshot), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let shot_scale = ctx.button_press_states.get(&WidgetAction::QuickScreenshot).map(|s| s.scale).unwrap_or(1.0);
-        draw_camera_icon(pixmap, r_shot.left() + r_shot.width() / 2.0, q_btn_y + q_btn_h / 2.0, shot_scale, c1_alpha);
+        draw_camera_icon(pixmap, r_shot.left() + r_shot.width() / 2.0, q_btn_y + q_btn_h / 2.0, shot_scale, c1_alpha, ctx.mask);
 
         // Button 2: Search / KRunner
         let r_search = Rect::from_xywh(left_x + q_btn_w + btn_gap, q_btn_y, q_btn_w, q_btn_h).unwrap();
-        render_button_frame(pixmap, &r_search, Some(WidgetAction::QuickSearch), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &r_search, Some(WidgetAction::QuickSearch), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let search_scale = ctx.button_press_states.get(&WidgetAction::QuickSearch).map(|s| s.scale).unwrap_or(1.0);
-        draw_search_icon(pixmap, r_search.left() + r_search.width() / 2.0, q_btn_y + q_btn_h / 2.0, search_scale, c1_alpha);
+        draw_search_icon(pixmap, r_search.left() + r_search.width() / 2.0, q_btn_y + q_btn_h / 2.0, search_scale, c1_alpha, ctx.mask);
 
         // Button 3: Terminal
         let r_term = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 2.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
-        render_button_frame(pixmap, &r_term, Some(WidgetAction::QuickTerminal), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &r_term, Some(WidgetAction::QuickTerminal), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let term_scale = ctx.button_press_states.get(&WidgetAction::QuickTerminal).map(|s| s.scale).unwrap_or(1.0);
-        draw_terminal_icon(pixmap, r_term.left() + r_term.width() / 2.0, q_btn_y + q_btn_h / 2.0, term_scale, c1_alpha);
+        draw_terminal_icon(pixmap, r_term.left() + r_term.width() / 2.0, q_btn_y + q_btn_h / 2.0, term_scale, c1_alpha, ctx.mask);
 
         // Button 4: Lock Session
         let r_lock = Rect::from_xywh(left_x + (q_btn_w + btn_gap) * 3.0, q_btn_y, q_btn_w, q_btn_h).unwrap();
-        render_button_frame(pixmap, &r_lock, Some(WidgetAction::QuickLock), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &r_lock, Some(WidgetAction::QuickLock), ctx.palette, c1_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let lock_scale = ctx.button_press_states.get(&WidgetAction::QuickLock).map(|s| s.scale).unwrap_or(1.0);
-        draw_lock_icon(pixmap, r_lock.left() + r_lock.width() / 2.0, q_btn_y + q_btn_h / 2.0, lock_scale, c1_alpha);
+        draw_lock_icon(pixmap, r_lock.left() + r_lock.width() / 2.0, q_btn_y + q_btn_h / 2.0, lock_scale, c1_alpha, ctx.mask);
     }
 
     fn hit_test(&self, rect: &Rect, cursor_pos: (f32, f32)) -> Option<WidgetAction> {

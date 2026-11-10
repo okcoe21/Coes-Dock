@@ -697,12 +697,12 @@ impl CurvedSidebar {
             false
         };
 
-        if self.hovered_item == Some(0) || in_widgets_area {
+        if self.hovered_item == Some(0) || in_widgets_area || self.widgets.is_pinned {
             if self.widgets.target_progress != 1.0 {
                 self.widgets.target_progress = 1.0;
             }
             self.widgets_retract_at = None;
-            self.retract_at = None; // Keep dock open while interacting with widgets
+            self.retract_at = None; // Keep dock open while interacting with widgets or pinned
         } else if self.widgets.target_progress > 0.0 {
             // Cursor has left item 0 and drawer area: schedule smooth slide-back
             if self.widgets_retract_at.is_none() {
@@ -1116,13 +1116,13 @@ impl CurvedSidebar {
                 let active_w = (TAB_WIDTH + 6.0) as i32;
                 region.add(0, start_y, active_w, total_h);
 
-                // If widgets drawer is showing or opening, include drawer hit area
+                // If widgets drawer is showing or opening, include dynamic drawer hit area
                 if self.widgets.progress > 0.01 || self.widgets.target_progress > 0.0 {
-                    let dw_x = (TAB_WIDTH + 2.0) as i32;
-                    let dock_cy = tab_y + tab_height / 2.0;
-                    let dw_y = (dock_cy - widgets::DRAWER_HEIGHT / 2.0).max(10.0) as i32;
-                    let dw_w = (widgets::DRAWER_WIDTH + 14.0) as i32;
-                    let dw_h = widgets::DRAWER_HEIGHT as i32;
+                    let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y, tab_height);
+                    let dw_x = (bounds.left() - 4.0).max(0.0) as i32;
+                    let dw_y = (bounds.top() - 6.0).max(0.0) as i32;
+                    let dw_w = (bounds.width() + 14.0) as i32;
+                    let dw_h = (bounds.height() + 12.0) as i32;
                     region.add(dw_x, dw_y, dw_w, dw_h);
                 }
             }
@@ -1133,6 +1133,12 @@ impl CurvedSidebar {
     }
 
     pub fn check_retract(&mut self, qh: &QueueHandle<Self>) -> bool {
+        if self.widgets.is_pinned {
+            self.widgets_retract_at = None;
+            self.retract_at = None;
+            return false;
+        }
+
         let mut changed = false;
 
         if let Some(deadline) = self.widgets_retract_at {
@@ -2263,12 +2269,14 @@ impl PointerHandler for CurvedSidebar {
                         }
                     }
 
-                    if self.target_progress == 1.0 || self.revealed_progress > 0.05 {
-                        // Set 2-second grace period before sliding back in
-                        self.retract_at = Some(Instant::now() + Duration::from_millis(RETRACT_DELAY_MS));
-                    }
-                    if self.widgets.target_progress == 1.0 || self.widgets.progress > 0.05 {
-                        self.widgets_retract_at = Some(Instant::now() + Duration::from_millis(350));
+                    if !self.widgets.is_pinned {
+                        if self.target_progress == 1.0 || self.revealed_progress > 0.05 {
+                            // Set 2-second grace period before sliding back in
+                            self.retract_at = Some(Instant::now() + Duration::from_millis(RETRACT_DELAY_MS));
+                        }
+                        if self.widgets.target_progress == 1.0 || self.widgets.progress > 0.05 {
+                            self.widgets_retract_at = Some(Instant::now() + Duration::from_millis(350));
+                        }
                     }
 
                     self.request_animation_step(qh);
@@ -2333,6 +2341,7 @@ impl PointerHandler for CurvedSidebar {
                                 println!("[SIDEBAR] Toggling Widgets Drawer...");
                                 if self.widgets.target_progress > 0.5 {
                                     self.widgets.target_progress = 0.0;
+                                    self.widgets.is_pinned = false; // Closed via item 0 unpins
                                 } else {
                                     self.widgets.target_progress = 1.0;
                                     self.widgets_retract_at = None;
@@ -2446,7 +2455,28 @@ impl PointerHandler for CurvedSidebar {
                         }
                     }
                 }
-                _ => {}
+                Axis { vertical, .. } => {
+                    let (tab_y, tab_height, _) = self.compute_layout();
+                    let in_drawer = if let Some((cx, cy)) = self.cursor_pos {
+                        let cx = cx as f32;
+                        let cy = cy as f32;
+                        let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y, tab_height);
+                        widgets::rect_contains(&bounds, cx, cy)
+                    } else {
+                        false
+                    };
+
+                    if in_drawer && self.widgets.can_scroll() {
+                        let delta = if vertical.absolute.abs() > 0.001 {
+                            vertical.absolute as f32
+                        } else {
+                            vertical.discrete as f32 * 20.0
+                        };
+                        self.widgets.handle_scroll(delta);
+                        self.widgets.update_hover(TAB_WIDTH, tab_y, tab_height, self.cursor_pos);
+                        self.request_animation_step(qh);
+                    }
+                }
             }
         }
     }

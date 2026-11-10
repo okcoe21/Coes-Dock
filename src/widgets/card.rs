@@ -5,6 +5,15 @@ use tiny_skia::{PixmapMut, Rect};
 use crate::theme::NeobrutalistPalette;
 use super::draw::FontEngine;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum Page {
+    #[default]
+    Controls,
+    Stats,
+    Tools,
+    Fun,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WidgetAction {
     MediaPrev,
@@ -20,6 +29,8 @@ pub enum WidgetAction {
     QuickSearch,
     QuickTerminal,
     QuickLock,
+    SwitchPage(Page),
+    TogglePin,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +52,8 @@ pub struct RenderCtx<'a> {
     pub hovered_action: Option<WidgetAction>,
     pub hover_opacities: &'a HashMap<WidgetAction, f32>,
     pub button_press_states: &'a HashMap<WidgetAction, ButtonPressState>,
+    pub mask: Option<&'a tiny_skia::Mask>,
+    pub clip_rect: Option<Rect>,
 }
 
 #[allow(dead_code)]

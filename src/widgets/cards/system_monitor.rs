@@ -166,7 +166,7 @@ impl Card for SystemMonitorCard {
         let right_x = card_x + card_w - 12.0;
         let bar_w = card_w - 24.0;
 
-        render_card_background(pixmap, card_x, sys_y, card_w, sys_h, c3_alpha);
+        render_card_background(pixmap, card_x, sys_y, card_w, sys_h, c3_alpha, ctx.mask);
 
         if let Some(f) = ctx.font {
             let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c3_alpha) as u8);
@@ -191,6 +191,7 @@ impl Card for SystemMonitorCard {
             self.animated_cpu,
             ctx.palette,
             c3_alpha,
+            ctx.mask,
         );
 
         if let Some(f) = ctx.font {
@@ -213,6 +214,7 @@ impl Card for SystemMonitorCard {
             self.animated_ram,
             ctx.palette,
             c3_alpha,
+            ctx.mask,
         );
     }
 

@@ -156,7 +156,7 @@ impl Card for VolumeCard {
         let right_x = card_x + card_w - 12.0;
         let bar_w = card_w - 24.0;
 
-        render_card_background(pixmap, card_x, vol_y, card_w, vol_h, c4_alpha);
+        render_card_background(pixmap, card_x, vol_y, card_w, vol_h, c4_alpha, ctx.mask);
 
         if let Some(f) = ctx.font {
             let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c4_alpha) as u8);
@@ -188,6 +188,7 @@ impl Card for VolumeCard {
             self.volume.muted,
             ctx.palette,
             c4_alpha,
+            ctx.mask,
         );
 
         // 4 Symmetrically Balanced Buttons: [-], [MUTE], [MIC], [+]
@@ -198,13 +199,13 @@ impl Card for VolumeCard {
 
         // Button 1: Volume step [-] button
         let dec_r = Rect::from_xywh(left_x, v_btn_y, v_btn_w, v_btn_h).unwrap();
-        render_button_frame(pixmap, &dec_r, Some(WidgetAction::VolumeDec), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &dec_r, Some(WidgetAction::VolumeDec), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let dec_scale = ctx.button_press_states.get(&WidgetAction::VolumeDec).map(|s| s.scale).unwrap_or(1.0);
-        draw_minus_icon(pixmap, dec_r.left() + dec_r.width() / 2.0, dec_r.top() + dec_r.height() / 2.0, dec_scale, c4_alpha);
+        draw_minus_icon(pixmap, dec_r.left() + dec_r.width() / 2.0, dec_r.top() + dec_r.height() / 2.0, dec_scale, c4_alpha, ctx.mask);
 
         // Button 2: Speaker Mute / Unmute Toggle Button
         let mute_r = Rect::from_xywh(left_x + v_btn_w + btn_gap, v_btn_y, v_btn_w, v_btn_h).unwrap();
-        render_button_frame(pixmap, &mute_r, Some(WidgetAction::VolumeMute), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &mute_r, Some(WidgetAction::VolumeMute), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let mute_scale = ctx.button_press_states.get(&WidgetAction::VolumeMute).map(|s| s.scale).unwrap_or(1.0);
         if let Some(f) = ctx.font {
             let mute_label = if self.volume.muted { "UNMUTE" } else { "MUTE" };
@@ -221,7 +222,7 @@ impl Card for VolumeCard {
 
         // Button 3: Microphone Mute Toggle Button
         let mic_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 2.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
-        render_button_frame(pixmap, &mic_r, Some(WidgetAction::MicMute), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &mic_r, Some(WidgetAction::MicMute), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let mic_scale = ctx.button_press_states.get(&WidgetAction::MicMute).map(|s| s.scale).unwrap_or(1.0);
         if let Some(f) = ctx.font {
             let mic_label = if self.volume.mic_muted { "MIC OFF" } else { "MIC ON" };
@@ -241,9 +242,9 @@ impl Card for VolumeCard {
 
         // Button 4: Volume step [+] button
         let inc_r = Rect::from_xywh(left_x + (v_btn_w + btn_gap) * 3.0, v_btn_y, v_btn_w, v_btn_h).unwrap();
-        render_button_frame(pixmap, &inc_r, Some(WidgetAction::VolumeInc), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states);
+        render_button_frame(pixmap, &inc_r, Some(WidgetAction::VolumeInc), ctx.palette, c4_alpha, false, ctx.hover_opacities, ctx.button_press_states, ctx.mask);
         let inc_scale = ctx.button_press_states.get(&WidgetAction::VolumeInc).map(|s| s.scale).unwrap_or(1.0);
-        draw_plus_icon(pixmap, inc_r.left() + inc_r.width() / 2.0, inc_r.top() + inc_r.height() / 2.0, inc_scale, c4_alpha);
+        draw_plus_icon(pixmap, inc_r.left() + inc_r.width() / 2.0, inc_r.top() + inc_r.height() / 2.0, inc_scale, c4_alpha, ctx.mask);
     }
 
     fn hit_test(&self, rect: &Rect, cursor_pos: (f32, f32)) -> Option<WidgetAction> {
