@@ -195,7 +195,7 @@ pub struct GamesConfig {
 
 impl Default for GamesConfig {
     fn default() -> Self {
-        Self { frame_cap: 60 }
+        Self { frame_cap: 30 }
     }
 }
 

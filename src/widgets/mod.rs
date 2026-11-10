@@ -527,12 +527,25 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
-    pub fn game_schedule(&mut self) -> crate::games::Schedule {
+    pub fn game_schedule(&self) -> crate::games::Schedule {
+        if self.active_page == Page::Fun {
+            if let Some(cards) = self.cards.get(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_game_host() {
+                        return gh.current_schedule();
+                    }
+                }
+            }
+        }
+        crate::games::Schedule::Idle
+    }
+
+    pub fn step_game(&mut self, now: Instant) -> crate::games::Schedule {
         if self.active_page == Page::Fun {
             if let Some(cards) = self.cards.get_mut(&Page::Fun) {
                 for card in cards {
                     if let Some(gh) = card.as_any_mut_game_host() {
-                        return gh.step_game(Instant::now());
+                        return gh.step_game(now);
                     }
                 }
             }

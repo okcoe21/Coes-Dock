@@ -1,9 +1,9 @@
 #![allow(clippy::too_many_arguments, clippy::field_reassign_with_default)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use tiny_skia::{
     Color, FillRule, Mask, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect, Stroke, Transform,
 };
@@ -288,10 +288,17 @@ impl SliderBar {
     }
 }
 
+#[derive(Clone)]
+struct CachedGlyph {
+    metrics: Metrics,
+    bitmap: Vec<u8>,
+}
+
 pub struct FontEngine {
     pub regular: Font,
     pub bold: Font,
     pub clip_rect: Cell<Option<Rect>>,
+    glyph_cache: RefCell<HashMap<(char, u32, bool), CachedGlyph>>,
 }
 
 impl FontEngine {
@@ -336,6 +343,7 @@ impl FontEngine {
             regular,
             bold,
             clip_rect: Cell::new(None),
+            glyph_cache: RefCell::new(HashMap::with_capacity(256)),
         })
     }
 
@@ -369,7 +377,19 @@ impl FontEngine {
         let pix_h = pixmap.height() as i32;
 
         for ch in text.chars() {
-            let (metrics, bitmap) = font.rasterize(ch, px_size);
+            let key = (ch, (px_size * 10.0).round() as u32, use_bold);
+            let mut cache = self.glyph_cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                if cache.len() >= 512 {
+                    cache.clear();
+                }
+                let (metrics, bitmap) = font.rasterize(ch, px_size);
+                cache.insert(key, CachedGlyph { metrics, bitmap });
+            }
+            let glyph = cache.get(&key).unwrap();
+            let metrics = glyph.metrics;
+            let bitmap = &glyph.bitmap;
+
             if metrics.width > 0 && metrics.height > 0 {
                 let glyph_x0 = (pen_x + metrics.xmin as f32).round() as i32;
                 let glyph_y0 =
@@ -468,9 +488,15 @@ impl FontEngine {
     pub fn measure_text(&self, text: &str, px_size: f32, use_bold: bool) -> f32 {
         let font = if use_bold { &self.bold } else { &self.regular };
         let mut width = 0.0;
+        let cache = self.glyph_cache.borrow();
         for ch in text.chars() {
-            let (metrics, _) = font.rasterize(ch, px_size);
-            width += metrics.advance_width;
+            let key = (ch, (px_size * 10.0).round() as u32, use_bold);
+            if let Some(g) = cache.get(&key) {
+                width += g.metrics.advance_width;
+            } else {
+                let metrics = font.metrics(ch, px_size);
+                width += metrics.advance_width;
+            }
         }
         width
     }

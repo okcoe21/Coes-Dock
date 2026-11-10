@@ -4,8 +4,11 @@ pub mod scores;
 pub use game_2048::Game2048;
 pub use scores::Scores;
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
+
+pub static LAST_GAME_RENDER_US: AtomicU64 = AtomicU64::new(0);
 
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
@@ -125,6 +128,7 @@ pub struct GameHostCard {
     pub last_update: Option<Instant>,
     pub has_keyboard_focus: bool,
     pub pending_save_scores: bool,
+    pub last_schedule: Schedule,
 }
 
 impl GameHostCard {
@@ -139,6 +143,15 @@ impl GameHostCard {
             last_update: None,
             has_keyboard_focus: false,
             pending_save_scores: false,
+            last_schedule: Schedule::Idle,
+        }
+    }
+
+    pub fn current_schedule(&self) -> Schedule {
+        if self.is_in_picker || self.pin_state.is_paused {
+            Schedule::Idle
+        } else {
+            self.last_schedule
         }
     }
 
@@ -153,20 +166,20 @@ impl GameHostCard {
         };
         self.last_update = Some(now);
 
-        if self.is_in_picker || self.pin_state.is_paused {
-            return Schedule::Idle;
-        }
-
-        if let Some(ref mut game) = self.active_game {
-            let schedule = game.update(dt);
+        let schedule = if self.is_in_picker || self.pin_state.is_paused {
+            Schedule::Idle
+        } else if let Some(ref mut game) = self.active_game {
+            let s = game.update(dt);
             let score = game.score();
             if self.scores.submit(game.name(), score, false) {
                 self.pending_save_scores = true;
             }
-            schedule
+            s
         } else {
             Schedule::Idle
-        }
+        };
+        self.last_schedule = schedule;
+        schedule
     }
 
     pub fn set_pinned(&mut self, pinned: bool) {
@@ -181,6 +194,7 @@ impl GameHostCard {
         self.active_game = None;
         self.is_in_picker = true;
         self.last_update = None;
+        self.last_schedule = Schedule::Idle;
     }
 
     pub fn on_user_unpin(&mut self) {
@@ -191,6 +205,7 @@ impl GameHostCard {
         self.active_game = None;
         self.is_in_picker = true;
         self.last_update = None;
+        self.last_schedule = Schedule::Idle;
     }
 }
 
@@ -231,17 +246,12 @@ impl Card for GameHostCard {
         self.has_keyboard_focus = focused;
     }
 
-    fn tick(&mut self, now: Instant, visible: bool) -> bool {
-        if !visible {
-            return false;
-        }
-        let sched = self.step_game(now);
-        matches!(sched, Schedule::Animating)
+    fn tick(&mut self, _now: Instant, _visible: bool) -> bool {
+        false
     }
 
     fn step_animation(&mut self) -> bool {
-        let sched = self.step_game(Instant::now());
-        matches!(sched, Schedule::Animating)
+        false
     }
 
     fn render(&self, pixmap: &mut PixmapMut, rect: &Rect, ctx: &RenderCtx) {
@@ -419,7 +429,9 @@ impl Card for GameHostCard {
             let board_rect = Rect::from_xywh(left_x, board_y, 246.0, 246.0).unwrap();
 
             if let Some(ref game) = self.active_game {
+                let t_start = Instant::now();
                 game.render(pixmap, &board_rect, Some(f), ctx.palette, c_alpha, ctx.has_keyboard_focus);
+                LAST_GAME_RENDER_US.fetch_add(t_start.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
 
             // 3. Footer: [RESTART] button and controls reminder
@@ -525,6 +537,7 @@ impl Card for GameHostCard {
                 self.is_in_picker = false;
                 self.last_update = None;
                 self.has_keyboard_focus = true;
+                self.last_schedule = Schedule::Animating;
             }
             WidgetAction::GameBack => {
                 self.pin_state = self.pin_state.transition(PinFocusEvent::BackOrEscInGame);
@@ -534,12 +547,14 @@ impl Card for GameHostCard {
                 self.is_in_picker = true;
                 self.last_update = None;
                 self.pending_save_scores = true;
+                self.last_schedule = Schedule::Idle;
             }
             WidgetAction::GameRestart | WidgetAction::GameRetry => {
                 if let Some(ref mut game) = self.active_game {
                     game.restart();
                 }
                 self.pending_save_scores = true;
+                self.last_schedule = Schedule::Animating;
             }
             WidgetAction::GameKeepGoing => {
                 if let Some(ref mut game) = self.active_game {
@@ -564,6 +579,9 @@ impl Card for GameHostCard {
 
         if let Some(ref mut game) = self.active_game {
             let handled = game.on_key(event, modifiers);
+            if handled {
+                self.last_schedule = Schedule::Animating;
+            }
             let score = game.score();
             if self.scores.submit(game.name(), score, false) {
                 self.pending_save_scores = true;
@@ -577,6 +595,10 @@ impl Card for GameHostCard {
     fn release_press(&mut self) {}
 
     fn as_any_mut_game_host(&mut self) -> Option<&mut GameHostCard> {
+        Some(self)
+    }
+
+    fn as_any_game_host(&self) -> Option<&GameHostCard> {
         Some(self)
     }
 }
@@ -648,6 +670,9 @@ impl GameHostCard {
         let board_rect = Rect::from_xywh(rect.left() + 12.0, board_y, 246.0, 246.0).unwrap();
         if let Some(ref mut game) = self.active_game {
             let handled = game.on_pointer(action, pos, &board_rect);
+            if handled {
+                self.last_schedule = Schedule::Animating;
+            }
             let score = game.score();
             if self.scores.submit(game.name(), score, false) {
                 self.pending_save_scores = true;

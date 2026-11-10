@@ -364,6 +364,9 @@ struct CurvedSidebar {
     retract_at: Option<Instant>, // Delay timer before hiding on hover leave
     animating: bool,
     frame_pending: bool,
+    frame_pending_since: Option<Instant>,
+    last_frame_rendered: Instant,
+    physics_accumulator: Duration,
     needs_redraw: bool,
     last_frame_instant: Instant,
 
@@ -420,6 +423,261 @@ struct CurvedSidebar {
     last_notif_redraw: Instant,
     notif_burst_count: u32,
     notif_burst_reset: Instant,
+    profiler: LoopProfiler,
+}
+
+pub struct LoopProfiler {
+    pub enabled: bool,
+    pub window_start: Instant,
+    pub iterations: u64,
+    pub frames: u64,
+    pub timeout_sum: u64,
+    pub timeout_min: i32,
+    pub timeout_max: i32,
+    pub timeout_count: u64,
+    pub wake_timeout: u64,
+    pub wake_wayland: u64,
+    pub wake_notifier: u64,
+    pub time_clear_us: u64,
+    pub time_dock_us: u64,
+    pub time_drawer_us: u64,
+    pub time_game_us: u64,
+    pub time_buf_create_us: u64,
+    pub time_commit_us: u64,
+    pub time_poll_blocked_us: u64,
+    pub buffer_addrs: HashSet<usize>,
+}
+
+impl LoopProfiler {
+    pub fn new() -> Self {
+        let enabled = std::env::var_os("CURVED_SIDEBAR_PROFILE").is_some();
+        Self {
+            enabled,
+            window_start: Instant::now(),
+            iterations: 0,
+            frames: 0,
+            timeout_sum: 0,
+            timeout_min: i32::MAX,
+            timeout_max: i32::MIN,
+            timeout_count: 0,
+            wake_timeout: 0,
+            wake_wayland: 0,
+            wake_notifier: 0,
+            time_clear_us: 0,
+            time_dock_us: 0,
+            time_drawer_us: 0,
+            time_game_us: 0,
+            time_buf_create_us: 0,
+            time_commit_us: 0,
+            time_poll_blocked_us: 0,
+            buffer_addrs: HashSet::new(),
+        }
+    }
+
+    pub fn record_timeout(&mut self, timeout: i32) {
+        if !self.enabled {
+            return;
+        }
+        self.timeout_sum += timeout.max(0) as u64;
+        self.timeout_min = self.timeout_min.min(timeout);
+        self.timeout_max = self.timeout_max.max(timeout);
+        self.timeout_count += 1;
+    }
+
+    pub fn maybe_report(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let elapsed = self.window_start.elapsed();
+        if elapsed < Duration::from_secs(1) {
+            return;
+        }
+        let secs = elapsed.as_secs_f64();
+        let iters_per_sec = self.iterations as f64 / secs;
+        let frames_per_sec = self.frames as f64 / secs;
+        let avg_timeout = if self.timeout_count > 0 {
+            self.timeout_sum as f64 / self.timeout_count as f64
+        } else {
+            0.0
+        };
+        let f_count = self.frames.max(1) as f64;
+        eprintln!(
+            "[PROFILE] sec={:.2}: iters={:.1}/s, frames={:.1}/s, timeout_avg={:.1}ms (min={}, max={}), wakeups: timeout={}, wayland={}, notifier={}",
+            secs,
+            iters_per_sec,
+            frames_per_sec,
+            avg_timeout,
+            if self.timeout_min == i32::MAX { 0 } else { self.timeout_min },
+            if self.timeout_max == i32::MIN { 0 } else { self.timeout_max },
+            self.wake_timeout,
+            self.wake_wayland,
+            self.wake_notifier
+        );
+        eprintln!(
+            "[PROFILE] distinct_buffers_seen={} (recycling: {})",
+            self.buffer_addrs.len(),
+            self.buffer_addrs.len() <= 4
+        );
+        eprintln!(
+            "[PROFILE] Stages (avg per frame):\n  buf_create: {:.1} us\n  clear(fill 0): {:.1} us\n  dock_draw: {:.1} us\n  drawer_draw: {:.1} us (of which game_render: {:.1} us)\n  commit: {:.1} us\n  poll_blocked: {:.1} ms/sec",
+            self.time_buf_create_us as f64 / f_count,
+            self.time_clear_us as f64 / f_count,
+            self.time_dock_us as f64 / f_count,
+            self.time_drawer_us as f64 / f_count,
+            self.time_game_us as f64 / f_count,
+            self.time_commit_us as f64 / f_count,
+            (self.time_poll_blocked_us as f64 / 1000.0) / secs,
+        );
+
+        self.window_start = Instant::now();
+        self.iterations = 0;
+        self.frames = 0;
+        self.timeout_sum = 0;
+        self.timeout_min = i32::MAX;
+        self.timeout_max = i32::MIN;
+        self.timeout_count = 0;
+        self.wake_timeout = 0;
+        self.wake_wayland = 0;
+        self.wake_notifier = 0;
+        self.time_clear_us = 0;
+        self.time_dock_us = 0;
+        self.time_drawer_us = 0;
+        self.time_game_us = 0;
+        self.time_buf_create_us = 0;
+        self.time_commit_us = 0;
+        self.time_poll_blocked_us = 0;
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PacingState {
+    pub frame_pending: bool,
+    pub frame_pending_since: Option<Instant>,
+    pub last_frame_rendered: Instant,
+    pub ui_animating: bool,
+    pub game_schedule: games::Schedule,
+    pub frame_cap: u32,
+    pub needs_redraw: bool,
+    pub idle_timeout: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NextAction {
+    pub render_now: bool,
+    pub poll_timeout: Duration,
+    pub drop_lost_frame: bool,
+}
+
+pub fn frame_interval_from_cap(cap: u32) -> Duration {
+    let capped = cap.clamp(30, 60);
+    let snapped = if capped < 45 { 30 } else { 60 };
+    Duration::from_nanos((1_000_000_000.0 / snapped as f64).round() as u64)
+}
+
+pub fn check_frame_callback_timeout(
+    frame_pending: bool,
+    frame_pending_since: Option<Instant>,
+    now: Instant,
+    timeout: Duration,
+) -> bool {
+    if !frame_pending {
+        return false;
+    }
+    match frame_pending_since {
+        Some(since) => now.saturating_duration_since(since) >= timeout,
+        None => true,
+    }
+}
+
+pub fn next_action(mut state: PacingState, now: Instant) -> NextAction {
+    let mut drop_lost_frame = false;
+    if check_frame_callback_timeout(
+        state.frame_pending,
+        state.frame_pending_since,
+        now,
+        Duration::from_millis(100),
+    ) {
+        state.frame_pending = false;
+        drop_lost_frame = true;
+    }
+
+    let is_game_animating = matches!(state.game_schedule, games::Schedule::Animating);
+    let is_animating = state.ui_animating || is_game_animating;
+
+    let target_interval = if state.ui_animating {
+        Duration::from_millis(16) // 60 FPS fixed spring cadence
+    } else if is_game_animating {
+        frame_interval_from_cap(state.frame_cap)
+    } else {
+        Duration::ZERO
+    };
+
+    let elapsed = now.saturating_duration_since(state.last_frame_rendered);
+
+    if is_animating {
+        if state.frame_pending {
+            // Waiting for compositor to present previous buffer.
+            // Compositor presentation will wake poll via Wayland socket POLLIN.
+            // Timeout guards against a lost frame callback (100ms deadline).
+            let lost_rem = match state.frame_pending_since {
+                Some(since) => Duration::from_millis(100).saturating_sub(now.saturating_duration_since(since)),
+                None => Duration::from_millis(100),
+            };
+            return NextAction {
+                render_now: false,
+                poll_timeout: lost_rem.max(Duration::from_millis(1)),
+                drop_lost_frame,
+            };
+        }
+
+        if elapsed >= target_interval {
+            return NextAction {
+                render_now: true,
+                poll_timeout: Duration::ZERO,
+                drop_lost_frame,
+            };
+        } else {
+            let rem = target_interval - elapsed;
+            return NextAction {
+                render_now: false,
+                poll_timeout: rem,
+                drop_lost_frame,
+            };
+        }
+    }
+
+    // Not animating: only render if needs_redraw is set and compositor is ready
+    if state.needs_redraw {
+        if state.frame_pending {
+            let lost_rem = match state.frame_pending_since {
+                Some(since) => Duration::from_millis(100).saturating_sub(now.saturating_duration_since(since)),
+                None => Duration::from_millis(100),
+            };
+            return NextAction {
+                render_now: false,
+                poll_timeout: lost_rem.max(Duration::from_millis(1)),
+                drop_lost_frame,
+            };
+        } else {
+            return NextAction {
+                render_now: true,
+                poll_timeout: Duration::ZERO,
+                drop_lost_frame,
+            };
+        }
+    }
+
+    // Idle: no render
+    let timeout = match state.game_schedule {
+        games::Schedule::WakeAfter(dur) => dur.min(state.idle_timeout),
+        _ => state.idle_timeout,
+    };
+
+    NextAction {
+        render_now: false,
+        poll_timeout: timeout,
+        drop_lost_frame,
+    }
 }
 
 const TAB_WIDTH: f32 = 52.0;
@@ -652,6 +910,55 @@ fn draw_fallback_icon(
 }
 
 impl CurvedSidebar {
+    pub fn compute_idle_timeout(&self, now: Instant) -> Duration {
+        let mut min_t = Duration::from_millis(2000);
+
+        if let Some(deadline) = self.retract_at {
+            min_t = min_t.min(deadline.saturating_duration_since(now));
+        }
+        if let Some(deadline) = self.widgets_retract_at {
+            min_t = min_t.min(deadline.saturating_duration_since(now));
+        }
+
+        if self.widgets.progress >= 0.05 {
+            match self.widgets.active_page {
+                Page::Controls => {
+                    // Exact second boundary scheduling for clock card
+                    let now_sys = std::time::SystemTime::now();
+                    let subsecond_millis = now_sys
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.subsec_millis())
+                        .unwrap_or(0);
+                    let millis_to_next_sec = (1000 - subsecond_millis).max(1);
+                    min_t = min_t.min(Duration::from_millis(millis_to_next_sec as u64));
+                }
+                Page::Stats => {
+                    if let Some(next_sample) = self.next_stats_sample {
+                        min_t = min_t.min(next_sample.saturating_duration_since(now));
+                    }
+                }
+                Page::Fun => {
+                    let sched = self.widgets.game_schedule();
+                    if let games::Schedule::WakeAfter(dur) = sched {
+                        min_t = min_t.min(dur);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if self.keyboard_focused {
+            if let Some(repeat_at) = self.next_repeat_at {
+                min_t = min_t.min(repeat_at.saturating_duration_since(now));
+            }
+            if self.widgets.is_input_focused() {
+                min_t = min_t.min(Duration::from_millis(self.widgets.time_until_caret_blink_ms() as u64));
+            }
+        }
+
+        min_t
+    }
+
     pub fn clear_repeat(&mut self) {
         self.repeating_key = None;
         self.next_repeat_at = None;
@@ -1529,15 +1836,14 @@ impl CurvedSidebar {
         !self.key_press_states.is_empty()
     }
 
-    pub fn request_animation_step(&mut self, qh: &QueueHandle<Self>) {
+    pub fn request_animation_step(&mut self, _qh: &QueueHandle<Self>) {
         if !self.animating {
             self.animating = true;
+            if self.physics_accumulator < Duration::from_millis(16) {
+                self.physics_accumulator = Duration::from_millis(16);
+            }
         }
-        if !self.frame_pending {
-            self.step_animation(qh);
-        } else {
-            self.needs_redraw = true;
-        }
+        self.needs_redraw = true;
     }
 
     fn activate_window_for_item(&mut self, item_id: &str, target_wid: &str) {
@@ -1984,9 +2290,7 @@ impl CurvedSidebar {
         false
     }
 
-    pub fn step_animation(&mut self, qh: &QueueHandle<Self>) {
-        self.last_frame_instant = Instant::now();
-
+    pub fn step_ui_springs(&mut self) -> bool {
         // 1. Reveal slide animation with spring overshoot bounce (~750ms)
         let reveal_animating = {
             let diff = self.target_progress - self.revealed_progress;
@@ -2063,18 +2367,45 @@ impl CurvedSidebar {
         // 8. Widgets drawer slide animation
         let widgets_animating = self.widgets.step_animation();
 
-        self.animating = reveal_animating
+        self.update_hover();
+        self.update_input_region();
+
+        reveal_animating
             || hover_animating
             || height_animating
             || fade_animating
             || div2_animating
             || key_animating
             || active_animating
-            || widgets_animating;
+            || widgets_animating
+    }
 
-        self.update_hover();
-        self.update_input_region();
-        self.draw(qh);
+    pub fn advance_physics_accumulator(&mut self, now: Instant) {
+        if !self.animating {
+            self.physics_accumulator = Duration::ZERO;
+            self.last_frame_instant = now;
+            return;
+        }
+
+        let elapsed = now.saturating_duration_since(self.last_frame_instant).min(Duration::from_millis(100));
+        self.last_frame_instant = now;
+        self.physics_accumulator += elapsed;
+
+        const DT: Duration = Duration::from_millis(16);
+        let mut steps = 0;
+        while self.physics_accumulator >= DT && steps < 4 {
+            self.physics_accumulator -= DT;
+            let still_animating = self.step_ui_springs();
+            steps += 1;
+            if !still_animating {
+                self.animating = false;
+                self.physics_accumulator = Duration::ZERO;
+                break;
+            }
+        }
+        if self.physics_accumulator >= DT {
+            self.physics_accumulator = Duration::ZERO;
+        }
     }
 
     pub fn draw(&mut self, qh: &QueueHandle<Self>) {
@@ -2091,7 +2422,6 @@ impl CurvedSidebar {
             self.needs_redraw = true;
             return;
         }
-        self.needs_redraw = false;
 
         let render_start = Instant::now();
 
@@ -2148,6 +2478,7 @@ impl CurvedSidebar {
             None
         };
 
+        let t_buf_start = Instant::now();
         let stride = width as i32 * 4;
         let (buffer, canvas) = match self
             .pool
@@ -2159,9 +2490,16 @@ impl CurvedSidebar {
                 return;
             }
         };
+        let t_buf = t_buf_start.elapsed();
 
+        let t_clear_start = Instant::now();
         canvas.fill(0);
+        let t_clear = t_clear_start.elapsed();
+
+        let canvas_ptr = canvas.as_ptr() as usize;
         let mut pixmap = PixmapMut::from_bytes(canvas, width, height).expect("pixmap buffer");
+
+        let t_dock_start = Instant::now();
 
         let build_silhouette = |ox: f32, oy: f32| -> Option<tiny_skia::Path> {
             let mut pb = PathBuilder::new();
@@ -2558,8 +2896,10 @@ impl CurvedSidebar {
                 Self::draw_app_icon(&mut pixmap, &icon, cached, cx, cy, icon_highlighted, effective_alpha, press_scale);
             }
         }
+        let t_dock = t_dock_start.elapsed();
 
         // 4. Render Widgets Drawer if active
+        let t_drawer_start = Instant::now();
         if self.widgets.progress > 0.005 || self.widgets.target_progress > 0.0 {
             self.widgets.has_keyboard_focus = self.keyboard_focused;
             let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
@@ -2573,21 +2913,35 @@ impl CurvedSidebar {
                 item_alpha,
             );
         }
+        let t_drawer = t_drawer_start.elapsed();
 
+        let t_commit_start = Instant::now();
         let layer = self.layer.as_ref().unwrap();
 
         // Damage surface
         layer.wl_surface().damage_buffer(0, 0, width as i32, height as i32);
 
-        if self.animating || self.needs_redraw {
-            layer.wl_surface().frame(qh, FrameCallbackData(layer.wl_surface().clone()));
-            self.frame_pending = true;
-        } else {
-            self.frame_pending = false;
-        }
+        layer.wl_surface().frame(qh, FrameCallbackData(layer.wl_surface().clone()));
+        self.frame_pending = true;
+        self.frame_pending_since = Some(Instant::now());
 
         buffer.attach_to(layer.wl_surface()).expect("buffer attach");
         layer.commit();
+        self.needs_redraw = false;
+        self.last_frame_rendered = Instant::now();
+        let t_commit = t_commit_start.elapsed();
+
+        if self.profiler.enabled {
+            self.profiler.frames += 1;
+            self.profiler.time_buf_create_us += t_buf.as_micros() as u64;
+            self.profiler.time_clear_us += t_clear.as_micros() as u64;
+            self.profiler.time_dock_us += t_dock.as_micros() as u64;
+            self.profiler.time_drawer_us += t_drawer.as_micros() as u64;
+            self.profiler.time_commit_us += t_commit.as_micros() as u64;
+            let g_us = crate::games::LAST_GAME_RENDER_US.swap(0, std::sync::atomic::Ordering::Relaxed);
+            self.profiler.time_game_us += g_us;
+            self.profiler.buffer_addrs.insert(canvas_ptr);
+        }
 
         if self.widgets.game_schedule() == crate::games::Schedule::Animating {
             let elapsed_ms = render_start.elapsed().as_secs_f64() * 1000.0;
@@ -2810,14 +3164,9 @@ impl CurvedSidebar {
 impl CompositorHandler for CurvedSidebar {
     fn scale_factor_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: i32) {}
     fn transform_changed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: wl_output::Transform) {}
-    fn frame(&mut self, _: &Connection, qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
+    fn frame(&mut self, _: &Connection, _qh: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: u32) {
         self.frame_pending = false;
-        if self.animating {
-            self.step_animation(qh);
-        } else if self.needs_redraw {
-            self.needs_redraw = false;
-            self.draw(qh);
-        }
+        self.frame_pending_since = None;
     }
     fn surface_enter(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
     fn surface_leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_surface::WlSurface, _: &wl_output::WlOutput) {}
@@ -3170,11 +3519,7 @@ impl PointerHandler for CurvedSidebar {
                         if need_anim {
                             self.request_animation_step(qh);
                         } else if win_changed && !self.animating {
-                            if !self.frame_pending {
-                                self.draw(qh);
-                            } else {
-                                self.needs_redraw = true;
-                            }
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -3350,11 +3695,7 @@ impl PointerHandler for CurvedSidebar {
                         if !self.key_press_states.is_empty() || !self.widgets.button_press_states.is_empty() {
                             self.request_animation_step(qh);
                         } else if !self.animating {
-                            if !self.frame_pending {
-                                self.draw(qh);
-                            } else {
-                                self.needs_redraw = true;
-                            }
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -3518,6 +3859,9 @@ fn main() {
         retract_at: None,
         animating: false,
         frame_pending: false,
+        frame_pending_since: None,
+        last_frame_rendered: Instant::now(),
+        physics_accumulator: Duration::ZERO,
         needs_redraw: false,
         last_frame_instant: Instant::now(),
         current_tab_height: initial_tab_height,
@@ -3554,6 +3898,7 @@ fn main() {
         last_notif_redraw: Instant::now(),
         notif_burst_count: 0,
         notif_burst_reset: Instant::now(),
+        profiler: LoopProfiler::new(),
     };
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
@@ -3595,14 +3940,21 @@ fn main() {
         let wp_changed = sidebar.check_wallpaper();
         let output_changed = sidebar.check_display_config(&qh);
 
+        if win_changed || wp_changed || retract_changed || output_changed {
+            sidebar.needs_redraw = true;
+        }
+
+        let now = Instant::now();
+
         if sidebar.widgets.progress >= 0.01 && !sidebar.animating {
-            let now = Instant::now();
             if sidebar.widgets.tick(now, true) {
                 sidebar.needs_redraw = true;
             }
 
-            // Periodic redraw for system stats and media player
-            if sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000 {
+            // Periodic redraw only for active Controls or Stats page
+            if (sidebar.widgets.active_page == Page::Controls || sidebar.widgets.active_page == Page::Stats)
+                && sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000
+            {
                 sidebar.widgets.last_periodic_draw = now;
                 sidebar.needs_redraw = true;
             }
@@ -3611,77 +3963,46 @@ fn main() {
         // Dispatch any newly requested service jobs
         sidebar.dispatch_service_tasks();
 
-        if sidebar.animating {
-            if !sidebar.frame_pending {
-                sidebar.step_animation(&qh);
+        // 1. Advance UI spring physics using fixed 16ms accumulator
+        sidebar.advance_physics_accumulator(now);
+
+        // 2. Query game schedule
+        let game_sched = sidebar.widgets.game_schedule();
+
+        // 3. Compute demand-driven idle timeout and next pacing action
+        let idle_timeout = sidebar.compute_idle_timeout(now);
+        let pacing_state = PacingState {
+            frame_pending: sidebar.frame_pending,
+            frame_pending_since: sidebar.frame_pending_since,
+            last_frame_rendered: sidebar.last_frame_rendered,
+            ui_animating: sidebar.animating,
+            game_schedule: game_sched,
+            frame_cap: sidebar.widgets.config.games.frame_cap,
+            needs_redraw: sidebar.needs_redraw,
+            idle_timeout,
+        };
+
+        let action = next_action(pacing_state, now);
+        if action.drop_lost_frame {
+            sidebar.frame_pending = false;
+            sidebar.frame_pending_since = None;
+        }
+
+        if action.render_now {
+            if matches!(game_sched, games::Schedule::Animating) {
+                sidebar.widgets.step_game(now);
             }
-        } else if !sidebar.frame_pending && (win_changed || wp_changed || retract_changed || output_changed || sidebar.needs_redraw) {
-            sidebar.needs_redraw = false;
             sidebar.draw(&qh);
         }
 
         let _ = conn.flush();
 
-        let frame_cap = sidebar.widgets.config.games.frame_cap;
-        let frame_ms = if frame_cap == 30 { 33 } else { 16 };
-        let timeout = if sidebar.animating {
-            frame_ms
-        } else {
-            let mut min_t = 250;
-            let now = Instant::now();
-            if sidebar.widgets.active_page == Page::Fun && sidebar.widgets.progress > 0.05 {
-                let sched = sidebar.widgets.game_schedule();
-                if let games::Schedule::WakeAfter(dur) = sched {
-                    min_t = min_t.min(dur.as_millis().clamp(1, 250) as i32);
-                }
-            }
-            if let Some(deadline) = sidebar.retract_at {
-                if now >= deadline {
-                    min_t = 0;
-                } else {
-                    let remaining = deadline.duration_since(now).as_millis() as i32;
-                    min_t = min_t.min(remaining.clamp(1, 250));
-                }
-            }
-            if let Some(deadline) = sidebar.widgets_retract_at {
-                if now >= deadline {
-                    min_t = 0;
-                } else {
-                    let remaining = deadline.duration_since(now).as_millis() as i32;
-                    min_t = min_t.min(remaining.clamp(1, 250));
-                }
-            }
-            if sidebar.widgets.progress > 0.05 {
-                // Poll at 100ms when widgets drawer is open so seconds tick accurately without delay
-                min_t = min_t.min(100);
-            }
-            if sidebar.widgets.progress >= 0.01 && sidebar.widgets.active_page == Page::Stats {
-                if let Some(next_sample) = sidebar.next_stats_sample {
-                    if now >= next_sample {
-                        min_t = 0;
-                    } else {
-                        let remaining = next_sample.duration_since(now).as_millis() as i32;
-                        min_t = min_t.min(remaining.clamp(1, 250));
-                    }
-                }
-            }
-            if sidebar.keyboard_focused {
-                if let Some(repeat_at) = sidebar.next_repeat_at {
-                    if now >= repeat_at {
-                        min_t = 0;
-                    } else {
-                        let rem = repeat_at.duration_since(now).as_millis() as i32;
-                        min_t = min_t.min(rem.clamp(1, 250));
-                    }
-                }
-                if sidebar.widgets.is_input_focused() {
-                    min_t = min_t.min(sidebar.widgets.time_until_caret_blink_ms());
-                }
-            }
-            min_t
-        };
+        let timeout = action.poll_timeout.as_millis().min(i32::MAX as u128) as i32;
 
         let notifier_fd = sidebar.services.notifier_fd();
+        sidebar.profiler.iterations += 1;
+        sidebar.profiler.record_timeout(timeout);
+
         if let Some(guard) = conn.prepare_read() {
             let mut pfds = [
                 libc::pollfd {
@@ -3695,7 +4016,21 @@ fn main() {
                     revents: 0,
                 },
             ];
+            let t_poll_start = Instant::now();
             let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
+            if sidebar.profiler.enabled {
+                sidebar.profiler.time_poll_blocked_us += t_poll_start.elapsed().as_micros() as u64;
+                if ret == 0 {
+                    sidebar.profiler.wake_timeout += 1;
+                } else if ret > 0 {
+                    if pfds[0].revents & libc::POLLIN != 0 {
+                        sidebar.profiler.wake_wayland += 1;
+                    }
+                    if pfds[1].revents & libc::POLLIN != 0 {
+                        sidebar.profiler.wake_notifier += 1;
+                    }
+                }
+            }
             if ret > 0 {
                 if pfds[0].revents & libc::POLLIN != 0 {
                     let _ = guard.read();
@@ -3709,6 +4044,8 @@ fn main() {
             sidebar.drain_service_responses();
             std::thread::sleep(Duration::from_millis(1));
         }
+
+        sidebar.profiler.maybe_report();
     }
 
     println!("[SIDEBAR] Exited cleanly.");
@@ -3923,5 +4260,119 @@ mod tests {
             utf8: None,
         };
         assert!(!is_repeatable(&tab_event, &no_mods));
+    }
+
+    #[test]
+    fn test_next_action_idle_game_never_keeps_loop_awake() {
+        let now = Instant::now();
+        let state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: now - Duration::from_secs(1),
+            ui_animating: false,
+            game_schedule: games::Schedule::Idle,
+            frame_cap: 30,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+        let action = next_action(state, now);
+        assert!(!action.render_now);
+        assert_eq!(action.poll_timeout, Duration::from_millis(2000));
+        assert!(!action.drop_lost_frame);
+    }
+
+    #[test]
+    fn test_next_action_cap_30_one_render_per_33ms() {
+        let t0 = Instant::now();
+        let state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0,
+            ui_animating: false,
+            game_schedule: games::Schedule::Animating,
+            frame_cap: 30,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+
+        // At 10ms: too early to render
+        let action_10ms = next_action(state.clone(), t0 + Duration::from_millis(10));
+        assert!(!action_10ms.render_now);
+        assert!(action_10ms.poll_timeout <= Duration::from_millis(24));
+
+        // At 34ms: ready to render
+        let action_34ms = next_action(state.clone(), t0 + Duration::from_millis(34));
+        assert!(action_34ms.render_now);
+        assert_eq!(action_34ms.poll_timeout, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_next_action_lost_frame_dropped_after_100ms() {
+        let t0 = Instant::now();
+        let state = PacingState {
+            frame_pending: true,
+            frame_pending_since: Some(t0),
+            last_frame_rendered: t0,
+            ui_animating: false,
+            game_schedule: games::Schedule::Animating,
+            frame_cap: 30,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+
+        // At 50ms: still waiting for frame callback
+        let action_50ms = next_action(state.clone(), t0 + Duration::from_millis(50));
+        assert!(!action_50ms.render_now);
+        assert!(!action_50ms.drop_lost_frame);
+
+        // At 105ms: dropped lost frame and allowed to render
+        let action_105ms = next_action(state, t0 + Duration::from_millis(105));
+        assert!(action_105ms.drop_lost_frame);
+        assert!(action_105ms.render_now);
+    }
+
+    #[test]
+    fn test_next_action_no_render_when_nothing_changed() {
+        let now = Instant::now();
+        let state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: now - Duration::from_millis(500),
+            ui_animating: false,
+            game_schedule: games::Schedule::Idle,
+            frame_cap: 60,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(1500),
+        };
+        let action = next_action(state, now);
+        assert!(!action.render_now);
+        assert_eq!(action.poll_timeout, Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn test_next_action_at_most_one_render_per_iteration() {
+        let t0 = Instant::now();
+        let mut state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0 - Duration::from_millis(100),
+            ui_animating: true,
+            game_schedule: games::Schedule::Idle,
+            frame_cap: 60,
+            needs_redraw: true,
+            idle_timeout: Duration::from_millis(2000),
+        };
+
+        let action = next_action(state.clone(), t0);
+        assert!(action.render_now);
+
+        // After rendering, frame_pending is set and last_frame_rendered updated
+        state.frame_pending = true;
+        state.frame_pending_since = Some(t0);
+        state.last_frame_rendered = t0;
+        state.needs_redraw = false;
+
+        let second_call = next_action(state, t0);
+        assert!(!second_call.render_now);
     }
 }

@@ -216,4 +216,7 @@ pub trait Card: Send {
     fn as_any_mut_game_host(&mut self) -> Option<&mut crate::games::GameHostCard> {
         None
     }
+    fn as_any_game_host(&self) -> Option<&crate::games::GameHostCard> {
+        None
+    }
 }
