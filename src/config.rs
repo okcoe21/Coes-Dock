@@ -156,6 +156,31 @@ impl Default for NotifConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WeatherConfig {
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub units: String,
+}
+
+impl Default for WeatherConfig {
+    fn default() -> Self {
+        Self {
+            latitude: None,
+            longitude: None,
+            units: "metric".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CalendarConfig {
+    pub ics_path: Option<String>,
+    pub source: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -165,6 +190,8 @@ pub struct Config {
     pub thresholds: ThresholdsConfig,
     pub stats: StatsConfig,
     pub notif: NotifConfig,
+    pub weather: WeatherConfig,
+    pub calendar: CalendarConfig,
 }
 
 impl Config {
@@ -235,6 +262,24 @@ impl Config {
             })
             .unwrap_or_default();
 
+        let weather: WeatherConfig = value
+            .get("weather")
+            .and_then(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| eprintln!("[CONFIG] Type error in 'weather' section: {e}; using defaults"))
+                    .ok()
+            })
+            .unwrap_or_default();
+
+        let calendar: CalendarConfig = value
+            .get("calendar")
+            .and_then(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| eprintln!("[CONFIG] Type error in 'calendar' section: {e}; using defaults"))
+                    .ok()
+            })
+            .unwrap_or_default();
+
         let mut config = Config {
             ui,
             quick,
@@ -242,6 +287,8 @@ impl Config {
             thresholds,
             stats,
             notif,
+            weather,
+            calendar,
         };
         config.validate_and_clamp();
         config
@@ -250,6 +297,16 @@ impl Config {
     pub fn validate_and_clamp(&mut self) {
         self.stats.interval_ms = self.stats.interval_ms.clamp(250, 10000);
         self.notif.max_history = self.notif.max_history.clamp(0, 100);
+
+        if self.weather.units != "imperial" {
+            self.weather.units = "metric".to_string();
+        }
+        if let Some(lat) = self.weather.latitude {
+            self.weather.latitude = Some(lat.clamp(-90.0, 90.0));
+        }
+        if let Some(lon) = self.weather.longitude {
+            self.weather.longitude = Some(lon.clamp(-180.0, 180.0));
+        }
 
         self.thresholds.cpu.elevated = self.thresholds.cpu.elevated.clamp(0.0, 100.0);
         self.thresholds.cpu.high = self

@@ -1055,3 +1055,114 @@ pub fn render_scrollbar(
         pixmap.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
     }
 }
+
+pub fn draw_sun_icon(
+    pixmap: &mut PixmapMut,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    alpha: f32,
+    mask: Option<&Mask>,
+) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(245, 195, 45, (240.0 * alpha) as u8);
+
+    // Center disc
+    if let Some(disc) = build_rounded_rect(cx - r, cy - r, r * 2.0, r * 2.0, r) {
+        pixmap.fill_path(&disc, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+
+    // 8 rays
+    let mut stroke = Stroke::default();
+    stroke.width = 1.6;
+    let r_in = r + 2.0;
+    let r_out = r + 5.0;
+
+    for i in 0..8 {
+        let angle = i as f32 * std::f32::consts::PI / 4.0;
+        let cos_a = angle.cos();
+        let sin_a = angle.sin();
+
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + r_in * cos_a, cy + r_in * sin_a);
+        pb.line_to(cx + r_out * cos_a, cy + r_out * sin_a);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+        }
+    }
+}
+
+pub fn draw_cloud_icon(
+    pixmap: &mut PixmapMut,
+    cx: f32,
+    cy: f32,
+    alpha: f32,
+    mask: Option<&Mask>,
+) {
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(210, 225, 240, (235.0 * alpha) as u8);
+
+    // Flat bottom pill
+    if let Some(pill) = build_rounded_rect(cx - 10.0, cy + 1.0, 20.0, 7.5, 3.75) {
+        pixmap.fill_path(&pill, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+    // Main puff
+    if let Some(puff1) = build_rounded_rect(cx - 3.0, cy - 6.0, 11.0, 11.0, 5.5) {
+        pixmap.fill_path(&puff1, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+    // Left puff
+    if let Some(puff2) = build_rounded_rect(cx - 8.5, cy - 2.5, 8.5, 8.5, 4.25) {
+        pixmap.fill_path(&puff2, &paint, FillRule::Winding, Transform::identity(), mask);
+    }
+}
+
+pub fn draw_rain_icon(
+    pixmap: &mut PixmapMut,
+    cx: f32,
+    cy: f32,
+    alpha: f32,
+    mask: Option<&Mask>,
+) {
+    // Cloud shifted up
+    draw_cloud_icon(pixmap, cx, cy - 3.0, alpha, mask);
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(85, 160, 255, (230.0 * alpha) as u8);
+    let mut stroke = Stroke::default();
+    stroke.width = 1.4;
+
+    for &dx in &[-5.0, 0.0, 5.0] {
+        let mut pb = PathBuilder::new();
+        pb.move_to(cx + dx - 1.0, cy + 6.0);
+        pb.line_to(cx + dx + 1.0, cy + 11.5);
+        if let Some(path) = pb.finish() {
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), mask);
+        }
+    }
+}
+
+pub fn draw_snow_icon(
+    pixmap: &mut PixmapMut,
+    cx: f32,
+    cy: f32,
+    alpha: f32,
+    mask: Option<&Mask>,
+) {
+    // Cloud shifted up
+    draw_cloud_icon(pixmap, cx, cy - 3.0, alpha, mask);
+
+    let mut paint = Paint::default();
+    paint.anti_alias = true;
+    paint.set_color_rgba8(235, 245, 255, (240.0 * alpha) as u8);
+
+    for &dx in &[-5.0, 0.0, 5.0] {
+        let x = cx + dx;
+        let y = cy + 8.5;
+        if let Some(dot) = build_rounded_rect(x - 1.2, y - 1.2, 2.4, 2.4, 1.2) {
+            pixmap.fill_path(&dot, &paint, FillRule::Winding, Transform::identity(), mask);
+        }
+    }
+}

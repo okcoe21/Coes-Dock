@@ -839,6 +839,29 @@ impl CurvedSidebar {
             self.widgets.set_mic_level(0.0);
         }
 
+        // 8.4 Tools: Weather & Next Event
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Tools) {
+            for card in cards_list {
+                if let Some(w) = card.as_any_mut_weather() {
+                    if w.needs_fetch {
+                        w.needs_fetch = false;
+                        if let (Some(lat), Some(lon)) = (w.latitude, w.longitude) {
+                            w.in_flight = true;
+                            self.services.fetch_weather(lat, lon, w.units.clone(), false);
+                        }
+                    }
+                } else if let Some(ev) = card.as_any_mut_next_event() {
+                    if ev.needs_fetch {
+                        ev.needs_fetch = false;
+                        if ev.is_configured() {
+                            ev.in_flight = true;
+                            self.services.fetch_next_event(ev.ics_path.clone(), ev.source.clone());
+                        }
+                    }
+                }
+            }
+        }
+
         // 9. State saving (debounced 500ms)
         if self.widgets.state_dirty {
             if let Some(save_at) = self.widgets.state_save_at {
@@ -1067,6 +1090,38 @@ impl CurvedSidebar {
                         if let Ok(info) = boxed.downcast::<crate::sampler::WifiInfo>() {
                             self.widgets.update_wifi_info(*info);
                             self.needs_redraw = true;
+                        }
+                    }
+                }
+                "weather_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(res) = boxed.downcast::<Result<services::WeatherData, String>>() {
+                            if let Ok(data) = *res {
+                                self.widgets.update_weather(data);
+                                self.needs_redraw = true;
+                            }
+                        }
+                    }
+                    if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Tools) {
+                        for card in cards_list {
+                            if let Some(w) = card.as_any_mut_weather() {
+                                w.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "next_event_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(opt) = boxed.downcast::<Option<services::NextEventData>>() {
+                            self.widgets.update_next_event(*opt);
+                            self.needs_redraw = true;
+                        }
+                    }
+                    if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Tools) {
+                        for card in cards_list {
+                            if let Some(ev) = card.as_any_mut_next_event() {
+                                ev.in_flight = false;
+                            }
                         }
                     }
                 }

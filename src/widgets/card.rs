@@ -186,4 +186,10 @@ pub trait Card: Send {
     fn as_any_mut_network(&mut self) -> Option<&mut super::cards::network::NetworkStatsCard> {
         None
     }
+    fn as_any_mut_weather(&mut self) -> Option<&mut super::cards::weather::WeatherCard> {
+        None
+    }
+    fn as_any_mut_next_event(&mut self) -> Option<&mut super::cards::next_event::NextEventCard> {
+        None
+    }
 }

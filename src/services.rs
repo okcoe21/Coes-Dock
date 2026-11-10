@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::RawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -74,6 +74,32 @@ pub struct AudioSinkData {
     pub id: u32,
     pub name: String,
     pub is_default: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum WeatherCondition {
+    Sun,
+    Cloud,
+    Rain,
+    Snow,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct WeatherData {
+    pub temperature: f32,
+    pub condition: WeatherCondition,
+    pub temp_max: f32,
+    pub temp_min: f32,
+    pub unit: String,
+    pub fetched_at_secs: u64,
+    pub is_stale_offline: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct NextEventData {
+    pub title: String,
+    pub relative_time: String,
+    pub start_timestamp: i64,
 }
 
 pub struct ServiceResponse {
@@ -720,6 +746,20 @@ impl Services {
             Box::new(info)
         });
     }
+
+    pub fn fetch_weather(&self, lat: f64, lon: f64, units: String, force_refresh: bool) {
+        self.spawn("weather_fetch", move || {
+            let res = get_weather_data(lat, lon, &units, force_refresh);
+            Box::new(res)
+        });
+    }
+
+    pub fn fetch_next_event(&self, ics_path: Option<String>, source: Option<String>) {
+        self.spawn("next_event_fetch", move || {
+            let res = get_next_event_data(ics_path.as_deref(), source.as_deref());
+            Box::new(res)
+        });
+    }
 }
 
 impl Drop for Services {
@@ -1336,6 +1376,260 @@ pub fn set_audio_sink(id: u32) {
     let _ = execute_command_timeout("wpctl", &["set-default", &id_str], Duration::from_secs(2));
 }
 
+pub fn get_weather_data(lat: f64, lon: f64, units: &str, force_refresh: bool) -> Result<WeatherData, String> {
+    let cache_file = crate::paths::weather_cache_path();
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let cached: Option<WeatherData> = std::fs::read_to_string(&cache_file)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    // 30 minute cache expiration: 30 * 60 = 1800s
+    if !force_refresh {
+        if let Some(ref data) = cached {
+            if now_secs.saturating_sub(data.fetched_at_secs) < 1800 {
+                return Ok(data.clone());
+            }
+        }
+    }
+
+    let unit_param = if units == "imperial" {
+        "&temperature_unit=fahrenheit"
+    } else {
+        ""
+    };
+
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,weather_code&daily=temperature_2m_max,temperature_2m_min&timezone=auto{}",
+        lat, lon, unit_param
+    );
+
+    let res = execute_command_timeout(
+        "curl",
+        &["-s", "--connect-timeout", "4", "--max-time", "6", &url],
+        Duration::from_secs(7),
+    );
+
+    if let Ok(out) = res {
+        if out.status.success() {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                let temp = json.get("current").and_then(|c| c.get("temperature_2m")).and_then(|t| t.as_f64()).map(|f| f as f32);
+                let wmo = json.get("current").and_then(|c| c.get("weather_code")).and_then(|w| w.as_u64()).map(|u| u as u32).unwrap_or(0);
+                let temp_max = json.get("daily").and_then(|d| d.get("temperature_2m_max")).and_then(|arr| arr.get(0)).and_then(|t| t.as_f64()).map(|f| f as f32).unwrap_or(temp.unwrap_or(0.0));
+                let temp_min = json.get("daily").and_then(|d| d.get("temperature_2m_min")).and_then(|arr| arr.get(0)).and_then(|t| t.as_f64()).map(|f| f as f32).unwrap_or(temp.unwrap_or(0.0));
+                let unit = if units == "imperial" { "°F" } else { "°C" }.to_string();
+
+                if let Some(temperature) = temp {
+                    let condition = match wmo {
+                        0 => WeatherCondition::Sun,
+                        1 | 2 | 3 | 45 | 48 => WeatherCondition::Cloud,
+                        51..=67 | 80..=82 | 95..=99 => WeatherCondition::Rain,
+                        71..=77 | 85..=86 => WeatherCondition::Snow,
+                        _ => WeatherCondition::Cloud,
+                    };
+
+                    let data = WeatherData {
+                        temperature,
+                        condition,
+                        temp_max,
+                        temp_min,
+                        unit,
+                        fetched_at_secs: now_secs,
+                        is_stale_offline: false,
+                    };
+
+                    let _ = crate::paths::ensure_data_dir();
+                    if let Ok(serialized) = serde_json::to_string(&data) {
+                        let _ = std::fs::write(&cache_file, serialized);
+                    }
+
+                    return Ok(data);
+                }
+            }
+        }
+    }
+
+    if let Some(mut stale) = cached {
+        stale.is_stale_offline = true;
+        Ok(stale)
+    } else {
+        Err("Failed to fetch weather and no cache available".to_string())
+    }
+}
+
+pub fn parse_relative_time(start_secs: i64, now_secs: i64) -> String {
+    let diff = start_secs - now_secs;
+    if diff < -1800 {
+        "ended".to_string()
+    } else if diff <= 0 {
+        "now".to_string()
+    } else if diff < 3600 {
+        let mins = (diff / 60).max(1);
+        format!("in {}m", mins)
+    } else if diff < 86400 {
+        let hours = diff / 3600;
+        let mins = (diff % 3600) / 60;
+        if mins > 0 && hours < 3 {
+            format!("in {}h {}m", hours, mins)
+        } else {
+            format!("in {}h", hours)
+        }
+    } else {
+        let days = diff / 86400;
+        if days == 1 {
+            "tomorrow".to_string()
+        } else {
+            format!("in {}d", days)
+        }
+    }
+}
+
+pub fn parse_ics_timestamp(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    let digits: Vec<char> = s.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.len() >= 8 {
+        let y: i32 = digits[0..4].iter().collect::<String>().parse().ok()?;
+        let m: u32 = digits[4..6].iter().collect::<String>().parse().ok()?;
+        let d: u32 = digits[6..8].iter().collect::<String>().parse().ok()?;
+        let (h, min, sec) = if digits.len() >= 14 {
+            let h: u32 = digits[8..10].iter().collect::<String>().parse().ok()?;
+            let min: u32 = digits[10..12].iter().collect::<String>().parse().ok()?;
+            let sec: u32 = digits[12..14].iter().collect::<String>().parse().ok()?;
+            (h, min, sec)
+        } else {
+            (0, 0, 0)
+        };
+        Some(naive_datetime_to_unix(y, m, d, h, min, sec))
+    } else {
+        None
+    }
+}
+
+fn naive_datetime_to_unix(year: i32, month: u32, day: u32, hour: u32, min: u32, sec: u32) -> i64 {
+    fn is_leap(y: i32) -> bool {
+        (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+    }
+    let mut days: i64 = 0;
+    for y in 1970..year {
+        days += if is_leap(y) { 366 } else { 365 };
+    }
+    let days_in_months = [31, 28 + if is_leap(year) { 1 } else { 0 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    for m in 1..month {
+        days += days_in_months[(m - 1) as usize] as i64;
+    }
+    days += (day as i64) - 1;
+    days * 86400 + (hour as i64) * 3600 + (min as i64) * 60 + (sec as i64)
+}
+
+pub fn parse_ics_content(content: &str, now_secs: i64) -> Option<NextEventData> {
+    let mut upcoming: Vec<(i64, String)> = Vec::new();
+    let mut in_vevent = false;
+    let mut current_summary: Option<String> = None;
+    let mut current_start: Option<i64> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed == "BEGIN:VEVENT" {
+            in_vevent = true;
+            current_summary = None;
+            current_start = None;
+        } else if trimmed == "END:VEVENT" {
+            if in_vevent {
+                if let (Some(summary), Some(start)) = (current_summary.take(), current_start.take()) {
+                    if start >= now_secs - 1800 {
+                        upcoming.push((start, summary));
+                    }
+                }
+                in_vevent = false;
+            }
+        } else if in_vevent {
+            if let Some(summary) = trimmed.strip_prefix("SUMMARY:") {
+                current_summary = Some(summary.trim().to_string());
+            } else if trimmed.starts_with("DTSTART") {
+                if let Some(colon) = trimmed.find(':') {
+                    current_start = parse_ics_timestamp(&trimmed[colon + 1..]);
+                }
+            }
+        }
+    }
+
+    upcoming.sort_by_key(|(s, _)| *s);
+    if let Some((start_timestamp, title)) = upcoming.into_iter().next() {
+        let relative_time = parse_relative_time(start_timestamp, now_secs);
+        Some(NextEventData {
+            title,
+            relative_time,
+            start_timestamp,
+        })
+    } else {
+        None
+    }
+}
+
+pub fn get_next_event_data(ics_path: Option<&str>, source: Option<&str>) -> Option<NextEventData> {
+    let now_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    if source == Some("khal") || (ics_path.is_none() && which_exists("khal")) {
+        if let Ok(out) = execute_command_timeout(
+            "khal",
+            &["list", "--format", "{title}|{start-date} {start-time}", "now", "7d"],
+            Duration::from_secs(2),
+        ) {
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                for line in text.lines() {
+                    let line = line.trim();
+                    if line.is_empty() || line.starts_with("Today:") || line.starts_with("Tomorrow:") {
+                        continue;
+                    }
+                    let parts: Vec<&str> = line.split('|').collect();
+                    if !parts.is_empty() {
+                        let title = parts[0].trim().to_string();
+                        let time_str = if parts.len() > 1 { parts[1].trim() } else { "Upcoming" };
+                        return Some(NextEventData {
+                            title,
+                            relative_time: time_str.to_string(),
+                            start_timestamp: now_secs,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(path) = ics_path {
+        let p = if path.starts_with('~') {
+            if let Some(home) = std::env::var_os("HOME") {
+                PathBuf::from(home).join(path.trim_start_matches("~/"))
+            } else {
+                PathBuf::from(path)
+            }
+        } else {
+            PathBuf::from(path)
+        };
+
+        if let Ok(content) = std::fs::read_to_string(&p) {
+            return parse_ics_content(&content, now_secs);
+        }
+    }
+
+    None
+}
+
+fn which_exists(cmd: &str) -> bool {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths).any(|dir| dir.join(cmd).is_file())
+        })
+        .unwrap_or(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1450,5 +1744,34 @@ Audio
         meter.start();
         meter.stop();
         assert_eq!(meter.get_level(), 0.0);
+    }
+
+    #[test]
+    fn test_parse_ics_and_relative_time() {
+        let sample_ics = r#"BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Example Corp.//EN
+BEGIN:VEVENT
+UID:12345
+DTSTART:20261110T233000Z
+SUMMARY:Sprint Review & Retro
+END:VEVENT
+BEGIN:VEVENT
+UID:67890
+DTSTART:20261111T100000Z
+SUMMARY:Architecture Sync
+END:VEVENT
+END:VCALENDAR
+"#;
+        // Reference time: 2026-11-10 23:00:00 UTC (1794351600)
+        let ref_secs = parse_ics_timestamp("20261110T230000Z").unwrap();
+        let event = parse_ics_content(sample_ics, ref_secs).expect("Should find upcoming event");
+        assert_eq!(event.title, "Sprint Review & Retro");
+        assert_eq!(event.relative_time, "in 30m");
+
+        // Relative time tests
+        assert_eq!(parse_relative_time(ref_secs, ref_secs), "now");
+        assert_eq!(parse_relative_time(ref_secs + 7200, ref_secs), "in 2h");
+        assert_eq!(parse_relative_time(ref_secs + 90000, ref_secs), "tomorrow");
     }
 }

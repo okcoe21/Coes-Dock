@@ -23,8 +23,8 @@ pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
     BatteryCard, BrightnessCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
-    NetworkStatsCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard, QuickActionsCard,
-    TemperatureCard, TogglesCard, VolumeCard,
+    NetworkStatsCard, NextEventCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard,
+    QuickActionsCard, TemperatureCard, TogglesCard, VolumeCard, WeatherCard,
 };
 #[allow(unused_imports)]
 pub use text_input::TextInput;
@@ -102,11 +102,17 @@ impl WidgetsDrawer {
 
         cards.insert(
             Page::Tools,
-            vec![Box::new(PlaceholderCard::new(
-                "tools_placeholder",
-                "TOOLS",
-                "System & Dev Utilities",
-            ))],
+            vec![
+                Box::new(WeatherCard::new(
+                    config.weather.latitude,
+                    config.weather.longitude,
+                    config.weather.units.clone(),
+                )),
+                Box::new(NextEventCard::new(
+                    config.calendar.ics_path.clone(),
+                    config.calendar.source.clone(),
+                )),
+            ],
         );
 
         cards.insert(
@@ -370,6 +376,30 @@ impl WidgetsDrawer {
                 }
             }
         }
+    }
+
+    pub fn update_weather(&mut self, data: crate::services::WeatherData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(w) = card.as_any_mut_weather() {
+                    w.update_weather(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_next_event(&mut self, event: Option<crate::services::NextEventData>) {
+        if let Some(cards) = self.cards.get_mut(&Page::Tools) {
+            for card in cards {
+                if let Some(ev) = card.as_any_mut_next_event() {
+                    ev.update_event(event);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
     pub fn is_mic_muted(&self) -> bool {
@@ -1355,6 +1385,99 @@ pub mod tests {
         drawer.handle_click(WidgetAction::ToggleCpuCollapse, 50.0, 52.0);
         assert!(!drawer.app_state.cards_collapsed.contains(&"cpu_expanded".to_string()), "Collapsed CPU should remove 'cpu_expanded' from state");
         assert_eq!(drawer.compute_page_height(Page::Stats), initial_h);
+    }
+
+    #[test]
+    fn test_weather_card_location_hint_and_rendering() {
+        use crate::services::{WeatherCondition, WeatherData};
+
+        // 1. Unconfigured location -> 54px hint card
+        let mut unconfigured = WeatherCard::new(None, None, "metric".to_string());
+        assert_eq!(unconfigured.height(), 54.0);
+        assert!(!unconfigured.tick(Instant::now(), true), "Unconfigured card should not tick fetch");
+
+        // 2. Configured location -> 70px card
+        let mut configured = WeatherCard::new(Some(40.7128), Some(-74.0060), "metric".to_string());
+        assert_eq!(configured.height(), 70.0);
+
+        // Update with weather data
+        configured.update_weather(WeatherData {
+            temperature: 18.5,
+            condition: WeatherCondition::Sun,
+            temp_max: 24.0,
+            temp_min: 12.0,
+            unit: "°C".to_string(),
+            fetched_at_secs: 1794351600,
+            is_stale_offline: false,
+        });
+
+        assert!(configured.data.is_some());
+        let d = configured.data.as_ref().unwrap();
+        assert_eq!(d.temperature, 18.5);
+        assert_eq!(d.condition, WeatherCondition::Sun);
+
+        // 3. Verify render into pixmap does not panic
+        let mut pixmap = tiny_skia::Pixmap::new(270, 70).unwrap();
+        let palette = NeobrutalistPalette::default();
+        let ctx = RenderCtx {
+            palette: &palette,
+            font: None,
+            alpha: 1.0,
+            card_alpha: 1.0,
+            card_slide: 0.0,
+            hovered_action: None,
+            hover_opacities: &std::collections::HashMap::new(),
+            button_press_states: &std::collections::HashMap::new(),
+            mask: None,
+            clip_rect: None,
+        };
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, 70.0).unwrap();
+        configured.render(&mut pixmap.as_mut(), &rect, &ctx);
+    }
+
+    #[test]
+    fn test_next_event_card_unconfigured_hiding_and_render() {
+        use crate::services::NextEventData;
+
+        // 1. Unconfigured -> hidden (height 0.0, is_visible false)
+        let unconfigured = NextEventCard::new(None, None);
+        assert!(!unconfigured.is_configured());
+        assert_eq!(unconfigured.height(), 0.0);
+        assert!(!unconfigured.is_visible());
+
+        // 2. Configured with .ics path
+        let mut configured = NextEventCard::new(Some("/home/user/calendar.ics".to_string()), None);
+        assert!(configured.is_configured());
+        assert_eq!(configured.height(), 56.0);
+        assert!(configured.is_visible());
+
+        // Update with next event data
+        configured.update_event(Some(NextEventData {
+            title: "Antigravity Standup".to_string(),
+            relative_time: "in 15m".to_string(),
+            start_timestamp: 1794351600,
+        }));
+
+        assert!(configured.event.is_some());
+        assert_eq!(configured.event.as_ref().unwrap().title, "Antigravity Standup");
+
+        // 3. Render into pixmap without panic
+        let mut pixmap = tiny_skia::Pixmap::new(270, 56).unwrap();
+        let palette = NeobrutalistPalette::default();
+        let ctx = RenderCtx {
+            palette: &palette,
+            font: None,
+            alpha: 1.0,
+            card_alpha: 1.0,
+            card_slide: 0.0,
+            hovered_action: None,
+            hover_opacities: &std::collections::HashMap::new(),
+            button_press_states: &std::collections::HashMap::new(),
+            mask: None,
+            clip_rect: None,
+        };
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, 56.0).unwrap();
+        configured.render(&mut pixmap.as_mut(), &rect, &ctx);
     }
 
     #[test]

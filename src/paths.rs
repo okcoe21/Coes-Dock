@@ -28,6 +28,10 @@ pub fn state_path() -> PathBuf {
     data_dir().join("state.json")
 }
 
+pub fn weather_cache_path() -> PathBuf {
+    data_dir().join("weather.json")
+}
+
 pub fn ensure_config_dir() -> std::io::Result<PathBuf> {
     let dir = config_dir();
     std::fs::create_dir_all(&dir)?;
@@ -50,5 +54,7 @@ mod tests {
         assert!(cfg.ends_with(".config/curved-sidebar/config.json") || cfg.ends_with("curved-sidebar/config.json"));
         let st = state_path();
         assert!(st.ends_with(".local/share/curved-sidebar/state.json") || st.ends_with("curved-sidebar/state.json"));
+        let w = weather_cache_path();
+        assert!(w.ends_with(".local/share/curved-sidebar/weather.json") || w.ends_with("curved-sidebar/weather.json"));
     }
 }

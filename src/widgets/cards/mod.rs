@@ -15,6 +15,8 @@ pub mod disk;
 pub mod temperature;
 pub mod gpu;
 pub mod network;
+pub mod weather;
+pub mod next_event;
 
 pub use clock::ClockCard;
 pub use quick_actions::QuickActionsCard;
@@ -34,3 +36,5 @@ pub use disk::DiskCard;
 pub use temperature::TemperatureCard;
 pub use gpu::GpuCard;
 pub use network::NetworkStatsCard;
+pub use weather::WeatherCard;
+pub use next_event::NextEventCard;
