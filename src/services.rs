@@ -33,6 +33,30 @@ pub struct SysStatsData {
     pub ram_pct: f32,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct DisplayBrightnessData {
+    pub id: String,
+    pub label: String,
+    pub current: i32,
+    pub max: i32,
+    pub is_internal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BatteryStateData {
+    pub available: bool,
+    pub capacity: u8,
+    pub status: String,
+    pub time_remaining_mins: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PowerProfileStateData {
+    pub available: bool,
+    pub active: crate::widgets::card::PowerProfile,
+    pub profiles: Vec<crate::widgets::card::PowerProfile>,
+}
+
 pub struct ServiceResponse {
     pub key: &'static str,
     pub payload: Result<Box<dyn Any + Send>, String>,
@@ -449,6 +473,41 @@ impl Services {
             Box::new(())
         });
     }
+
+    pub fn fetch_brightness(&self) {
+        self.spawn("brightness_fetch", || {
+            let data = read_brightness_displays();
+            Box::new(data)
+        });
+    }
+
+    pub fn set_brightness(&self, id: String, value: i32, max: i32) {
+        self.spawn("brightness_set", move || {
+            set_display_brightness(&id, value, max);
+            Box::new(())
+        });
+    }
+
+    pub fn fetch_battery(&self) {
+        self.spawn("battery_fetch", || {
+            let data = read_sysfs_battery();
+            Box::new(data)
+        });
+    }
+
+    pub fn fetch_power_profile(&self) {
+        self.spawn("power_profile_fetch", || {
+            let data = read_power_profile_state();
+            Box::new(data)
+        });
+    }
+
+    pub fn set_power_profile(&self, profile: crate::widgets::card::PowerProfile) {
+        self.spawn("power_profile_set", move || {
+            set_power_profile_cmd(profile);
+            Box::new(())
+        });
+    }
 }
 
 impl Drop for Services {
@@ -661,6 +720,242 @@ pub fn read_proc_uptime() -> String {
         }
     }
     "up 1m".to_string()
+}
+
+pub fn read_brightness_displays() -> Vec<DisplayBrightnessData> {
+    let mut displays = Vec::new();
+
+    // 1. Try KDE's org.kde.ScreenBrightness D-Bus service
+    let res = execute_command_timeout(
+        "busctl",
+        &[
+            "--user",
+            "get-property",
+            "org.kde.ScreenBrightness",
+            "/org/kde/ScreenBrightness",
+            "org.kde.ScreenBrightness",
+            "DisplaysDBusNames",
+        ],
+        Duration::from_secs(2),
+    );
+
+    if let Ok(out) = res {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            // e.g. as 2 "display0" "display2"
+            let mut names = Vec::new();
+            for part in stdout.split('"') {
+                let trimmed = part.trim();
+                if trimmed.starts_with("display") {
+                    names.push(trimmed.to_string());
+                }
+            }
+
+            for name in names {
+                let path = format!("/org/kde/ScreenBrightness/{name}");
+                let prop_res = execute_command_timeout(
+                    "busctl",
+                    &[
+                        "--user",
+                        "get-property",
+                        "org.kde.ScreenBrightness",
+                        &path,
+                        "org.kde.ScreenBrightness.Display",
+                        "Brightness",
+                        "MaxBrightness",
+                        "Label",
+                        "IsInternal",
+                    ],
+                    Duration::from_secs(2),
+                );
+
+                if let Ok(prop_out) = prop_res {
+                    if prop_out.status.success() {
+                        let stdout_str = String::from_utf8_lossy(&prop_out.stdout);
+                        let lines: Vec<&str> = stdout_str
+                            .lines()
+                            .map(|l| l.trim())
+                            .filter(|l| !l.is_empty())
+                            .collect();
+
+                        if lines.len() >= 4 {
+                            let current = lines[0].strip_prefix("i ").unwrap_or("0").parse::<i32>().unwrap_or(0);
+                            let max = lines[1].strip_prefix("i ").unwrap_or("10000").parse::<i32>().unwrap_or(10000);
+                            let label = lines[2].strip_prefix("s \"").and_then(|s| s.strip_suffix('"')).unwrap_or(&name).to_string();
+                            let is_internal = lines[3].strip_prefix("b ").map(|s| s == "true").unwrap_or(false);
+
+                            displays.push(DisplayBrightnessData {
+                                id: name,
+                                label,
+                                current,
+                                max: if max <= 0 { 10000 } else { max },
+                                is_internal,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Fallback to /sys/class/backlight for the internal panel if no displays found
+    if displays.is_empty() {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/backlight") {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let cur = std::fs::read_to_string(p.join("brightness"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+                let mx = std::fs::read_to_string(p.join("max_brightness"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<i32>().ok());
+
+                if let (Some(current), Some(max)) = (cur, mx) {
+                    let folder_name = p.file_name().unwrap_or_default().to_string_lossy().to_string();
+                    displays.push(DisplayBrightnessData {
+                        id: format!("sysfs:{folder_name}"),
+                        label: "Built-in Screen".to_string(),
+                        current,
+                        max: if max <= 0 { 100 } else { max },
+                        is_internal: true,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    displays
+}
+
+pub fn set_display_brightness(id: &str, value: i32, max: i32) {
+    if let Some(sysfs_name) = id.strip_prefix("sysfs:") {
+        let pct = if max > 0 { ((value as f32 / max as f32) * 100.0).round() as i32 } else { 50 };
+        let pct_str = format!("{}%", pct.clamp(0, 100));
+        let _ = execute_command_timeout("brightnessctl", &["-d", sysfs_name, "s", &pct_str], Duration::from_secs(2));
+    } else {
+        let val_str = value.to_string();
+        let path = format!("/org/kde/ScreenBrightness/{id}");
+        let _ = execute_command_timeout(
+            "busctl",
+            &[
+                "--user",
+                "call",
+                "org.kde.ScreenBrightness",
+                &path,
+                "org.kde.ScreenBrightness.Display",
+                "SetBrightness",
+                "iu",
+                &val_str,
+                "0",
+            ],
+            Duration::from_secs(2),
+        );
+    }
+}
+
+pub fn read_sysfs_battery() -> BatteryStateData {
+    let mut best_bat: Option<std::path::PathBuf> = None;
+    if let Ok(entries) = std::fs::read_dir("/sys/class/power_supply") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let is_bat = p.file_name().map(|n| n.to_string_lossy().starts_with("BAT")).unwrap_or(false)
+                || std::fs::read_to_string(p.join("type")).map(|t| t.trim() == "Battery").unwrap_or(false);
+            if is_bat {
+                best_bat = Some(p);
+                break;
+            }
+        }
+    }
+
+    let Some(bat) = best_bat else {
+        return BatteryStateData {
+            available: false,
+            capacity: 0,
+            status: String::new(),
+            time_remaining_mins: None,
+        };
+    };
+
+    let capacity = std::fs::read_to_string(bat.join("capacity"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u8>().ok())
+        .unwrap_or(0);
+
+    let status = std::fs::read_to_string(bat.join("status"))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+
+    let energy_now = std::fs::read_to_string(bat.join("energy_now"))
+        .or_else(|_| std::fs::read_to_string(bat.join("charge_now")))
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let energy_full = std::fs::read_to_string(bat.join("energy_full"))
+        .or_else(|_| std::fs::read_to_string(bat.join("charge_full")))
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let power_now = std::fs::read_to_string(bat.join("power_now"))
+        .or_else(|_| std::fs::read_to_string(bat.join("current_now")))
+        .ok()
+        .and_then(|s| s.trim().parse::<f64>().ok())
+        .unwrap_or(0.0);
+
+    let time_remaining_mins = if status.eq_ignore_ascii_case("discharging") && power_now > 1000.0 && energy_now > 0.0 {
+        Some(((energy_now / power_now) * 60.0).round() as u32)
+    } else if status.eq_ignore_ascii_case("charging") && power_now > 1000.0 && energy_full > energy_now {
+        Some((((energy_full - energy_now) / power_now) * 60.0).round() as u32)
+    } else {
+        None
+    };
+
+    BatteryStateData {
+        available: true,
+        capacity: capacity.min(100),
+        status,
+        time_remaining_mins,
+    }
+}
+
+pub fn read_power_profile_state() -> PowerProfileStateData {
+    let res = execute_command_timeout("powerprofilesctl", &["get"], Duration::from_secs(2));
+    match res {
+        Ok(out) if out.status.success() => {
+            let active_str = String::from_utf8_lossy(&out.stdout).trim().to_lowercase();
+            let active = match active_str.as_str() {
+                "power-saver" => crate::widgets::card::PowerProfile::PowerSaver,
+                "performance" => crate::widgets::card::PowerProfile::Performance,
+                _ => crate::widgets::card::PowerProfile::Balanced,
+            };
+            PowerProfileStateData {
+                available: true,
+                active,
+                profiles: vec![
+                    crate::widgets::card::PowerProfile::PowerSaver,
+                    crate::widgets::card::PowerProfile::Balanced,
+                    crate::widgets::card::PowerProfile::Performance,
+                ],
+            }
+        }
+        _ => PowerProfileStateData {
+            available: false,
+            active: crate::widgets::card::PowerProfile::Balanced,
+            profiles: Vec::new(),
+        },
+    }
+}
+
+pub fn set_power_profile_cmd(profile: crate::widgets::card::PowerProfile) {
+    let name = match profile {
+        crate::widgets::card::PowerProfile::PowerSaver => "power-saver",
+        crate::widgets::card::PowerProfile::Balanced => "balanced",
+        crate::widgets::card::PowerProfile::Performance => "performance",
+    };
+    let _ = execute_command_timeout("powerprofilesctl", &["set", name], Duration::from_secs(2));
 }
 
 #[cfg(test)]

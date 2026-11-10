@@ -738,7 +738,53 @@ impl CurvedSidebar {
             }
         }
 
-        // 6. State saving (debounced 500ms)
+        // 6. Brightness
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(bright) = card.as_any_mut_brightness() {
+                    let now = Instant::now();
+                    if let Some((id, val, max)) = bright.pop_pending_write(now) {
+                        self.services.set_brightness(id, val, max);
+                    }
+                    if bright.needs_fetch {
+                        bright.needs_fetch = false;
+                        bright.in_flight = true;
+                        self.services.fetch_brightness();
+                    }
+                }
+            }
+        }
+
+        // 7. Battery
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(bat) = card.as_any_mut_battery() {
+                    if bat.needs_fetch {
+                        bat.needs_fetch = false;
+                        bat.in_flight = true;
+                        self.services.fetch_battery();
+                    }
+                }
+            }
+        }
+
+        // 8. Power Profile
+        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+            for card in cards_list {
+                if let Some(prof) = card.as_any_mut_power_profile() {
+                    if let Some(p) = prof.pending_profile.take() {
+                        self.services.set_power_profile(p);
+                    }
+                    if prof.needs_fetch {
+                        prof.needs_fetch = false;
+                        prof.in_flight = true;
+                        self.services.fetch_power_profile();
+                    }
+                }
+            }
+        }
+
+        // 9. State saving (debounced 500ms)
         if self.widgets.state_dirty {
             if let Some(save_at) = self.widgets.state_save_at {
                 if Instant::now() >= save_at {
@@ -844,6 +890,51 @@ impl CurvedSidebar {
                             }
                         }
                     }
+                }
+                "brightness_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<Vec<services::DisplayBrightnessData>>() {
+                            self.widgets.update_brightness(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(b) = card.as_any_mut_brightness() {
+                                b.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "battery_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::BatteryStateData>() {
+                            self.widgets.update_battery(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(b) = card.as_any_mut_battery() {
+                                b.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "power_profile_fetch" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(data) = boxed.downcast::<services::PowerProfileStateData>() {
+                            self.widgets.update_power_profile(*data);
+                            self.needs_redraw = true;
+                        }
+                    } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                        for card in cards_list {
+                            if let Some(p) = card.as_any_mut_power_profile() {
+                                p.in_flight = false;
+                            }
+                        }
+                    }
+                }
+                "power_profile_set" => {
+                    self.services.fetch_power_profile();
                 }
                 _ => {}
             }
@@ -956,7 +1047,7 @@ impl CurvedSidebar {
         if self.hovered_item == Some(0) || in_widgets_area || self.widgets.is_pinned {
             if self.widgets.target_progress != 1.0 {
                 self.widgets.target_progress = 1.0;
-                self.widgets.reset_sys_stats_baseline();
+                self.widgets.on_drawer_open();
             }
             self.widgets_retract_at = None;
             self.retract_at = None; // Keep dock open while interacting with widgets or pinned
@@ -2748,7 +2839,7 @@ impl PointerHandler for CurvedSidebar {
                                     self.update_keyboard_interactivity();
                                 } else {
                                     self.widgets.target_progress = 1.0;
-                                    self.widgets.reset_sys_stats_baseline();
+                                    self.widgets.on_drawer_open();
                                     self.widgets_retract_at = None;
                                 }
                                 self.request_animation_step(qh);

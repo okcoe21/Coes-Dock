@@ -10,13 +10,20 @@ use smithay_client_toolkit::seat::keyboard::{KeyEvent, Modifiers};
 use tiny_skia::{FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
 
 use crate::config::{AppState, Config};
-use crate::services::{MediaStateData, SysStatsData, VolumeStateData};
+use crate::services::{
+    BatteryStateData, DisplayBrightnessData, MediaStateData, PowerProfileStateData, SysStatsData,
+    VolumeStateData,
+};
 use crate::theme::NeobrutalistPalette;
 
-pub use card::{ButtonPressState, Card, Page, RenderCtx, WidgetAction};
+#[allow(unused_imports)]
+pub use card::{ButtonPressState, Card, Page, PowerProfile, RenderCtx, WidgetAction};
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
-pub use cards::{ClockCard, QuickActionsCard, MediaCard, SystemMonitorCard, VolumeCard, PlaceholderCard};
+pub use cards::{
+    BatteryCard, BrightnessCard, ClockCard, MediaCard, PlaceholderCard, PowerProfileCard,
+    QuickActionsCard, SystemMonitorCard, VolumeCard,
+};
 #[allow(unused_imports)]
 pub use text_input::TextInput;
 
@@ -68,6 +75,9 @@ impl WidgetsDrawer {
                 Box::new(QuickActionsCard::with_actions(config.quick.actions.clone())),
                 Box::new(MediaCard::new()),
                 Box::new(VolumeCard::new()),
+                Box::new(BrightnessCard::new()),
+                Box::new(BatteryCard::new()),
+                Box::new(PowerProfileCard::new()),
             ],
         );
 
@@ -220,6 +230,42 @@ impl WidgetsDrawer {
         }
     }
 
+    pub fn update_brightness(&mut self, data: Vec<DisplayBrightnessData>) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(b) = card.as_any_mut_brightness() {
+                    b.update_brightness(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_battery(&mut self, data: BatteryStateData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(b) = card.as_any_mut_battery() {
+                    b.update_battery(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_power_profile(&mut self, data: PowerProfileStateData) {
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(p) = card.as_any_mut_power_profile() {
+                    p.update_power_profile(data);
+                    break;
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
     pub fn update_config(&mut self, new_config: Config) {
         self.config = new_config;
         if let Some(cards) = self.cards.get_mut(&Page::Controls) {
@@ -237,6 +283,36 @@ impl WidgetsDrawer {
             for card in cards {
                 if let Some(sys) = card.as_any_mut_sys() {
                     sys.reset_baseline();
+                }
+            }
+        }
+    }
+
+    pub fn on_drawer_open(&mut self) {
+        self.reset_sys_stats_baseline();
+
+        if let Some(cards) = self.cards.get_mut(&Page::Controls) {
+            for card in cards {
+                if let Some(c) = card.as_any_mut_clock() {
+                    c.needs_fetch = true;
+                } else if let Some(m) = card.as_any_mut_media() {
+                    m.needs_fetch = true;
+                } else if let Some(v) = card.as_any_mut_vol() {
+                    v.needs_fetch = true;
+                } else if let Some(b) = card.as_any_mut_brightness() {
+                    b.needs_fetch = true;
+                } else if let Some(bat) = card.as_any_mut_battery() {
+                    bat.needs_fetch = true;
+                } else if let Some(p) = card.as_any_mut_power_profile() {
+                    p.needs_fetch = true;
+                }
+            }
+        }
+
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(sys) = card.as_any_mut_sys() {
+                    sys.needs_fetch = true;
                 }
             }
         }
@@ -505,6 +581,9 @@ impl WidgetsDrawer {
                         self.cached_rects = card_rects.clone();
 
                         for (card, rect) in cards.iter().zip(&card_rects) {
+                            if rect.height() <= 0.0 || !card.is_visible() {
+                                continue;
+                            }
                             if rect.bottom() <= vp_rect.top() || rect.top() >= vp_rect.bottom() {
                                 continue;
                             }
@@ -550,6 +629,9 @@ impl WidgetsDrawer {
                     }
 
                     for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if rect.height() <= 0.0 || !card.is_visible() {
+                            continue;
+                        }
                         card.on_event(action, cursor_x, rect);
                     }
                 }
@@ -564,6 +646,9 @@ impl WidgetsDrawer {
                     }
 
                     for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if rect.height() <= 0.0 || !card.is_visible() {
+                            continue;
+                        }
                         card.on_event(action, cursor_x, rect);
                     }
                 }
@@ -744,6 +829,9 @@ impl WidgetsDrawer {
 
             for (i, card) in cards.iter().enumerate() {
                 let r = &card_rects[i];
+                if r.height() <= 0.0 || !card.is_visible() {
+                    continue;
+                }
                 if r.bottom() <= vp_rect.top() || r.top() >= vp_rect.bottom() {
                     continue;
                 }
@@ -1298,5 +1386,164 @@ pub mod tests {
             length_secs: 200.0,
         });
         assert!((media_card.media.position_secs - 161.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn test_brightness_slider_drag_and_coalescing() {
+        let mut card = BrightnessCard::new();
+        card.update_brightness(vec![
+            DisplayBrightnessData {
+                id: "display0".to_string(),
+                label: "HP E231".to_string(),
+                current: 4000,
+                max: 10000,
+                is_internal: false,
+            },
+            DisplayBrightnessData {
+                id: "display2".to_string(),
+                label: "Built-in Screen".to_string(),
+                current: 1500,
+                max: 10000,
+                is_internal: true,
+            },
+        ]);
+
+        assert_eq!(card.displays.len(), 2);
+        assert!(card.height() > 0.0);
+        assert!(card.is_visible());
+
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
+        // Drag display0 slider to 60%
+        let bar_x = 12.0;
+        let bar_w = 270.0 - 24.0;
+        let drag_x = bar_x + bar_w * 0.60;
+        card.on_event(WidgetAction::BrightnessSeek(0), drag_x, &rect);
+
+        assert_eq!(card.displays[0].current, 6000);
+        assert!((card.displays[0].animated_val - 0.60).abs() < 0.01);
+        assert!(card.pending_set.is_some());
+
+        // Test debouncing via pop_pending_write
+        let now = Instant::now();
+        let write1 = card.pop_pending_write(now);
+        assert_eq!(write1, Some(("display0".to_string(), 6000, 10000)));
+        assert!(card.pending_set.is_none());
+
+        // Immediately drag again to 75%
+        let drag_x2 = bar_x + bar_w * 0.75;
+        card.on_event(WidgetAction::BrightnessSeek(0), drag_x2, &rect);
+        assert_eq!(card.displays[0].current, 7500);
+        assert!(card.pending_set.is_some());
+
+        // Calling pop_pending_write within 10ms (< 30ms) must debounce (return None)
+        let early = now + Duration::from_millis(10);
+        let write_too_early = card.pop_pending_write(early);
+        assert_eq!(write_too_early, None);
+        assert!(card.pending_set.is_some()); // pending write is kept!
+
+        // Calling after 35ms (> 30ms) returns the pending write
+        let later = now + Duration::from_millis(35);
+        let write_ok = card.pop_pending_write(later);
+        assert_eq!(write_ok, Some(("display0".to_string(), 7500, 10000)));
+        assert!(card.pending_set.is_none());
+
+        // Test ignore window prevents stale update
+        card.update_brightness(vec![
+            DisplayBrightnessData {
+                id: "display0".to_string(),
+                label: "HP E231".to_string(),
+                current: 4000, // old value
+                max: 10000,
+                is_internal: false,
+            },
+            DisplayBrightnessData {
+                id: "display2".to_string(),
+                label: "Built-in Screen".to_string(),
+                current: 1500,
+                max: 10000,
+                is_internal: true,
+            },
+        ]);
+        assert_eq!(card.displays[0].current, 7500); // preserved!
+    }
+
+    #[test]
+    fn test_battery_threshold_color_and_time_remaining() {
+        let mut card = BatteryCard::new();
+        // Initially empty
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+
+        // Update with available battery
+        card.update_battery(BatteryStateData {
+            available: true,
+            capacity: 25,
+            status: "Discharging".to_string(),
+            time_remaining_mins: Some(75),
+        });
+
+        assert_eq!(card.height(), 58.0);
+        assert!(card.is_visible());
+        assert_eq!(card.capacity, 25);
+        assert_eq!(card.time_remaining_mins, Some(75));
+
+        card.update_battery(BatteryStateData {
+            available: true,
+            capacity: 10,
+            status: "Discharging".to_string(),
+            time_remaining_mins: Some(25),
+        });
+        assert_eq!(card.capacity, 10);
+        assert_eq!(card.time_remaining_mins, Some(25));
+
+        // When unavailable (e.g. desktop machine without battery)
+        card.update_battery(BatteryStateData {
+            available: false,
+            capacity: 0,
+            status: String::new(),
+            time_remaining_mins: None,
+        });
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+    }
+
+    #[test]
+    fn test_power_profile_unavailable_clean_hide() {
+        let mut card = PowerProfileCard::new();
+        // When powerprofilesctl is unavailable
+        card.update_power_profile(PowerProfileStateData {
+            available: false,
+            active: PowerProfile::Balanced,
+            profiles: vec![],
+        });
+        assert_eq!(card.height(), 0.0);
+        assert!(!card.is_visible());
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, 0.0).unwrap();
+        assert_eq!(card.hit_test(&rect, (50.0, 20.0)), None);
+
+        // When powerprofilesctl is available
+        card.update_power_profile(PowerProfileStateData {
+            available: true,
+            active: PowerProfile::PowerSaver,
+            profiles: vec![
+                PowerProfile::PowerSaver,
+                PowerProfile::Balanced,
+                PowerProfile::Performance,
+            ],
+        });
+        assert_eq!(card.height(), 60.0);
+        assert!(card.is_visible());
+        assert_eq!(card.active, PowerProfile::PowerSaver);
+
+        // Click Performance button (right-most)
+        let card_r = Rect::from_xywh(0.0, 0.0, 270.0, 60.0).unwrap();
+        let click_action = card.hit_test(&card_r, (200.0, 35.0));
+        assert_eq!(click_action, Some(WidgetAction::SetPowerProfile(PowerProfile::Performance)));
+
+        if let Some(act) = click_action {
+            card.on_event(act, 200.0, &card_r);
+        }
+        assert_eq!(card.active, PowerProfile::Performance);
+        assert_eq!(card.pending_profile, Some(PowerProfile::Performance));
     }
 }

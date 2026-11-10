@@ -46,6 +46,13 @@ impl<'de> Deserialize<'de> for Page {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum PowerProfile {
+    PowerSaver,
+    Balanced,
+    Performance,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WidgetAction {
     MediaPrev,
@@ -57,6 +64,8 @@ pub enum WidgetAction {
     VolumeMute,
     MicMute,
     VolumeSeek,
+    BrightnessSeek(usize),
+    SetPowerProfile(PowerProfile),
     QuickScreenshot,
     QuickSearch,
     QuickTerminal,
@@ -115,6 +124,9 @@ pub trait Card: Send {
     fn is_focusable(&self) -> bool {
         false
     }
+    fn is_visible(&self) -> bool {
+        self.height() > 0.0
+    }
 
     // Downcasting hooks for testing / inspection
     fn as_any_mut_clock(&mut self) -> Option<&mut super::cards::clock::ClockCard> {
@@ -130,6 +142,15 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_vol(&mut self) -> Option<&mut super::cards::volume::VolumeCard> {
+        None
+    }
+    fn as_any_mut_brightness(&mut self) -> Option<&mut super::cards::brightness::BrightnessCard> {
+        None
+    }
+    fn as_any_mut_battery(&mut self) -> Option<&mut super::cards::battery::BatteryCard> {
+        None
+    }
+    fn as_any_mut_power_profile(&mut self) -> Option<&mut super::cards::power_profile::PowerProfileCard> {
         None
     }
 }

@@ -90,6 +90,7 @@ impl Default for LevelThresholds {
 pub struct ThresholdsConfig {
     pub cpu: LevelThresholds,
     pub ram: LevelThresholds,
+    pub battery: LevelThresholds,
 }
 
 impl Default for ThresholdsConfig {
@@ -102,6 +103,10 @@ impl Default for ThresholdsConfig {
             ram: LevelThresholds {
                 elevated: 60.0,
                 high: 85.0,
+            },
+            battery: LevelThresholds {
+                elevated: 30.0,
+                high: 15.0,
             },
         }
     }
@@ -239,6 +244,9 @@ impl Config {
             .ram
             .high
             .clamp(self.thresholds.ram.elevated, 100.0);
+
+        self.thresholds.battery.elevated = self.thresholds.battery.elevated.clamp(0.0, 100.0);
+        self.thresholds.battery.high = self.thresholds.battery.high.clamp(0.0, 100.0);
 
         if self.quick.actions.is_empty() {
             self.quick = QuickConfig::default();

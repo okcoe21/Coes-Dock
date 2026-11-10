@@ -1,17 +1,37 @@
 # Project Status: curved-sidebar
 
 ## Overview
-Decoupled the render and main event loop from all blocking child process spawns (`wpctl`, `playerctl`, `wl-paste`) and synchronous filesystem reads (`/proc/stat`, `/proc/meminfo`, `/proc/uptime`). Implemented a 3-thread worker pool (`services.rs`) driven by `libc::eventfd` integrated directly into the `libc::poll` loop, an XDG-compliant JSON config (`config.json`) with live reload and section resilience, debounced atomic state persistence (`state.json`), and optimistic local updates with 400ms stale-fetch ignore windows.
+Added dual-display brightness sliders, a battery status card with threshold color shifting, and a power profile selector to the Controls page. All operations run non-blockingly via the background services layer (`src/services.rs`) using KDE Plasma 6 D-Bus services (`org.kde.ScreenBrightness`), `/sys/class/power_supply`, and `powerprofilesctl`. Zero IO or command execution occurs on the render thread.
 
 ## Metrics & Health
 - **Cargo Build (Release):** Clean (exit code 0)
 - **Cargo Clippy:** Clean (0 warnings with `-D warnings`)
-- **Unit & Integration Tests:** 36/36 passing (including generic spawn & coalescing, command timeout kill & reap, detached spawns zero zombies, async race ignore window, eventfd notifier, config resilience & clamping, state serialization, and golden render verification)
+- **Unit & Integration Tests:** 39/39 passing (including brightness slider drag & 30ms debouncing, battery thresholds & time remaining, power profile clean hide, generic spawn & coalescing, command timeout kill & reap, detached spawns zero zombies, async race ignore window, eventfd notifier, config resilience & clamping, state serialization, and golden render verification)
 - **Golden Comparison:** 0 pixels difference against Controls snapshot (`tests/golden/controls_golden.png`)
 - **Idle CPU (Main Process):** 0.0% CPU
-- **Memory (RSS):** 17.7 MB (vs baseline 26.0 MB)
+- **Memory (RSS):** 17.9 MB (peak 47.6 MB)
 
 ## Features & Implementation
+- **Dual-Display Brightness Sliders (`src/widgets/cards/brightness.rs`):**
+  - Reads and controls per-display brightness via KDE Plasma 6's `org.kde.ScreenBrightness` D-Bus service (`busctl --user`); falls back to `/sys/class/backlight` for internal panels.
+  - Generates labeled sliders for all connected displays (e.g. "HP E231", "Built-in Screen") using `SliderBar::render_progress_bar`.
+  - Responsive mouse drag interaction with ~30ms write debouncing (`pop_pending_write`) and worker queue coalescing.
+  - 400ms optimistic update ignore window to prevent slider jumps caused by in-flight responses.
+  - Clean hiding (`height: 0.0`, `is_visible: false`) when no displays are reported.
+- **Battery Card (`src/widgets/cards/battery.rs`):**
+  - Reads percent, status, and energy from `/sys/class/power_supply` (e.g. `BAT0`).
+  - Dynamic color shifting: charging (mint green), elevated warning <= 30% (amber), critical low <= 15% (red), and default text palette. Thresholds configurable via `thresholds.battery` in `config.json`.
+  - Calculates and formats estimated time remaining (`Xh Ym` or `Ym`).
+  - Charging badge displayed with clean ASCII `[+] CHARGING` indicator (strictly zero emojis).
+  - Periodic refresh every 30s only while the drawer is visible; zero polling while hidden.
+  - Clean hiding when no battery exists (e.g. desktop systems).
+- **Power Profile Selector (`src/widgets/cards/power_profile.rs`):**
+  - 3-segment button bar (`[SAVER] [BALANCED] [PERF]`) using `powerprofilesctl`.
+  - Active profile highlighted with palette accent fill and dynamic text contrast.
+  - Clean hiding (`height: 0.0`, `is_visible: false`) when `powerprofilesctl` or its system daemon is unavailable or masked.
+- **Lifecycle & Drawer Open Integration:**
+  - `WidgetsDrawer::on_drawer_open()` triggers state fetches for brightness, battery, power profile, volume, media, clock, and system monitor upon drawer expansion.
+  - No background polling occurs while the drawer is hidden, conserving power and CPU cycles.
 - **Non-Blocking Background Services Layer (`src/services.rs`):**
   - 3-thread worker pool sharing a synchronized task queue with condition variable signalling.
   - Generic job API: `spawn(key, task)` returning typed/boxed payloads. Key-based task coalescing ensures that rapid slider drags or periodic ticks replace pending queued jobs and remember at most one pending job while running.

@@ -14,11 +14,15 @@ pub struct Layout;
 
 impl Layout {
     pub fn compute_page_content_height(cards: &[Box<dyn Card>]) -> f32 {
-        if cards.is_empty() {
+        let visible_cards: Vec<&Box<dyn Card>> = cards
+            .iter()
+            .filter(|c| c.is_visible() && c.height() > 0.0)
+            .collect();
+        if visible_cards.is_empty() {
             return 0.0;
         }
-        let total_card_h: f32 = cards.iter().map(|c| c.height()).sum();
-        let total_gaps = (cards.len().saturating_sub(1)) as f32 * CARD_GAP;
+        let total_card_h: f32 = visible_cards.iter().map(|c| c.height()).sum();
+        let total_gaps = (visible_cards.len().saturating_sub(1)) as f32 * CARD_GAP;
         total_card_h + total_gaps
     }
 
@@ -49,10 +53,14 @@ impl Layout {
         let mut rects = Vec::with_capacity(cards.len());
         for card in cards {
             let h = card.height();
-            let rect = Rect::from_xywh(card_x, current_y, card_w, h)
-                .expect("Valid card layout rectangle");
-            rects.push(rect);
-            current_y += h + CARD_GAP;
+            if card.is_visible() && h > 0.0 {
+                let rect = Rect::from_xywh(card_x, current_y, card_w, h)
+                    .expect("Valid card layout rectangle");
+                rects.push(rect);
+                current_y += h + CARD_GAP;
+            } else {
+                rects.push(Rect::from_xywh(card_x, current_y, card_w, 0.0).unwrap());
+            }
         }
         rects
     }
