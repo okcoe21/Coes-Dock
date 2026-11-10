@@ -980,229 +980,251 @@ impl CurvedSidebar {
     }
 
     pub fn dispatch_service_tasks(&mut self) {
-        // 1. Quick actions
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(quick) = card.as_any_mut_quick() {
-                    if let Some(cmd) = quick.pending_command.take() {
-                        self.services.run_quick_action(cmd);
-                    }
-                }
-            }
-        }
-
-        // 2. Volume
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(vol) = card.as_any_mut_vol() {
-                    if let Some(act) = vol.pending_action.take() {
-                        match act {
-                            cards::volume::VolumeAction::SetVolume(v) => self.services.set_volume(v),
-                            cards::volume::VolumeAction::ToggleMute => self.services.toggle_mute(),
-                            cards::volume::VolumeAction::ToggleMicMute => self.services.toggle_mic_mute(),
-                        }
-                    }
-                    if vol.needs_fetch {
-                        vol.needs_fetch = false;
-                        vol.in_flight = true;
-                        self.services.fetch_volume();
-                    }
-                }
-            }
-        }
-
-        // 3. Media
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(media) = card.as_any_mut_media() {
-                    if let Some(act) = media.pending_action.take() {
-                        match act {
-                            cards::media::MediaAction::PlayPause => self.services.media_play_pause(),
-                            cards::media::MediaAction::Next => self.services.media_next(),
-                            cards::media::MediaAction::Previous => self.services.media_previous(),
-                            cards::media::MediaAction::Seek(s) => self.services.media_seek(s),
-                        }
-                    }
-                    if media.needs_fetch {
-                        media.needs_fetch = false;
-                        media.in_flight = true;
-                        self.services.fetch_media();
-                    }
-                }
-            }
-        }
-
-        // 4. System Monitor
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Stats) {
-            for card in cards_list {
-                if let Some(sys) = card.as_any_mut_sys() {
-                    if sys.needs_fetch {
-                        sys.needs_fetch = false;
-                        sys.in_flight = true;
-                        self.services.fetch_sys_stats(sys.sys_stats.last_total, sys.sys_stats.last_idle);
-                    }
-                }
-            }
-        }
-
-        // 5. Clock (uptime)
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(clock) = card.as_any_mut_clock() {
-                    if clock.needs_fetch {
-                        clock.needs_fetch = false;
-                        clock.in_flight = true;
-                        self.services.fetch_uptime();
-                    }
-                }
-            }
-        }
-
-        // 6. Brightness
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(bright) = card.as_any_mut_brightness() {
-                    let now = Instant::now();
-                    if let Some((id, val, max)) = bright.pop_pending_write(now) {
-                        self.services.set_brightness(id, val, max);
-                    }
-                    if bright.needs_fetch {
-                        bright.needs_fetch = false;
-                        bright.in_flight = true;
-                        self.services.fetch_brightness();
-                    }
-                }
-            }
-        }
-
-        // 7. Battery
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(bat) = card.as_any_mut_battery() {
-                    if bat.needs_fetch {
-                        bat.needs_fetch = false;
-                        bat.in_flight = true;
-                        self.services.fetch_battery();
-                    }
-                }
-            }
-        }
-
-        // 8. Power Profile
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(prof) = card.as_any_mut_power_profile() {
-                    if let Some(p) = prof.pending_profile.take() {
-                        self.services.set_power_profile(p);
-                    }
-                    if prof.needs_fetch {
-                        prof.needs_fetch = false;
-                        prof.in_flight = true;
-                        self.services.fetch_power_profile();
-                    }
-                }
-            }
-        }
-
-        // 8.1 Toggles
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(tog) = card.as_any_mut_toggles() {
-                    if let Some(act) = tog.pending_toggle.take() {
-                        match act {
-                            WidgetAction::ToggleWifi => self.services.toggle_wifi(tog.wifi),
-                            WidgetAction::ToggleBluetooth => self.services.toggle_bluetooth(tog.bluetooth),
-                            WidgetAction::ToggleNightLight => self.services.toggle_night_light(tog.nightlight),
-                            WidgetAction::ToggleAirplane => self.services.toggle_airplane(tog.airplane),
-                            _ => {}
-                        }
-                    }
-                    if tog.needs_fetch {
-                        tog.needs_fetch = false;
-                        tog.in_flight = true;
-                        self.services.fetch_toggles();
-                    }
-                }
-            }
-        }
-
-        // 8.2 Audio Output Switcher
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
-            for card in cards_list {
-                if let Some(sink) = card.as_any_mut_output_switcher() {
-                    if let Some(id) = sink.pending_sink.take() {
-                        self.services.set_audio_sink(id);
-                    }
-                    if sink.needs_fetch {
-                        sink.needs_fetch = false;
-                        sink.in_flight = true;
-                        self.services.fetch_audio_sinks();
-                    }
-                }
-            }
-        }
-
-        // 8.3 Mic Meter (sample only while drawer is visible AND mic is unmuted)
-        let should_sample_mic = self.widgets.progress >= 0.01 && !self.widgets.is_mic_muted();
-        if should_sample_mic {
-            self.services.start_mic_meter();
-            let level = self.services.get_mic_level();
-            self.widgets.set_mic_level(level);
-        } else {
+        if self.widgets.progress < 0.01 {
             self.services.stop_mic_meter();
             self.widgets.set_mic_level(0.0);
+            return;
         }
 
-        // 8.4 Tools: Weather & Next Event
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Tools) {
-            for card in cards_list {
-                if let Some(w) = card.as_any_mut_weather() {
-                    if w.needs_fetch {
-                        w.needs_fetch = false;
-                        if let (Some(lat), Some(lon)) = (w.latitude, w.longitude) {
-                            w.in_flight = true;
-                            self.services.fetch_weather(lat, lon, w.units.clone(), false);
+        match self.widgets.active_page {
+            Page::Controls => {
+                // 1. Quick actions
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(quick) = card.as_any_mut_quick() {
+                            if let Some(cmd) = quick.pending_command.take() {
+                                self.services.run_quick_action(cmd);
+                            }
                         }
                     }
-                } else if let Some(ev) = card.as_any_mut_next_event() {
-                    if ev.needs_fetch {
-                        ev.needs_fetch = false;
-                        if ev.is_configured() {
-                            ev.in_flight = true;
-                            self.services.fetch_next_event(ev.ics_path.clone(), ev.source.clone());
+                }
+
+                // 2. Volume
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(vol) = card.as_any_mut_vol() {
+                            if let Some(act) = vol.pending_action.take() {
+                                match act {
+                                    cards::volume::VolumeAction::SetVolume(v) => self.services.set_volume(v),
+                                    cards::volume::VolumeAction::ToggleMute => self.services.toggle_mute(),
+                                    cards::volume::VolumeAction::ToggleMicMute => self.services.toggle_mic_mute(),
+                                }
+                            }
+                            if vol.needs_fetch {
+                                vol.needs_fetch = false;
+                                vol.in_flight = true;
+                                self.services.fetch_volume();
+                            }
                         }
                     }
-                } else if let Some(n) = card.as_any_mut_notifications() {
-                    if n.pending_clear {
-                        n.pending_clear = false;
-                        self.services.clear_all_notifications();
+                }
+
+                // 3. Media
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(media) = card.as_any_mut_media() {
+                            if let Some(act) = media.pending_action.take() {
+                                match act {
+                                    cards::media::MediaAction::PlayPause => self.services.media_play_pause(),
+                                    cards::media::MediaAction::Next => self.services.media_next(),
+                                    cards::media::MediaAction::Previous => self.services.media_previous(),
+                                    cards::media::MediaAction::Seek(s) => self.services.media_seek(s),
+                                }
+                            }
+                            if media.needs_fetch {
+                                media.needs_fetch = false;
+                                media.in_flight = true;
+                                self.services.fetch_media();
+                            }
+                        }
                     }
-                    while let Some(id) = n.pending_dismiss.pop() {
-                        self.services.dismiss_notification(id);
+                }
+
+                // 5. Clock (uptime)
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(clock) = card.as_any_mut_clock() {
+                            if clock.needs_fetch {
+                                clock.needs_fetch = false;
+                                clock.in_flight = true;
+                                self.services.fetch_uptime();
+                            }
+                        }
                     }
-                } else if let Some(clip) = card.as_any_mut_clipboard() {
-                    if clip.needs_fetch {
-                        clip.needs_fetch = false;
-                        clip.in_flight = true;
-                        self.services.fetch_clipboard();
+                }
+
+                // 6. Brightness
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(bright) = card.as_any_mut_brightness() {
+                            let now = Instant::now();
+                            if let Some((id, val, max)) = bright.pop_pending_write(now) {
+                                self.services.set_brightness(id, val, max);
+                            }
+                            if bright.needs_fetch {
+                                bright.needs_fetch = false;
+                                bright.in_flight = true;
+                                self.services.fetch_brightness();
+                            }
+                        }
                     }
-                    if clip.pending_clear {
-                        clip.pending_clear = false;
-                        self.services.clear_clipboard_history();
+                }
+
+                // 7. Battery
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(bat) = card.as_any_mut_battery() {
+                            if bat.needs_fetch {
+                                bat.needs_fetch = false;
+                                bat.in_flight = true;
+                                self.services.fetch_battery();
+                            }
+                        }
                     }
-                    if let Some(text) = clip.pending_copy.take() {
-                        self.services.set_clipboard_contents(text);
+                }
+
+                // 8. Power Profile
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(prof) = card.as_any_mut_power_profile() {
+                            if let Some(p) = prof.pending_profile.take() {
+                                self.services.set_power_profile(p);
+                            }
+                            if prof.needs_fetch {
+                                prof.needs_fetch = false;
+                                prof.in_flight = true;
+                                self.services.fetch_power_profile();
+                            }
+                        }
+                    }
+                }
+
+                // 8.1 Toggles
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(tog) = card.as_any_mut_toggles() {
+                            if let Some(act) = tog.pending_toggle.take() {
+                                match act {
+                                    WidgetAction::ToggleWifi => self.services.toggle_wifi(tog.wifi),
+                                    WidgetAction::ToggleBluetooth => self.services.toggle_bluetooth(tog.bluetooth),
+                                    WidgetAction::ToggleNightLight => self.services.toggle_night_light(tog.nightlight),
+                                    WidgetAction::ToggleAirplane => self.services.toggle_airplane(tog.airplane),
+                                    _ => {}
+                                }
+                            }
+                            if tog.needs_fetch {
+                                tog.needs_fetch = false;
+                                tog.in_flight = true;
+                                self.services.fetch_toggles();
+                            }
+                        }
+                    }
+                }
+
+                // 8.2 Audio Output Switcher
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
+                    for card in cards_list {
+                        if let Some(sink) = card.as_any_mut_output_switcher() {
+                            if let Some(id) = sink.pending_sink.take() {
+                                self.services.set_audio_sink(id);
+                            }
+                            if sink.needs_fetch {
+                                sink.needs_fetch = false;
+                                sink.in_flight = true;
+                                self.services.fetch_audio_sinks();
+                            }
+                        }
+                    }
+                }
+
+                // 8.3 Mic Meter (sample only while drawer is visible AND mic is unmuted)
+                let should_sample_mic = !self.widgets.is_mic_muted();
+                if should_sample_mic {
+                    self.services.start_mic_meter();
+                    let level = self.services.get_mic_level();
+                    self.widgets.set_mic_level(level);
+                } else {
+                    self.services.stop_mic_meter();
+                    self.widgets.set_mic_level(0.0);
+                }
+            }
+            Page::Stats => {
+                self.services.stop_mic_meter();
+                self.widgets.set_mic_level(0.0);
+
+                // 4. System Monitor
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Stats) {
+                    for card in cards_list {
+                        if let Some(sys) = card.as_any_mut_sys() {
+                            if sys.needs_fetch {
+                                sys.needs_fetch = false;
+                                sys.in_flight = true;
+                                self.services.fetch_sys_stats(sys.sys_stats.last_total, sys.sys_stats.last_idle);
+                            }
+                        }
                     }
                 }
             }
-        }
+            Page::Tools => {
+                self.services.stop_mic_meter();
+                self.widgets.set_mic_level(0.0);
 
-        if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Fun) {
-            for card in cards_list {
-                if let Some(gh) = card.as_any_mut_game_host() {
-                    if gh.pending_save_scores {
-                        gh.pending_save_scores = false;
-                        self.services.save_scores(gh.scores.clone());
+                // 8.4 Tools: Weather, Next Event, Notifications, Clipboard
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Tools) {
+                    for card in cards_list {
+                        if let Some(w) = card.as_any_mut_weather() {
+                            if w.needs_fetch {
+                                w.needs_fetch = false;
+                                if let (Some(lat), Some(lon)) = (w.latitude, w.longitude) {
+                                    w.in_flight = true;
+                                    self.services.fetch_weather(lat, lon, w.units.clone(), false);
+                                }
+                            }
+                        } else if let Some(ev) = card.as_any_mut_next_event() {
+                            if ev.needs_fetch {
+                                ev.needs_fetch = false;
+                                if ev.is_configured() {
+                                    ev.in_flight = true;
+                                    self.services.fetch_next_event(ev.ics_path.clone(), ev.source.clone());
+                                }
+                            }
+                        } else if let Some(n) = card.as_any_mut_notifications() {
+                            if n.pending_clear {
+                                n.pending_clear = false;
+                                self.services.clear_all_notifications();
+                            }
+                            while let Some(id) = n.pending_dismiss.pop() {
+                                self.services.dismiss_notification(id);
+                            }
+                        } else if let Some(clip) = card.as_any_mut_clipboard() {
+                            if clip.needs_fetch {
+                                clip.needs_fetch = false;
+                                clip.in_flight = true;
+                                self.services.fetch_clipboard();
+                            }
+                            if clip.pending_clear {
+                                clip.pending_clear = false;
+                                self.services.clear_clipboard_history();
+                            }
+                            if let Some(text) = clip.pending_copy.take() {
+                                self.services.set_clipboard_contents(text);
+                            }
+                        }
+                    }
+                }
+            }
+            Page::Fun => {
+                self.services.stop_mic_meter();
+                self.widgets.set_mic_level(0.0);
+
+                if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Fun) {
+                    for card in cards_list {
+                        if let Some(gh) = card.as_any_mut_game_host() {
+                            if gh.pending_save_scores {
+                                gh.pending_save_scores = false;
+                                self.services.save_scores(gh.scores.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -3997,7 +4019,11 @@ fn main() {
 
         let _ = conn.flush();
 
-        let timeout = action.poll_timeout.as_millis().min(i32::MAX as u128) as i32;
+        let timeout = if action.poll_timeout == Duration::ZERO {
+            0
+        } else {
+            ((action.poll_timeout.as_micros() + 999) / 1000).min(i32::MAX as u128) as i32
+        };
 
         let notifier_fd = sidebar.services.notifier_fd();
         sidebar.profiler.iterations += 1;
