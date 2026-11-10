@@ -9,10 +9,17 @@ pub mod battery;
 pub mod power_profile;
 pub mod toggles;
 pub mod output_switcher;
+pub mod cpu;
+pub mod memory;
+pub mod disk;
+pub mod temperature;
+pub mod gpu;
+pub mod network;
 
 pub use clock::ClockCard;
 pub use quick_actions::QuickActionsCard;
 pub use media::MediaCard;
+#[allow(unused_imports)]
 pub use system_monitor::SystemMonitorCard;
 pub use volume::VolumeCard;
 pub use placeholder::PlaceholderCard;
@@ -21,3 +28,9 @@ pub use battery::BatteryCard;
 pub use power_profile::PowerProfileCard;
 pub use toggles::TogglesCard;
 pub use output_switcher::OutputSwitcherCard;
+pub use cpu::CpuCard;
+pub use memory::MemoryCard;
+pub use disk::DiskCard;
+pub use temperature::TemperatureCard;
+pub use gpu::GpuCard;
+pub use network::NetworkStatsCard;

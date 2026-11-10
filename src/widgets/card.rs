@@ -78,6 +78,7 @@ pub enum WidgetAction {
     QuickAction(usize),
     SwitchPage(Page),
     TogglePin,
+    ToggleCpuCollapse,
     #[allow(dead_code)]
     FocusInput,
 }
@@ -165,6 +166,24 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_output_switcher(&mut self) -> Option<&mut super::cards::output_switcher::OutputSwitcherCard> {
+        None
+    }
+    fn as_any_mut_cpu(&mut self) -> Option<&mut super::cards::cpu::CpuCard> {
+        None
+    }
+    fn as_any_mut_memory(&mut self) -> Option<&mut super::cards::memory::MemoryCard> {
+        None
+    }
+    fn as_any_mut_disk(&mut self) -> Option<&mut super::cards::disk::DiskCard> {
+        None
+    }
+    fn as_any_mut_temperature(&mut self) -> Option<&mut super::cards::temperature::TemperatureCard> {
+        None
+    }
+    fn as_any_mut_gpu(&mut self) -> Option<&mut super::cards::gpu::GpuCard> {
+        None
+    }
+    fn as_any_mut_network(&mut self) -> Option<&mut super::cards::network::NetworkStatsCard> {
         None
     }
 }

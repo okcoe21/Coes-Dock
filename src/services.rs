@@ -313,6 +313,7 @@ pub struct Services {
     response_rx: Receiver<ServiceResponse>,
     notifier: Arc<EventFdNotifier>,
     mic_meter: Arc<MicMeter>,
+    sampler_state: Arc<Mutex<crate::sampler::SamplerState>>,
 }
 
 impl Services {
@@ -320,6 +321,7 @@ impl Services {
         let notifier = Arc::new(EventFdNotifier::new()?);
         let (response_tx, response_rx) = channel();
         let mic_meter = Arc::new(MicMeter::new());
+        let sampler_state = Arc::new(Mutex::new(crate::sampler::SamplerState::new()));
 
         let shared = Arc::new(WorkerShared {
             queue: Mutex::new(JobQueue::new()),
@@ -341,6 +343,7 @@ impl Services {
             response_rx,
             notifier,
             mic_meter,
+            sampler_state,
         })
     }
 
@@ -694,6 +697,28 @@ impl Services {
 
     pub fn get_mic_level(&self) -> f32 {
         self.mic_meter.get_level()
+    }
+
+    pub fn reset_sampler_state(&self) {
+        if let Ok(mut state) = self.sampler_state.lock() {
+            state.reset_baselines();
+        }
+    }
+
+    pub fn fetch_stats_sample(&self, is_priming: bool) {
+        let state_arc = Arc::clone(&self.sampler_state);
+        self.spawn("stats_sample", move || {
+            let mut state = state_arc.lock().unwrap();
+            let sample = crate::sampler::read_all_stats(&mut state, Instant::now());
+            Box::new((sample, is_priming))
+        });
+    }
+
+    pub fn fetch_wifi_info(&self) {
+        self.spawn("wifi_info", || {
+            let info = crate::sampler::read_wifi_info();
+            Box::new(info)
+        });
     }
 }
 

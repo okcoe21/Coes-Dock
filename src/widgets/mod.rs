@@ -3,6 +3,7 @@ pub mod layout;
 pub mod draw;
 pub mod cards;
 pub mod text_input;
+pub mod sparkline;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -21,8 +22,9 @@ pub use card::{ButtonPressState, Card, Page, PowerProfile, RenderCtx, WidgetActi
 pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
-    BatteryCard, BrightnessCard, ClockCard, MediaCard, OutputSwitcherCard, PlaceholderCard,
-    PowerProfileCard, QuickActionsCard, SystemMonitorCard, TogglesCard, VolumeCard,
+    BatteryCard, BrightnessCard, ClockCard, CpuCard, DiskCard, GpuCard, MediaCard, MemoryCard,
+    NetworkStatsCard, OutputSwitcherCard, PlaceholderCard, PowerProfileCard, QuickActionsCard,
+    TemperatureCard, TogglesCard, VolumeCard,
 };
 #[allow(unused_imports)]
 pub use text_input::TextInput;
@@ -85,7 +87,17 @@ impl WidgetsDrawer {
 
         cards.insert(
             Page::Stats,
-            vec![Box::new(SystemMonitorCard::new())],
+            vec![
+                Box::new(CpuCard::new(!app_state.cards_collapsed.contains(&"cpu_expanded".to_string()))),
+                Box::new(MemoryCard::new()),
+                Box::new(DiskCard::new()),
+                Box::new(TemperatureCard::new(
+                    config.thresholds.temp.elevated,
+                    config.thresholds.temp.high,
+                )),
+                Box::new(GpuCard::new()),
+                Box::new(NetworkStatsCard::new()),
+            ],
         );
 
         cards.insert(
@@ -292,6 +304,74 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn update_stats_sample(&mut self, data: crate::sampler::StatsSampleData, is_priming: bool) {
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(cpu) = card.as_any_mut_cpu() {
+                    cpu.update_sample(data.cpu_pct, data.cpu_cores.clone(), !is_priming);
+                } else if let Some(mem) = card.as_any_mut_memory() {
+                    mem.update_sample(
+                        data.ram_used_bytes,
+                        data.ram_total_bytes,
+                        data.ram_pct,
+                        data.swap_used_bytes,
+                        data.swap_total_bytes,
+                        data.swap_available,
+                        data.swap_pct,
+                        !is_priming,
+                    );
+                } else if let Some(disk) = card.as_any_mut_disk() {
+                    disk.update_sample(
+                        data.disk_used_bytes,
+                        data.disk_total_bytes,
+                        data.disk_free_bytes,
+                        data.disk_pct,
+                    );
+                } else if let Some(temp) = card.as_any_mut_temperature() {
+                    temp.update_sample(data.cpu_temp_c, data.gpu_temp_c);
+                } else if let Some(gpu) = card.as_any_mut_gpu() {
+                    gpu.update_sample(data.gpu_busy_pct, data.gpu_available, !is_priming);
+                } else if let Some(net) = card.as_any_mut_network() {
+                    net.update_sample(
+                        data.net_rx_bytes_sec,
+                        data.net_tx_bytes_sec,
+                        data.net_interface.clone(),
+                        data.net_is_wireless,
+                        !is_priming,
+                    );
+                }
+            }
+        }
+        self.target_drawer_height = self.compute_page_height(self.active_page);
+    }
+
+    pub fn update_wifi_info(&mut self, info: crate::sampler::WifiInfo) {
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(net) = card.as_any_mut_network() {
+                    net.update_wifi(info.ssid, info.signal_pct, info.is_connected);
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn reset_stats_buffers(&mut self) {
+        if let Some(cards) = self.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(cpu) = card.as_any_mut_cpu() {
+                    cpu.clear_buffer();
+                } else if let Some(mem) = card.as_any_mut_memory() {
+                    mem.clear_buffer();
+                } else if let Some(gpu) = card.as_any_mut_gpu() {
+                    gpu.clear_buffer();
+                } else if let Some(net) = card.as_any_mut_network() {
+                    net.clear_buffer();
+                }
+            }
+        }
+    }
+
     pub fn is_mic_muted(&self) -> bool {
         if let Some(cards) = self.cards.get(&Page::Controls) {
             for card in cards {
@@ -491,9 +571,16 @@ impl WidgetsDrawer {
                 c_vels.resize(n_cards, 0.0);
             }
 
+            let mut visible_idx = 0;
             for i in 0..n_cards {
+                if !cards[i].is_visible() {
+                    c_progs[i] = 0.0;
+                    c_vels[i] = 0.0;
+                    continue;
+                }
+
                 let target = if self.target_progress > 0.5 {
-                    let trigger = i as f32 * 0.08;
+                    let trigger = visible_idx as f32 * 0.08;
                     if self.progress >= trigger { 1.0 } else { 0.0 }
                 } else {
                     0.0
@@ -502,7 +589,7 @@ impl WidgetsDrawer {
                 let c_diff = target - c_progs[i];
                 if c_diff.abs() > 0.002 || c_vels[i].abs() > 0.002 {
                     let (c_stiff, c_damp) = if target > 0.5 {
-                        (0.052 + i as f32 * 0.006, 0.76)
+                        (0.052 + visible_idx as f32 * 0.006, 0.76)
                     } else {
                         (0.075, 0.76)
                     };
@@ -513,6 +600,7 @@ impl WidgetsDrawer {
                     c_progs[i] = target;
                     c_vels[i] = 0.0;
                 }
+                visible_idx += 1;
             }
         }
 
@@ -673,6 +761,32 @@ impl WidgetsDrawer {
             }
             WidgetAction::TogglePin => {
                 self.toggle_pin();
+            }
+            WidgetAction::ToggleCpuCollapse => {
+                let mut is_collapsed = true;
+                if let Some(cards) = self.cards.get_mut(&self.active_page) {
+                    if self.cached_rects.len() != cards.len() {
+                        let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                        let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                        self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+                    }
+
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if let Some(cpu) = card.as_any_mut_cpu() {
+                            cpu.on_event(action, cursor_x, rect);
+                            is_collapsed = cpu.collapsed;
+                            break;
+                        }
+                    }
+                }
+                if is_collapsed {
+                    self.app_state.cards_collapsed.retain(|c| c != "cpu_expanded");
+                } else if !self.app_state.cards_collapsed.contains(&"cpu_expanded".to_string()) {
+                    self.app_state.cards_collapsed.push("cpu_expanded".to_string());
+                }
+                self.state_dirty = true;
+                self.state_save_at = Some(Instant::now() + Duration::from_millis(500));
+                self.target_drawer_height = self.compute_page_height(self.active_page);
             }
             WidgetAction::FocusInput => {
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
@@ -1110,9 +1224,10 @@ pub mod tests {
         let h_controls = drawer.compute_page_height(Page::Controls);
         assert_eq!(h_controls, layout::MIN_DRAWER_HEIGHT);
 
-        // Stats height does not shrink below MIN_DRAWER_HEIGHT
+        // Stats height grows when needed and does not shrink below MIN_DRAWER_HEIGHT
         let h_stats = drawer.compute_page_height(Page::Stats);
-        assert_eq!(h_stats, layout::MIN_DRAWER_HEIGHT);
+        assert!(h_stats >= layout::MIN_DRAWER_HEIGHT);
+        assert_eq!(h_stats, 470.0);
 
         // Tools and Fun do not shrink below MIN_DRAWER_HEIGHT
         assert_eq!(drawer.compute_page_height(Page::Tools), layout::MIN_DRAWER_HEIGHT);
@@ -1142,6 +1257,104 @@ pub mod tests {
         let now = Instant::now();
         // Ticking while on Stats page should only tick Stats cards
         let _ = drawer.tick(now, true);
+    }
+
+    #[test]
+    fn test_stats_reveal_reset_and_buffers() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Stats);
+
+        // Populate sample with is_priming = true (should not push to sparklines)
+        let mut sample = crate::sampler::StatsSampleData::default();
+        sample.cpu_pct = 42.0;
+        sample.ram_pct = 50.0;
+        sample.net_rx_bytes_sec = 2048.0;
+        drawer.update_stats_sample(sample.clone(), true);
+
+        if let Some(cards) = drawer.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(cpu) = card.as_any_mut_cpu() {
+                    assert_eq!(cpu.sparkline_buffer.len(), 0, "Priming sample must not append to CPU sparkline");
+                }
+            }
+        }
+
+        // Real sample with is_priming = false (should append to sparklines)
+        drawer.update_stats_sample(sample, false);
+        if let Some(cards) = drawer.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(cpu) = card.as_any_mut_cpu() {
+                    assert_eq!(cpu.sparkline_buffer.len(), 1, "Real sample must append to CPU sparkline");
+                    assert_eq!(cpu.sparkline_buffer.latest(), Some(42.0));
+                }
+            }
+        }
+
+        // Reset buffers on reveal
+        drawer.reset_stats_buffers();
+        if let Some(cards) = drawer.cards.get_mut(&Page::Stats) {
+            for card in cards {
+                if let Some(cpu) = card.as_any_mut_cpu() {
+                    assert_eq!(cpu.sparkline_buffer.len(), 0, "reset_stats_buffers must clear CPU buffer");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_stats_height_with_and_without_gpu() {
+        let mut drawer = WidgetsDrawer::new();
+        let h_initial = drawer.compute_page_height(Page::Stats);
+
+        // By default, GpuCard is unavailable on Intel Xe (height: 0.0, is_visible: false)
+        if let Some(cards) = drawer.cards.get_mut(&Page::Stats) {
+            let mut gpu_found = false;
+            for card in cards.iter_mut() {
+                if let Some(gpu) = card.as_any_mut_gpu() {
+                    gpu_found = true;
+                    assert!(!gpu.is_visible());
+                    assert_eq!(gpu.height(), 0.0);
+                    // Force available
+                    gpu.available = true;
+                    assert!(gpu.is_visible());
+                    assert_eq!(gpu.height(), 78.0);
+                }
+            }
+            assert!(gpu_found, "GpuCard must be present in Page::Stats");
+        }
+
+        // Height with GPU available should increase by 78.0 + CARD_GAP (8.0) = 86.0
+        let h_with_gpu = drawer.compute_page_height(Page::Stats);
+        assert_eq!(h_with_gpu, h_initial + 86.0);
+    }
+
+    #[test]
+    fn test_cpu_collapse_toggle_and_state() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Stats);
+
+        let initial_h = drawer.compute_page_height(Page::Stats);
+
+        // Toggle CPU card expansion
+        drawer.handle_click(WidgetAction::ToggleCpuCollapse, 50.0, 52.0);
+
+        if let Some(cards) = drawer.cards.get(&Page::Stats) {
+            for card in cards {
+                if card.id() == "cpu" {
+                    // CPU height toggles from 78.0 to 132.0 (diff 54.0)
+                    assert_eq!(card.height(), 132.0);
+                }
+            }
+        }
+
+        let expanded_h = drawer.compute_page_height(Page::Stats);
+        assert_eq!(expanded_h, initial_h + 54.0);
+        assert!(drawer.app_state.cards_collapsed.contains(&"cpu_expanded".to_string()), "Expanded CPU should store 'cpu_expanded' in state");
+
+        // Toggle back to collapsed
+        drawer.handle_click(WidgetAction::ToggleCpuCollapse, 50.0, 52.0);
+        assert!(!drawer.app_state.cards_collapsed.contains(&"cpu_expanded".to_string()), "Collapsed CPU should remove 'cpu_expanded' from state");
+        assert_eq!(drawer.compute_page_height(Page::Stats), initial_h);
     }
 
     #[test]

@@ -15,6 +15,7 @@ mod widgets;
 mod paths;
 mod config;
 mod services;
+pub mod sampler;
 
 use widgets::{cards, Page, WidgetAction};
 
@@ -407,6 +408,11 @@ struct CurvedSidebar {
     widgets: widgets::WidgetsDrawer,
     font_engine: Option<widgets::FontEngine>,
     widgets_retract_at: Option<Instant>,
+
+    // Stats page sampling lifecycle
+    stats_page_was_visible: bool,
+    next_stats_sample: Option<Instant>,
+    next_wifi_query: Option<Instant>,
 }
 
 const TAB_WIDTH: f32 = 52.0;
@@ -860,6 +866,40 @@ impl CurvedSidebar {
                 }
             }
         }
+
+        // 8. Stats page sampling lifecycle
+        let stats_visible = self.widgets.progress >= 0.01 && self.widgets.active_page == Page::Stats;
+        if stats_visible && !self.stats_page_was_visible {
+            self.stats_page_was_visible = true;
+            self.widgets.reset_stats_buffers();
+            self.services.reset_sampler_state();
+            // Immediate priming sample
+            self.services.fetch_stats_sample(true);
+            // Second sample in 250ms
+            self.next_stats_sample = Some(Instant::now() + Duration::from_millis(250));
+            // Immediate Wi-Fi query
+            self.services.fetch_wifi_info();
+            self.next_wifi_query = Some(Instant::now() + Duration::from_secs(15));
+        } else if !stats_visible && self.stats_page_was_visible {
+            self.stats_page_was_visible = false;
+            self.next_stats_sample = None;
+            self.next_wifi_query = None;
+        } else if stats_visible {
+            let now = Instant::now();
+            if let Some(next_sample) = self.next_stats_sample {
+                if now >= next_sample {
+                    self.services.fetch_stats_sample(false);
+                    let interval = Duration::from_millis(self.widgets.config.stats.interval_ms);
+                    self.next_stats_sample = Some(now + interval);
+                }
+            }
+            if let Some(next_wifi) = self.next_wifi_query {
+                if now >= next_wifi {
+                    self.services.fetch_wifi_info();
+                    self.next_wifi_query = Some(now + Duration::from_secs(15));
+                }
+            }
+        }
     }
 
     pub fn drain_service_responses(&mut self) {
@@ -1010,6 +1050,23 @@ impl CurvedSidebar {
                             if let Some(s) = card.as_any_mut_output_switcher() {
                                 s.in_flight = false;
                             }
+                        }
+                    }
+                }
+                "stats_sample" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(tuple) = boxed.downcast::<(crate::sampler::StatsSampleData, bool)>() {
+                            let (data, is_priming) = *tuple;
+                            self.widgets.update_stats_sample(data, is_priming);
+                            self.needs_redraw = true;
+                        }
+                    }
+                }
+                "wifi_info" => {
+                    if let Ok(boxed) = resp.payload {
+                        if let Ok(info) = boxed.downcast::<crate::sampler::WifiInfo>() {
+                            self.widgets.update_wifi_info(*info);
+                            self.needs_redraw = true;
                         }
                     }
                 }
@@ -3217,6 +3274,9 @@ fn main() {
         widgets: widgets::WidgetsDrawer::new(),
         font_engine: widgets::FontEngine::load(),
         widgets_retract_at: None,
+        stats_page_was_visible: false,
+        next_stats_sample: None,
+        next_wifi_query: None,
     };
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
@@ -3309,6 +3369,16 @@ fn main() {
             if sidebar.widgets.progress > 0.05 {
                 // Poll at 100ms when widgets drawer is open so seconds tick accurately without delay
                 min_t = min_t.min(100);
+            }
+            if sidebar.widgets.progress >= 0.01 && sidebar.widgets.active_page == Page::Stats {
+                if let Some(next_sample) = sidebar.next_stats_sample {
+                    if now >= next_sample {
+                        min_t = 0;
+                    } else {
+                        let remaining = next_sample.duration_since(now).as_millis() as i32;
+                        min_t = min_t.min(remaining.clamp(1, 250));
+                    }
+                }
             }
             if sidebar.keyboard_focused {
                 if let Some(repeat_at) = sidebar.next_repeat_at {

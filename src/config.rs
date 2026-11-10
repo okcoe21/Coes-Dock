@@ -106,6 +106,7 @@ pub struct ThresholdsConfig {
     pub cpu: LevelThresholds,
     pub ram: LevelThresholds,
     pub battery: LevelThresholds,
+    pub temp: LevelThresholds,
 }
 
 impl Default for ThresholdsConfig {
@@ -122,6 +123,10 @@ impl Default for ThresholdsConfig {
             battery: LevelThresholds {
                 elevated: 30.0,
                 high: 15.0,
+            },
+            temp: LevelThresholds {
+                elevated: 75.0,
+                high: 85.0,
             },
         }
     }
@@ -262,6 +267,13 @@ impl Config {
 
         self.thresholds.battery.elevated = self.thresholds.battery.elevated.clamp(0.0, 100.0);
         self.thresholds.battery.high = self.thresholds.battery.high.clamp(0.0, 100.0);
+
+        self.thresholds.temp.elevated = self.thresholds.temp.elevated.clamp(30.0, 100.0);
+        self.thresholds.temp.high = self
+            .thresholds
+            .temp
+            .high
+            .clamp(self.thresholds.temp.elevated, 115.0);
 
         if self.cards.toggles.is_empty() {
             self.cards.toggles = vec![
