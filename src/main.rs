@@ -1374,7 +1374,7 @@ impl CurvedSidebar {
         } else if is_pointer_near_dock || is_dock_animating {
             PollerCadence::Fast250ms
         } else {
-            PollerCadence::Relaxed1s
+            PollerCadence::Slow2s
         }
     }
 

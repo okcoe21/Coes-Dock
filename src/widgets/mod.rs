@@ -63,6 +63,9 @@ pub struct WidgetsDrawer {
     pub state_dirty: bool,
     pub state_save_at: Option<Instant>,
     pub unread_notifications: usize,
+    pub cached_mask: Option<tiny_skia::Mask>,
+    pub cached_mask_vp: Option<Rect>,
+    pub cached_mask_dim: (u32, u32),
 }
 
 impl WidgetsDrawer {
@@ -166,6 +169,9 @@ impl WidgetsDrawer {
             state_dirty: false,
             state_save_at: None,
             unread_notifications: 0,
+            cached_mask: None,
+            cached_mask_vp: None,
+            cached_mask_dim: (0, 0),
         }
     }
 
@@ -1476,13 +1482,34 @@ impl WidgetsDrawer {
         // VIEWPORT & ACTIVE PAGE CARDS
         let vp_rect = Layout::compute_viewport_rect(&bounds);
 
-        // Build tiny-skia Mask for viewport clipping
-        let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).expect("Mask creation");
-        let mut pb_vp = tiny_skia::PathBuilder::new();
-        pb_vp.push_rect(vp_rect);
-        if let Some(vp_path) = pb_vp.finish() {
-            mask.fill_path(&vp_path, FillRule::Winding, false, Transform::identity());
+        // Build or reuse cached tiny-skia Mask for viewport clipping
+        let width = pixmap.width();
+        let height = pixmap.height();
+        let mask_needs_rebuild = match (&self.cached_mask, self.cached_mask_vp, self.cached_mask_dim) {
+            (Some(_), Some(old_vp), (w, h)) => {
+                w != width
+                    || h != height
+                    || (old_vp.left() - vp_rect.left()).abs() > 0.01
+                    || (old_vp.top() - vp_rect.top()).abs() > 0.01
+                    || (old_vp.width() - vp_rect.width()).abs() > 0.01
+                    || (old_vp.height() - vp_rect.height()).abs() > 0.01
+            }
+            _ => true,
+        };
+
+        if mask_needs_rebuild {
+            let mut new_mask = tiny_skia::Mask::new(width, height).expect("Mask creation");
+            let mut pb_vp = tiny_skia::PathBuilder::new();
+            pb_vp.push_rect(vp_rect);
+            if let Some(vp_path) = pb_vp.finish() {
+                new_mask.fill_path(&vp_path, FillRule::Winding, false, Transform::identity());
+            }
+            self.cached_mask = Some(new_mask);
+            self.cached_mask_vp = Some(vp_rect);
+            self.cached_mask_dim = (width, height);
         }
+
+        let mask = self.cached_mask.as_ref().unwrap();
 
         if let Some(f) = font {
             f.set_clip(Some(vp_rect));
@@ -1522,7 +1549,7 @@ impl WidgetsDrawer {
                         hovered_action: self.hovered_action,
                         hover_opacities: &self.hover_opacities,
                         button_press_states: &self.button_press_states,
-                        mask: Some(&mask),
+                        mask: Some(mask),
                         clip_rect: Some(vp_rect),
                         is_pinned: self.is_pinned,
                         has_keyboard_focus: self.has_keyboard_focus && self.is_input_focused(),
