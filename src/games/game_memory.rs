@@ -209,7 +209,7 @@ impl GameMemory {
     }
 
     pub fn elapsed_secs(&self) -> u64 {
-        self.elapsed_time().as_secs()
+        self.elapsed_time().as_secs().min(5999)
     }
 }
 
@@ -882,5 +882,84 @@ mod tests {
             }
             other => panic!("Expected WakeAfter, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn test_memory_timer_clamps_at_9959() {
+        let mut game = GameMemory::new(None);
+        game.timer_started = true;
+        // Mock accumulated time to 7200 seconds (2 hours)
+        game.accumulated_time = Duration::from_secs(7200);
+        game.is_paused = true; // stops current run adding elapsed
+        assert_eq!(game.elapsed_secs(), 5999, "Timer must clamp at 5999 seconds (99:59)");
+    }
+
+    #[test]
+    fn test_memory_cursor_navigation_and_flip_keys() {
+        let mut game = GameMemory::with_seed(None, 42);
+        assert_eq!(game.cursor, (0, 0));
+
+        let make_key = |keysym| KeyEvent {
+            time: 0,
+            raw_code: 0,
+            keysym,
+            utf8: None,
+        };
+        let mods = Modifiers::default();
+
+        // Right -> (1, 0)
+        assert!(game.on_key(&make_key(Keysym::Right), &mods));
+        assert_eq!(game.cursor, (1, 0));
+
+        // Down -> (1, 1)
+        assert!(game.on_key(&make_key(Keysym::Down), &mods));
+        assert_eq!(game.cursor, (1, 1));
+
+        // Left -> (0, 1)
+        assert!(game.on_key(&make_key(Keysym::Left), &mods));
+        assert_eq!(game.cursor, (0, 1));
+
+        // Up -> (0, 0)
+        assert!(game.on_key(&make_key(Keysym::Up), &mods));
+        assert_eq!(game.cursor, (0, 0));
+
+        // Space flips card at (0, 0) -> index 0
+        assert_eq!(game.cards[0], CardState::FaceDown);
+        assert!(game.on_key(&make_key(Keysym::space), &mods));
+        assert!(matches!(game.cards[0], CardState::FlippingUp(_)));
+
+        // Once card 0 finishes flipping up, input unlocks
+        game.cards[0] = CardState::FaceUp;
+        assert!(!game.is_input_locked());
+
+        // Move to (1, 0) and Enter flips card at index 1
+        assert!(game.on_key(&make_key(Keysym::Right), &mods));
+        assert!(game.on_key(&make_key(Keysym::Return), &mods));
+        assert!(matches!(game.cards[1], CardState::FlippingUp(_)));
+    }
+
+    #[test]
+    fn test_memory_timer_starts_on_first_flip_and_stops_on_win() {
+        let mut game = GameMemory::with_seed(None, 42);
+        assert!(!game.timer_started);
+        assert_eq!(game.elapsed_time(), Duration::ZERO);
+
+        // First flip starts the timer
+        game.flip_card(0);
+        assert!(game.timer_started);
+        assert!(game.timer_start.is_some());
+
+        // Simulate win
+        for i in 0..16 {
+            game.cards[i] = CardState::Matched;
+        }
+        game.matches_found = 8;
+        game.update(Duration::ZERO);
+
+        assert!(game.has_won);
+        assert!(game.timer_start.is_none());
+        let final_time = game.elapsed_time();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(game.elapsed_time(), final_time, "Timer must stop advancing after win");
     }
 }

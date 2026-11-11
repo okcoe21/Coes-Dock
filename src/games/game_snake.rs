@@ -724,18 +724,72 @@ mod tests {
         snake.waiting_to_start = false;
         let rect = Rect::from_xywh(0.0, 0.0, 246.0, 246.0).unwrap();
 
-        // Down at (50, 50)
+        // Pointer down at (50, 50)
         assert!(snake.on_pointer(PointerAction::Down, (50.0, 50.0), &rect));
         assert_eq!(snake.drag_start, Some((50.0, 50.0)));
 
-        // Move to (50, 85) -> delta Y = +35 (>= 28.0) -> fires Down
-        assert!(snake.on_pointer(PointerAction::Motion, (50.0, 85.0), &rect));
-        assert_eq!(snake.input_queue.back().copied(), Some(Direction::Down));
-        // Re-anchored to (50, 85)
-        assert_eq!(snake.drag_start, Some((50.0, 85.0)));
+        // Move to (50, 77) -> delta Y = +27.0 (< 28.0 threshold) -> does NOT fire
+        assert!(!snake.on_pointer(PointerAction::Motion, (50.0, 77.0), &rect));
+        assert!(snake.input_queue.is_empty());
+        assert_eq!(snake.drag_start, Some((50.0, 50.0)));
 
-        // Move further to (85, 85) -> delta X = +35 from new origin -> fires Right
-        assert!(snake.on_pointer(PointerAction::Motion, (85.0, 85.0), &rect));
+        // Move to (50, 78.5) -> delta Y = +28.5 (>= 28.0 threshold) -> fires Down turn
+        assert!(snake.on_pointer(PointerAction::Motion, (50.0, 78.5), &rect));
+        assert_eq!(snake.input_queue.back().copied(), Some(Direction::Down));
+        // Re-anchored to (50, 78.5)
+        assert_eq!(snake.drag_start, Some((50.0, 78.5)));
+
+        // Subsequent move to (79.0, 78.5) -> delta X = +29.0 from re-anchored origin -> fires Right turn
+        assert!(snake.on_pointer(PointerAction::Motion, (79.0, 78.5), &rect));
         assert_eq!(snake.input_queue.back().copied(), Some(Direction::Right));
+        assert_eq!(snake.drag_start, Some((79.0, 78.5)));
+    }
+
+    #[test]
+    fn test_snake_repeated_direction_ignored() {
+        let mut snake = GameSnake::new(0, false);
+        // Start game with Up
+        assert!(snake.queue_turn(Direction::Up));
+        assert!(!snake.waiting_to_start);
+        assert_eq!(snake.input_queue.len(), 1);
+        assert_eq!(snake.input_queue.back().copied(), Some(Direction::Up));
+
+        // Queue Up again (synthetic repeat / rapid duplicate) -> rejected
+        assert!(!snake.queue_turn(Direction::Up));
+        assert_eq!(snake.input_queue.len(), 1);
+
+        // Queue Down (instant reverse of Up) -> rejected
+        assert!(!snake.queue_turn(Direction::Down));
+        assert_eq!(snake.input_queue.len(), 1);
+
+        // Queue Left -> accepted
+        assert!(snake.queue_turn(Direction::Left));
+        assert_eq!(snake.input_queue.len(), 2);
+
+        // Queue Left again -> rejected
+        assert!(!snake.queue_turn(Direction::Left));
+        assert_eq!(snake.input_queue.len(), 2);
+    }
+
+    #[test]
+    fn test_snake_catchup_rebases_when_lagged() {
+        let mut snake = GameSnake::new(0, false);
+        snake.waiting_to_start = false;
+
+        let now = Instant::now();
+        // Artificially simulate a severe 1000 ms stutter
+        snake.last_due = Some(now - Duration::from_millis(1000));
+        snake.next_due = Some(now - Duration::from_millis(850));
+        let initial_head = snake.body.front().copied().unwrap();
+
+        // Update advances at most 2 steps
+        let schedule = snake.update(Duration::ZERO);
+        assert!(matches!(schedule, Schedule::WakeAfter(_)));
+
+        // Snake moved exactly 2 steps forward
+        assert_eq!(snake.body.front().unwrap().col, initial_head.col + 2);
+
+        // Schedule must be rebased so next_due is strictly in the future!
+        assert!(snake.next_due.unwrap() > Instant::now());
     }
 }
