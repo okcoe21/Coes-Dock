@@ -9,11 +9,22 @@ pub static MOCK_TIME: std::sync::Mutex<Option<(String, &'static str, String)>> =
 #[cfg(test)]
 pub static MOCK_UPTIME: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+#[cfg(test)]
+thread_local! {
+    pub static THREAD_MOCK_TIME: std::cell::RefCell<Option<(String, &'static str, String)>> = const { std::cell::RefCell::new(None) };
+    pub static THREAD_MOCK_UPTIME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn get_current_time_and_date() -> (String, &'static str, String) {
     #[cfg(test)]
-    if let Ok(guard) = MOCK_TIME.lock() {
-        if let Some(ref t) = *guard {
-            return t.clone();
+    {
+        if let Some(t) = THREAD_MOCK_TIME.with(|c| c.borrow().clone()) {
+            return t;
+        }
+        if let Ok(guard) = MOCK_TIME.lock() {
+            if let Some(ref t) = *guard {
+                return t.clone();
+            }
         }
     }
 
@@ -44,9 +55,14 @@ pub fn get_current_time_and_date() -> (String, &'static str, String) {
 #[allow(dead_code)]
 pub fn get_system_uptime() -> String {
     #[cfg(test)]
-    if let Ok(guard) = MOCK_UPTIME.lock() {
-        if let Some(ref u) = *guard {
-            return u.clone();
+    {
+        if let Some(u) = THREAD_MOCK_UPTIME.with(|c| c.borrow().clone()) {
+            return u;
+        }
+        if let Ok(guard) = MOCK_UPTIME.lock() {
+            if let Some(ref u) = *guard {
+                return u.clone();
+            }
         }
     }
 
@@ -133,14 +149,18 @@ impl Card for ClockCard {
         let (time_str, am_pm, date_str) = get_current_time_and_date();
         let uptime_str = {
             #[cfg(test)]
-            if let Ok(guard) = MOCK_UPTIME.lock() {
-                if let Some(ref u) = *guard {
-                    u.clone()
+            {
+                if let Some(u) = THREAD_MOCK_UPTIME.with(|c| c.borrow().clone()) {
+                    u
+                } else if let Ok(guard) = MOCK_UPTIME.lock() {
+                    if let Some(ref u) = *guard {
+                        u.clone()
+                    } else {
+                        self.uptime.clone()
+                    }
                 } else {
                     self.uptime.clone()
                 }
-            } else {
-                self.uptime.clone()
             }
             #[cfg(not(test))]
             self.uptime.clone()

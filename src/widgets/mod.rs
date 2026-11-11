@@ -2841,6 +2841,12 @@ pub mod tests {
 
     #[test]
     fn test_is_settled_cached_vs_uncached_pixel_identity() {
+        cards::clock::THREAD_MOCK_TIME.with(|c| {
+            *c.borrow_mut() = Some(("10:45:00".to_string(), "AM", "Monday, Nov 10".to_string()));
+        });
+        cards::clock::THREAD_MOCK_UPTIME.with(|c| {
+            *c.borrow_mut() = Some("up 12h 30m".to_string());
+        });
         if let Ok(mut guard) = MOCK_TIME.lock() {
             *guard = Some(("10:45:00".to_string(), "AM", "Monday, Nov 10".to_string()));
         }
