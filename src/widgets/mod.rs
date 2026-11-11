@@ -568,6 +568,19 @@ impl WidgetsDrawer {
         false
     }
 
+    pub fn ignores_key_repeat(&self) -> bool {
+        if self.active_page == Page::Fun {
+            if let Some(cards) = self.cards.get(&Page::Fun) {
+                for card in cards {
+                    if let Some(gh) = card.as_any_game_host() {
+                        return gh.ignores_key_repeat();
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn is_mic_muted(&self) -> bool {
         if let Some(cards) = self.cards.get(&Page::Controls) {
             for card in cards {

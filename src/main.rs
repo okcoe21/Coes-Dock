@@ -457,7 +457,7 @@ pub fn dispatch_key_event(
     let handled = widgets.handle_key(event, modifiers);
     if handled {
         *needs_redraw = true;
-        if repeat_enabled && repeat_rate > 0 && is_repeatable(event, modifiers) {
+        if repeat_enabled && repeat_rate > 0 && is_repeatable(event, modifiers) && !widgets.ignores_key_repeat() {
             *repeating_key = Some(event.clone());
         } else {
             *repeating_key = None;
@@ -5137,6 +5137,95 @@ mod tests {
         assert!(processed_ondemand, "Key event must be processed when interactivity is OnDemand");
         assert!(!widgets.is_pinned, "is_pinned should be unpinned by Escape");
         assert!(interactivity_changed, "Interactivity change must be triggered by Escape unpin");
+    }
+
+    #[test]
+    fn test_drop_synthetic_key_repeats_when_game_ignores_repeat() {
+        let mut widgets = widgets::WidgetsDrawer::new();
+        widgets.switch_page(widgets::Page::Fun);
+        let mut repeating_key = None;
+        let mut needs_redraw = false;
+        let modifiers = Modifiers::default();
+        let down_key = KeyEvent {
+            time: 0,
+            raw_code: 116,
+            keysym: Keysym::Down,
+            utf8: None,
+        };
+
+        // 1. In Fun picker, ignores_key_repeat is true -> repeating_key must not be set
+        assert!(widgets.ignores_key_repeat());
+        let _ = dispatch_key_event(
+            KeyboardInteractivity::OnDemand,
+            &down_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || {},
+            || {},
+        );
+        assert!(repeating_key.is_none(), "Picker must drop synthetic key repeats");
+
+        // 2. Launch 2048: ignores_key_repeat is false -> repeating_key can be set
+        widgets.handle_click(widgets::WidgetAction::LaunchGame("2048"), 50.0, 0.0);
+        assert!(!widgets.ignores_key_repeat());
+        let _ = dispatch_key_event(
+            KeyboardInteractivity::OnDemand,
+            &down_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || {},
+            || {},
+        );
+        assert!(repeating_key.is_some(), "2048 allows repeat keys");
+        repeating_key = None;
+
+        // 3. Launch Reaction: ignores_key_repeat is true -> dropped
+        widgets.handle_click(widgets::WidgetAction::LaunchGame("Reaction"), 50.0, 0.0);
+        assert!(widgets.ignores_key_repeat());
+        let space_key = KeyEvent {
+            time: 0,
+            raw_code: 65,
+            keysym: Keysym::space,
+            utf8: Some(" ".into()),
+        };
+        let _ = dispatch_key_event(
+            KeyboardInteractivity::OnDemand,
+            &space_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || {},
+            || {},
+        );
+        assert!(repeating_key.is_none(), "Reaction Time must drop synthetic key repeats");
+
+        // 4. Launch Runner: ignores_key_repeat is true -> dropped
+        widgets.handle_click(widgets::WidgetAction::LaunchGame("Runner"), 50.0, 0.0);
+        assert!(widgets.ignores_key_repeat());
+        let _ = dispatch_key_event(
+            KeyboardInteractivity::OnDemand,
+            &space_key,
+            &modifiers,
+            &mut widgets,
+            &mut repeating_key,
+            &mut needs_redraw,
+            true,
+            25,
+            || {},
+            || {},
+        );
+        assert!(repeating_key.is_none(), "Runner must drop synthetic key repeats");
     }
 
     #[test]

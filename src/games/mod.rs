@@ -1,11 +1,15 @@
 pub mod board;
 pub mod game_2048;
 pub mod game_memory;
+pub mod game_reaction;
+pub mod game_runner;
 pub mod game_snake;
 pub mod scores;
 
 pub use game_2048::Game2048;
 pub use game_memory::GameMemory;
+pub use game_reaction::GameReaction;
+pub use game_runner::GameRunner;
 pub use game_snake::GameSnake;
 pub use scores::Scores;
 
@@ -62,6 +66,10 @@ pub trait Game: Send {
     fn best(&self) -> u32;
     fn restart(&mut self);
 
+    fn ignores_key_repeat(&self) -> bool {
+        false
+    }
+
     fn as_any_mut_2048(&mut self) -> Option<&mut Game2048> {
         None
     }
@@ -78,6 +86,18 @@ pub trait Game: Send {
         None
     }
     fn as_any_mut_memory(&mut self) -> Option<&mut GameMemory> {
+        None
+    }
+    fn as_any_reaction(&self) -> Option<&GameReaction> {
+        None
+    }
+    fn as_any_mut_reaction(&mut self) -> Option<&mut GameReaction> {
+        None
+    }
+    fn as_any_runner(&self) -> Option<&GameRunner> {
+        None
+    }
+    fn as_any_mut_runner(&mut self) -> Option<&mut GameRunner> {
         None
     }
 }
@@ -230,6 +250,8 @@ impl GameHostCard {
             let prev_snake_steps = game.as_any_snake().map_or(0, |s| s.steps_total);
             let prev_memory_anim = game.as_any_memory().map_or(false, |m| m.is_animating());
             let prev_memory_sec = game.as_any_memory().map_or(0, |m| m.elapsed_secs());
+            let prev_reaction_changed = game.as_any_reaction().map_or(false, |r| r.state_changed);
+            let prev_runner_over = game.as_any_runner().map_or(false, |r| r.state == game_runner::RunnerState::GameOver);
             let prev_score = game.score();
 
             let s = game.update(dt);
@@ -240,6 +262,10 @@ impl GameHostCard {
                     if self.scores.submit(name, score, true) {
                         self.pending_save_scores = true;
                     }
+                }
+            } else if name == "Reaction" {
+                if score > 0 && self.scores.submit(name, score, true) {
+                    self.pending_save_scores = true;
                 }
             } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
@@ -259,9 +285,17 @@ impl GameHostCard {
                 sn.steps_total != prev_snake_steps || sn.game_over || sn.has_won
             } else if let Some(mem) = game.as_any_memory() {
                 prev_memory_anim || mem.is_animating() || mem.elapsed_secs() != prev_memory_sec || mem.has_won
+            } else if let Some(react) = game.as_any_reaction() {
+                prev_reaction_changed || react.state_changed || score != prev_score
+            } else if let Some(run) = game.as_any_runner() {
+                matches!(s, Schedule::Animating) || run.state == game_runner::RunnerState::GameOver || prev_runner_over || score != prev_score
             } else {
                 matches!(s, Schedule::Animating) || score != prev_score
             };
+
+            if let Some(react_mut) = game.as_any_mut_reaction() {
+                react_mut.state_changed = false;
+            }
 
             (s, changed)
         } else {
@@ -326,6 +360,27 @@ impl GameHostCard {
     pub fn on_drawer_close(&mut self) {
         self.on_user_unpin();
     }
+
+    pub fn ignores_key_repeat(&self) -> bool {
+        if self.is_in_picker {
+            true
+        } else if let Some(ref game) = self.active_game {
+            game.ignores_key_repeat()
+        } else {
+            false
+        }
+    }
+}
+
+pub fn compute_tile_rects(left_x: f32, card_y: f32, tile_w: f32) -> Vec<Rect> {
+    let tile_h = 48.0;
+    let tile_gap = 6.0;
+    (0..5)
+        .map(|i| {
+            let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
+            Rect::from_xywh(left_x, tile_y, tile_w, tile_h).unwrap()
+        })
+        .collect()
 }
 
 impl Default for GameHostCard {
@@ -341,8 +396,8 @@ impl Card for GameHostCard {
 
     fn height(&self) -> f32 {
         if self.is_in_picker {
-            // Header (26) + 3 tiles (64 * 3 = 192) + 2 gaps (12) + bottom padding (12)
-            242.0
+            // Header (26) + 5 compact tiles (48 * 5 = 240) + 4 gaps (24) + bottom padding (10)
+            300.0
         } else {
             // Header (36) + Gap (6) + Board (246) + Gap (6) + Footer (30) + bottom padding (18)
             342.0
@@ -396,13 +451,12 @@ impl Card for GameHostCard {
         };
 
         if self.is_in_picker {
-            // --- PICKER GRID VIEW (3 TILES) ---
+            // --- PICKER GRID VIEW (5 TILES) ---
             let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c_alpha) as u8);
             f.draw_text(pixmap, "ARCADE", left_x, card_y + 17.0, 10.0, header_color, true);
 
             let tile_w = card_w - 24.0;
-            let tile_h = 64.0;
-            let tile_gap = 6.0;
+            let tile_rects = compute_tile_rects(left_x, card_y, tile_w);
 
             struct GameTileSpec {
                 name: &'static str,
@@ -411,7 +465,6 @@ impl Card for GameHostCard {
                 badge_text: &'static str,
                 badge_bg: (u8, u8, u8),
                 badge_fg: (u8, u8, u8),
-                is_lower_is_better: bool,
             }
 
             let games = [
@@ -422,16 +475,14 @@ impl Card for GameHostCard {
                     badge_text: "2048",
                     badge_bg: (237, 194, 46),
                     badge_fg: (25, 28, 38),
-                    is_lower_is_better: false,
                 },
                 GameTileSpec {
                     name: "Snake",
                     title: "Snake",
                     subtitle: "Eat & grow, don't crash",
-                    badge_text: "SNAKE",
+                    badge_text: "SNK",
                     badge_bg: (46, 204, 113),
                     badge_fg: (25, 28, 38),
-                    is_lower_is_better: false,
                 },
                 GameTileSpec {
                     name: "Memory",
@@ -440,18 +491,33 @@ impl Card for GameHostCard {
                     badge_text: "MEM",
                     badge_bg: (155, 89, 182),
                     badge_fg: (255, 255, 255),
-                    is_lower_is_better: true,
+                },
+                GameTileSpec {
+                    name: "Reaction",
+                    title: "Reaction Time",
+                    subtitle: "Test visual reflexes",
+                    badge_text: "RXN",
+                    badge_bg: (52, 152, 219),
+                    badge_fg: (255, 255, 255),
+                },
+                GameTileSpec {
+                    name: "Runner",
+                    title: "One-Button Runner",
+                    subtitle: "Jump obstacles & survive",
+                    badge_text: "RUN",
+                    badge_bg: (230, 126, 34),
+                    badge_fg: (255, 255, 255),
                 },
             ];
 
             for (i, spec) in games.iter().enumerate() {
-                let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
+                let tile_rect = &tile_rects[i];
                 let is_hover = ctx.hovered_action == Some(WidgetAction::LaunchGame(spec.name));
                 let is_retained = self.retained_games.contains_key(spec.name)
                     || self.active_game.as_ref().map_or(false, |g| g.name() == spec.name);
 
                 // Tile card background
-                if let Some(tile_p) = build_rounded_rect(left_x, tile_y, tile_w, tile_h, 7.0) {
+                if let Some(tile_p) = build_rounded_rect(tile_rect.left(), tile_rect.top(), tile_rect.width(), tile_rect.height(), 7.0) {
                     let mut p = Paint::default();
                     p.anti_alias = true;
                     if is_hover {
@@ -477,22 +543,22 @@ impl Card for GameHostCard {
                 }
 
                 // Badge (left side)
-                let badge_size = 44.0;
-                let bx = left_x + 10.0;
-                let by = tile_y + (tile_h - badge_size) / 2.0;
-                if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 6.0) {
+                let badge_size = 32.0;
+                let bx = tile_rect.left() + 8.0;
+                let by = tile_rect.top() + (tile_rect.height() - badge_size) / 2.0;
+                if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 5.0) {
                     let mut p = Paint::default();
                     p.anti_alias = true;
                     p.set_color_rgba8(spec.badge_bg.0, spec.badge_bg.1, spec.badge_bg.2, (240.0 * c_alpha) as u8);
                     pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
 
-                    let font_size = if spec.badge_text.len() > 4 { 9.0 } else { 11.5 };
+                    let font_size = if spec.badge_text.len() > 3 { 8.5 } else { 10.0 };
                     let bw = f.measure_text(spec.badge_text, font_size, true);
                     f.draw_text(
                         pixmap,
                         spec.badge_text,
                         bx + (badge_size - bw) / 2.0,
-                        by + badge_size / 2.0 + 4.0,
+                        by + badge_size / 2.0 + 3.5,
                         font_size,
                         Color::from_rgba8(spec.badge_fg.0, spec.badge_fg.1, spec.badge_fg.2, (255.0 * c_alpha) as u8),
                         true,
@@ -500,13 +566,13 @@ impl Card for GameHostCard {
                 }
 
                 // Title and subtitle
-                let tx = bx + badge_size + 10.0;
+                let tx = bx + badge_size + 9.0;
                 f.draw_text(
                     pixmap,
                     spec.title,
                     tx,
-                    tile_y + 24.0,
-                    12.0,
+                    tile_rect.top() + 18.0,
+                    11.5,
                     Color::from_rgba8(240, 245, 255, (245.0 * c_alpha) as u8),
                     true,
                 );
@@ -514,8 +580,8 @@ impl Card for GameHostCard {
                     pixmap,
                     spec.subtitle,
                     tx,
-                    tile_y + 40.0,
-                    9.5,
+                    tile_rect.top() + 33.0,
+                    9.0,
                     Color::from_rgba8(160, 175, 195, (190.0 * c_alpha) as u8),
                     false,
                 );
@@ -523,13 +589,14 @@ impl Card for GameHostCard {
                 // Best score badge
                 if let Some(best) = self.scores.get_best(spec.name) {
                     if best > 0 {
-                        let best_str = if spec.is_lower_is_better {
-                            format!("BEST: {best} moves")
-                        } else {
-                            format!("TOP: {best}")
+                        let best_str = match spec.name {
+                            "Memory" => format!("BEST: {best} moves"),
+                            "Reaction" => format!("BEST: {best} ms"),
+                            "Runner" => format!("TOP: {best} m"),
+                            _ => format!("TOP: {best}"),
                         };
                         let badge_color = Color::from_rgba8(150, 165, 185, (180.0 * c_alpha) as u8);
-                        f.draw_text_right(pixmap, &best_str, right_x - 10.0, tile_y + 22.0, 9.0, badge_color, true);
+                        f.draw_text_right(pixmap, &best_str, right_x - 8.0, tile_rect.top() + 18.0, 8.5, badge_color, true);
                     }
                 }
 
@@ -547,12 +614,14 @@ impl Card for GameHostCard {
                 } else {
                     Color::from_rgba8(180, 195, 215, (200.0 * c_alpha) as u8)
                 };
-                f.draw_text_right(pixmap, btn_label, right_x - 10.0, tile_y + 45.0, 10.0, btn_color, true);
+                f.draw_text_right(pixmap, btn_label, right_x - 8.0, tile_rect.top() + 34.0, 9.5, btn_color, true);
             }
         } else {
             // --- ACTIVE GAME VIEW ---
             let is_memory = self.active_game.as_ref().map_or(false, |g| g.name() == "Memory");
             let is_snake = self.active_game.as_ref().map_or(false, |g| g.name() == "Snake");
+            let is_reaction = self.active_game.as_ref().map_or(false, |g| g.name() == "Reaction");
+            let is_runner = self.active_game.as_ref().map_or(false, |g| g.name() == "Runner");
 
             let (score, best) = if let Some(ref game) = self.active_game {
                 (game.score(), game.best())
@@ -601,6 +670,14 @@ impl Card for GameHostCard {
                 } else {
                     "BEST --".to_string()
                 }
+            } else if is_reaction {
+                if best > 0 {
+                    format!("BEST {best} ms")
+                } else {
+                    "BEST --".to_string()
+                }
+            } else if is_runner {
+                format!("BEST {best} m")
             } else {
                 format!("BEST {best}")
             };
@@ -620,6 +697,14 @@ impl Card for GameHostCard {
             // Score / Moves Badge
             let score_str = if is_memory {
                 format!("MOVES {score}")
+            } else if is_reaction {
+                if score > 0 {
+                    format!("{score} ms")
+                } else {
+                    "TIME --".to_string()
+                }
+            } else if is_runner {
+                format!("{score} m")
             } else {
                 format!("SCORE {score}")
             };
@@ -666,6 +751,10 @@ impl Card for GameHostCard {
                 "Arrows / Enter | Click"
             } else if is_snake {
                 "Arrows / WASD / Swipe | Space"
+            } else if is_reaction {
+                "Click / Space"
+            } else if is_runner {
+                "Space / Up / Tap"
             } else {
                 "Arrows / WASD / Swipe"
             };
@@ -690,14 +779,11 @@ impl Card for GameHostCard {
 
         if self.is_in_picker {
             let tile_w = card_w - 24.0;
-            let tile_h = 64.0;
-            let tile_gap = 6.0;
-            let names = ["2048", "Snake", "Memory"];
+            let tile_rects = compute_tile_rects(left_x, card_y, tile_w);
+            let names = ["2048", "Snake", "Memory", "Reaction", "Runner"];
 
-            for (i, name) in names.iter().enumerate() {
-                let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
-                let tile_rect = Rect::from_xywh(left_x, tile_y, tile_w, tile_h).unwrap();
-                if rect_contains(&tile_rect, cx, cy) {
+            for (tile_rect, &name) in tile_rects.iter().zip(names.iter()) {
+                if rect_contains(tile_rect, cx, cy) {
                     return Some(WidgetAction::LaunchGame(name));
                 }
             }
@@ -749,6 +835,13 @@ impl Card for GameHostCard {
                             return Some(WidgetAction::GameRetry);
                         }
                     }
+                } else if let Some(grun) = game.as_any_runner() {
+                    if grun.state == game_runner::RunnerState::GameOver {
+                        let retry_rect = compute_retry_button_rect(&board_rect);
+                        if rect_contains(&retry_rect, cx, cy) {
+                            return Some(WidgetAction::GameRetry);
+                        }
+                    }
                 }
             }
         }
@@ -781,6 +874,14 @@ impl Card for GameHostCard {
                         "Memory" => {
                             let best_moves = self.scores.get_best("Memory");
                             Box::new(GameMemory::new(best_moves))
+                        }
+                        "Reaction" => {
+                            let best_ms = self.scores.get_best("Reaction");
+                            Box::new(GameReaction::new(best_ms))
+                        }
+                        "Runner" => {
+                            let best_dist = self.scores.get_best("Runner");
+                            Box::new(GameRunner::new(best_dist))
                         }
                         _ => {
                             let best = self.scores.get_best("2048").unwrap_or(0);
@@ -844,6 +945,10 @@ impl Card for GameHostCard {
                     if self.scores.submit(name, score, true) {
                         self.pending_save_scores = true;
                     }
+                }
+            } else if name == "Reaction" {
+                if score > 0 && self.scores.submit(name, score, true) {
+                    self.pending_save_scores = true;
                 }
             } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
@@ -921,6 +1026,9 @@ impl<T: Game + ?Sized> Game for Box<T> {
     fn restart(&mut self) {
         (**self).restart()
     }
+    fn ignores_key_repeat(&self) -> bool {
+        (**self).ignores_key_repeat()
+    }
     fn as_any_mut_2048(&mut self) -> Option<&mut Game2048> {
         (**self).as_any_mut_2048()
     }
@@ -930,8 +1038,26 @@ impl<T: Game + ?Sized> Game for Box<T> {
     fn as_any_snake(&self) -> Option<&GameSnake> {
         (**self).as_any_snake()
     }
+    fn as_any_mut_snake(&mut self) -> Option<&mut GameSnake> {
+        (**self).as_any_mut_snake()
+    }
     fn as_any_memory(&self) -> Option<&GameMemory> {
         (**self).as_any_memory()
+    }
+    fn as_any_mut_memory(&mut self) -> Option<&mut GameMemory> {
+        (**self).as_any_mut_memory()
+    }
+    fn as_any_reaction(&self) -> Option<&GameReaction> {
+        (**self).as_any_reaction()
+    }
+    fn as_any_mut_reaction(&mut self) -> Option<&mut GameReaction> {
+        (**self).as_any_mut_reaction()
+    }
+    fn as_any_runner(&self) -> Option<&GameRunner> {
+        (**self).as_any_runner()
+    }
+    fn as_any_mut_runner(&mut self) -> Option<&mut GameRunner> {
+        (**self).as_any_mut_runner()
     }
 }
 
@@ -950,6 +1076,10 @@ impl GameHostCard {
                     if self.scores.submit(name, score, true) {
                         self.pending_save_scores = true;
                     }
+                }
+            } else if name == "Reaction" {
+                if score > 0 && self.scores.submit(name, score, true) {
+                    self.pending_save_scores = true;
                 }
             } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
@@ -1166,12 +1296,12 @@ mod tests {
         use crate::widgets::layout::MIN_DRAWER_HEIGHT;
 
         let mut card = GameHostCard::new();
-        // 1. In picker mode: height is 242px (3 tiles)
+        // 1. In picker mode: height is 300px (5 compact tiles)
         assert!(card.is_in_picker);
-        assert_eq!(card.height(), 242.0);
+        assert_eq!(card.height(), 300.0);
 
         // 2. Active game mode: height is 342px
-        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 242.0).unwrap());
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 300.0).unwrap());
         assert!(!card.is_in_picker);
         assert_eq!(card.height(), 342.0);
 
@@ -1196,26 +1326,38 @@ mod tests {
     #[test]
     fn test_hit_testing_uses_layout_rects() {
         let mut card = GameHostCard::new();
-        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 242.0).unwrap();
+        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 300.0).unwrap();
 
-        // Picker hit-testing:
-        // Tile 0 (2048): y=126..190
+        // Picker hit-testing with compute_tile_rects:
+        // Tile 0 (2048): y=126..174
         assert_eq!(
             card.hit_test(&rect, (100.0, 150.0)),
             Some(WidgetAction::LaunchGame("2048"))
         );
-        // Tile 1 (Snake): y=196..260
+        // Tile 1 (Snake): y=180..228
         assert_eq!(
-            card.hit_test(&rect, (100.0, 210.0)),
+            card.hit_test(&rect, (100.0, 200.0)),
             Some(WidgetAction::LaunchGame("Snake"))
         );
-        // Tile 2 (Memory): y=266..330
+        // Tile 2 (Memory): y=234..282
         assert_eq!(
-            card.hit_test(&rect, (100.0, 280.0)),
+            card.hit_test(&rect, (100.0, 250.0)),
             Some(WidgetAction::LaunchGame("Memory"))
+        );
+        // Tile 3 (Reaction): y=288..336
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 300.0)),
+            Some(WidgetAction::LaunchGame("Reaction"))
+        );
+        // Tile 4 (Runner): y=342..390
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 360.0)),
+            Some(WidgetAction::LaunchGame("Runner"))
         );
         // Outside tile returns None
         assert_eq!(card.hit_test(&rect, (65.0, 110.0)), None);
+        // Gap between Tile 0 and 1: y=177
+        assert_eq!(card.hit_test(&rect, (100.0, 177.0)), None);
 
         // Switch to active game view
         card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
@@ -1235,18 +1377,22 @@ mod tests {
     }
 
     #[test]
-    fn test_three_tile_picker_layout_and_hit_testing() {
+    fn test_five_tile_picker_layout_and_hit_testing() {
         let card = GameHostCard::new();
-        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 242.0).unwrap();
-        // Gap between Tile 0 and 1: y = 193 (tile 0 ends at 190, tile 1 starts at 196)
-        assert_eq!(card.hit_test(&rect, (100.0, 193.0)), None);
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 300.0).unwrap();
+        // Gap between Tile 0 and 1: y = 177 (tile 0 ends at 174, tile 1 starts at 180)
+        assert_eq!(card.hit_test(&rect, (100.0, 177.0)), None);
 
         // Hit Tile 0 (2048)
         assert_eq!(card.hit_test(&rect, (120.0, 150.0)), Some(WidgetAction::LaunchGame("2048")));
         // Hit Tile 1 (Snake)
-        assert_eq!(card.hit_test(&rect, (120.0, 220.0)), Some(WidgetAction::LaunchGame("Snake")));
+        assert_eq!(card.hit_test(&rect, (120.0, 200.0)), Some(WidgetAction::LaunchGame("Snake")));
         // Hit Tile 2 (Memory)
-        assert_eq!(card.hit_test(&rect, (120.0, 290.0)), Some(WidgetAction::LaunchGame("Memory")));
+        assert_eq!(card.hit_test(&rect, (120.0, 250.0)), Some(WidgetAction::LaunchGame("Memory")));
+        // Hit Tile 3 (Reaction)
+        assert_eq!(card.hit_test(&rect, (120.0, 300.0)), Some(WidgetAction::LaunchGame("Reaction")));
+        // Hit Tile 4 (Runner)
+        assert_eq!(card.hit_test(&rect, (120.0, 360.0)), Some(WidgetAction::LaunchGame("Runner")));
     }
 
     #[test]
