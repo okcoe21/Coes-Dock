@@ -1223,8 +1223,20 @@ impl WidgetsDrawer {
         (changed, changed_card)
     }
 
-    pub fn render(
-        &mut self,
+    pub fn is_settled(&self) -> bool {
+        let reveal_settled = (self.progress - self.target_progress).abs() < 0.002
+            && self.velocity.abs() < 0.002;
+        let height_settled = (self.current_drawer_height - self.target_drawer_height).abs() < 0.5;
+        let scroll_settled = (self.scroll_offset - self.target_scroll_offset).abs() < 0.1;
+        let page_settled = self.page_fade >= 0.999
+            && self.card_progress.values().all(|progs| progs.iter().all(|&p| (p - 1.0).abs() < 0.001));
+        let scrollbar_settled = self.scrollbar_opacity <= 0.001 || (self.scrollbar_opacity - 1.0).abs() < 0.001;
+
+        reveal_settled && height_settled && scroll_settled && page_settled && scrollbar_settled
+    }
+
+    pub fn render_chrome(
+        &self,
         pixmap: &mut PixmapMut,
         tab_x: f32,
         tab_y: f32,
@@ -1268,83 +1280,7 @@ impl WidgetsDrawer {
             pixmap.stroke_path(&panel_p, &border_paint, &s, Transform::identity(), None);
         }
 
-        // 2. VIEWPORT & ACTIVE PAGE CARDS
-        let vp_rect = Layout::compute_viewport_rect(&bounds);
-
-        // Build tiny-skia Mask for viewport clipping
-        let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).expect("Mask creation");
-        let mut pb_vp = tiny_skia::PathBuilder::new();
-        pb_vp.push_rect(vp_rect);
-        if let Some(vp_path) = pb_vp.finish() {
-            mask.fill_path(&vp_path, FillRule::Winding, false, Transform::identity());
-        }
-
-        if let Some(f) = font {
-            f.set_clip(Some(vp_rect));
-        }
-
-        if let Some(cards) = self.cards.get(&self.active_page) {
-            let card_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
-            self.cached_rects = card_rects.clone();
-
-            let c_progs = self.card_progress.get(&self.active_page);
-
-            for (i, card) in cards.iter().enumerate() {
-                let r = &card_rects[i];
-                if r.height() <= 0.0 || !card.is_visible() {
-                    continue;
-                }
-                if r.bottom() <= vp_rect.top() || r.top() >= vp_rect.bottom() {
-                    continue;
-                }
-
-                let c_prog = if let Some(progs) = c_progs {
-                    if i < progs.len() { progs[i] } else { 1.0 }
-                } else {
-                    1.0
-                };
-
-                if c_prog > 0.01 {
-                    let c_alpha = alpha * c_prog.clamp(0.0, 1.0) * self.page_fade;
-                    let c_slide = (1.0 - c_prog.min(1.0)) * -22.0;
-
-                    let ctx = RenderCtx {
-                        palette,
-                        font,
-                        alpha,
-                        card_alpha: c_alpha,
-                        card_slide: c_slide,
-                        hovered_action: self.hovered_action,
-                        hover_opacities: &self.hover_opacities,
-                        button_press_states: &self.button_press_states,
-                        mask: Some(&mask),
-                        clip_rect: Some(vp_rect),
-                        is_pinned: self.is_pinned,
-                        has_keyboard_focus: self.has_keyboard_focus && self.is_input_focused(),
-                    };
-
-                    card.render(pixmap, r, &ctx);
-                }
-            }
-        }
-
-        if let Some(f) = font {
-            f.set_clip(None);
-        }
-
-        // 3. SLIM SCROLLBAR
-        let content_h = self.active_content_height();
-        let vp_h = vp_rect.height();
-        if content_h > vp_h && self.scrollbar_opacity > 0.01 {
-            let track_x = bounds.right() - layout::DRAWER_PADDING + 2.0;
-            let track_w = 3.0;
-            let thumb_h = (vp_h / content_h * vp_h).clamp(24.0, vp_h);
-            let max_s = content_h - vp_h;
-            let thumb_y = vp_rect.top() + (self.scroll_offset / max_s) * (vp_h - thumb_h);
-            draw::render_scrollbar(pixmap, track_x, thumb_y, track_w, thumb_h, self.scrollbar_opacity * alpha, palette);
-        }
-
-        // 4. TAB STRIP (Bottom of drawer: 4 page tabs + Pin button)
+        // 2. TAB STRIP (Bottom of drawer: 4 page tabs + Pin button)
         let ts_rect = Layout::compute_tab_strip_rect(&bounds);
         let ts_x = ts_rect.left();
         let ts_y = ts_rect.top();
@@ -1471,6 +1407,118 @@ impl WidgetsDrawer {
         let pin_cy = pin_r.top() + pin_r.height() / 2.0;
         let pin_scale = self.button_press_states.get(&pin_act).map(|s| s.scale).unwrap_or(1.0);
         draw::draw_pin_icon(pixmap, pin_cx, pin_cy, self.is_pinned, pin_scale, alpha, palette);
+    }
+
+    pub fn render_cards(
+        &mut self,
+        pixmap: &mut PixmapMut,
+        tab_x: f32,
+        tab_y: f32,
+        tab_height: f32,
+        palette: &NeobrutalistPalette,
+        font: Option<&FontEngine>,
+        dock_alpha: f32,
+    ) {
+        if self.progress < 0.01 {
+            return;
+        }
+
+        let alpha = (self.progress * dock_alpha).clamp(0.0, 1.0);
+        let bounds = self.drawer_bounds(tab_x, tab_y, tab_height);
+
+        // VIEWPORT & ACTIVE PAGE CARDS
+        let vp_rect = Layout::compute_viewport_rect(&bounds);
+
+        // Build tiny-skia Mask for viewport clipping
+        let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height()).expect("Mask creation");
+        let mut pb_vp = tiny_skia::PathBuilder::new();
+        pb_vp.push_rect(vp_rect);
+        if let Some(vp_path) = pb_vp.finish() {
+            mask.fill_path(&vp_path, FillRule::Winding, false, Transform::identity());
+        }
+
+        if let Some(f) = font {
+            f.set_clip(Some(vp_rect));
+        }
+
+        if let Some(cards) = self.cards.get(&self.active_page) {
+            let card_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+            self.cached_rects = card_rects.clone();
+
+            let c_progs = self.card_progress.get(&self.active_page);
+
+            for (i, card) in cards.iter().enumerate() {
+                let r = &card_rects[i];
+                if r.height() <= 0.0 || !card.is_visible() {
+                    continue;
+                }
+                if r.bottom() <= vp_rect.top() || r.top() >= vp_rect.bottom() {
+                    continue;
+                }
+
+                let c_prog = if let Some(progs) = c_progs {
+                    if i < progs.len() { progs[i] } else { 1.0 }
+                } else {
+                    1.0
+                };
+
+                if c_prog > 0.01 {
+                    let c_alpha = alpha * c_prog.clamp(0.0, 1.0) * self.page_fade;
+                    let c_slide = (1.0 - c_prog.min(1.0)) * -22.0;
+
+                    let ctx = RenderCtx {
+                        palette,
+                        font,
+                        alpha,
+                        card_alpha: c_alpha,
+                        card_slide: c_slide,
+                        hovered_action: self.hovered_action,
+                        hover_opacities: &self.hover_opacities,
+                        button_press_states: &self.button_press_states,
+                        mask: Some(&mask),
+                        clip_rect: Some(vp_rect),
+                        is_pinned: self.is_pinned,
+                        has_keyboard_focus: self.has_keyboard_focus && self.is_input_focused(),
+                    };
+
+                    card.render(pixmap, r, &ctx);
+                }
+            }
+        }
+
+        if let Some(f) = font {
+            f.set_clip(None);
+        }
+
+        // SLIM SCROLLBAR
+        let content_h = self.active_content_height();
+        let vp_h = vp_rect.height();
+        if content_h > vp_h && self.scrollbar_opacity > 0.01 {
+            let track_x = bounds.right() - layout::DRAWER_PADDING + 2.0;
+            let track_w = 3.0;
+            let thumb_h = (vp_h / content_h * vp_h).clamp(24.0, vp_h);
+            let max_s = content_h - vp_h;
+            let thumb_y = vp_rect.top() + (self.scroll_offset / max_s) * (vp_h - thumb_h);
+            draw::render_scrollbar(pixmap, track_x, thumb_y, track_w, thumb_h, self.scrollbar_opacity * alpha, palette);
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        pixmap: &mut PixmapMut,
+        tab_x: f32,
+        tab_y: f32,
+        tab_height: f32,
+        palette: &NeobrutalistPalette,
+        font: Option<&FontEngine>,
+        dock_alpha: f32,
+    ) {
+        if self.progress < 0.01 {
+            return;
+        }
+
+        self.render_chrome(pixmap, tab_x, tab_y, tab_height, palette, font, dock_alpha);
+        self.render_cards(pixmap, tab_x, tab_y, tab_height, palette, font, dock_alpha);
     }
 }
 
@@ -1917,6 +1965,14 @@ pub mod tests {
             font.as_ref(),
             1.0,
         );
+
+        // Verify that cached composite render produces 0 pixel delta against direct render
+        let mut cached_pixmap = tiny_skia::Pixmap::new(340, 600).expect("cached pixmap");
+        cached_pixmap.fill(tiny_skia::Color::TRANSPARENT);
+        let mut cached_mut = cached_pixmap.as_mut();
+        drawer.render_chrome(&mut cached_mut, 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+        drawer.render_cards(&mut cached_mut, 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+        assert_eq!(pixmap.data(), cached_pixmap.data(), "Cached composite render must be 100% pixel identical to direct render");
 
         let golden_path = "tests/golden/controls_golden.png";
         if !std::path::Path::new(golden_path).exists() {
@@ -2489,5 +2545,223 @@ pub mod tests {
         }
         // GameHost has keyboard focus, but NOT text input focus
         assert!(!drawer.is_text_input_focused(), "GameHostCard with focus must NOT report is_text_input_focused == true");
+    }
+
+    #[test]
+    fn test_retained_layers_stats_page_pixel_identity() {
+        let mut drawer_direct = WidgetsDrawer::new();
+        drawer_direct.progress = 1.0;
+        drawer_direct.target_progress = 1.0;
+        drawer_direct.current_drawer_height = 416.0;
+        drawer_direct.target_drawer_height = 416.0;
+        drawer_direct.switch_page(Page::Stats);
+        drawer_direct.page_fade = 1.0;
+        drawer_direct.card_progress.insert(Page::Stats, vec![1.0; 10]);
+
+        let mut drawer_cached = WidgetsDrawer::new();
+        drawer_cached.progress = 1.0;
+        drawer_cached.target_progress = 1.0;
+        drawer_cached.current_drawer_height = 416.0;
+        drawer_cached.target_drawer_height = 416.0;
+        drawer_cached.switch_page(Page::Stats);
+        drawer_cached.page_fade = 1.0;
+        drawer_cached.card_progress.insert(Page::Stats, vec![1.0; 10]);
+
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        let mut pixmap_direct = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_direct.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_direct.render(&mut pixmap_direct.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_cached.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+        drawer_cached.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        assert_eq!(pixmap_direct.data(), pixmap_cached.data(), "Stats page direct vs cached composite must be pixel identical");
+    }
+
+    #[test]
+    fn test_retained_layers_fun_picker_pixel_identity() {
+        let mut drawer_direct = WidgetsDrawer::new();
+        drawer_direct.progress = 1.0;
+        drawer_direct.target_progress = 1.0;
+        drawer_direct.current_drawer_height = 416.0;
+        drawer_direct.target_drawer_height = 416.0;
+        drawer_direct.switch_page(Page::Fun);
+        drawer_direct.page_fade = 1.0;
+        drawer_direct.card_progress.insert(Page::Fun, vec![1.0; 10]);
+
+        let mut drawer_cached = WidgetsDrawer::new();
+        drawer_cached.progress = 1.0;
+        drawer_cached.target_progress = 1.0;
+        drawer_cached.current_drawer_height = 416.0;
+        drawer_cached.target_drawer_height = 416.0;
+        drawer_cached.switch_page(Page::Fun);
+        drawer_cached.page_fade = 1.0;
+        drawer_cached.card_progress.insert(Page::Fun, vec![1.0; 10]);
+
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        let mut pixmap_direct = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_direct.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_direct.render(&mut pixmap_direct.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_cached.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+        drawer_cached.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        assert_eq!(pixmap_direct.data(), pixmap_cached.data(), "Fun picker direct vs cached composite must be pixel identical");
+    }
+
+    #[test]
+    fn test_retained_layers_active_game_pixel_identity() {
+        let mut drawer_direct = WidgetsDrawer::new();
+        drawer_direct.progress = 1.0;
+        drawer_direct.target_progress = 1.0;
+        drawer_direct.current_drawer_height = 416.0;
+        drawer_direct.target_drawer_height = 416.0;
+        drawer_direct.switch_page(Page::Fun);
+        drawer_direct.page_fade = 1.0;
+        drawer_direct.card_progress.insert(Page::Fun, vec![1.0; 10]);
+
+        // Launch Snake in both
+        if let Some(cards) = drawer_direct.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if card.id() == "game_host" {
+                    let mut dummy_rect = Rect::from_xywh(0.0, 0.0, 246.0, 246.0).unwrap();
+                    card.on_event(WidgetAction::LaunchGame("Snake"), 50.0, &mut dummy_rect);
+                }
+                if let Some(host) = card.as_any_mut_game_host() {
+                    if let Some(ref mut game) = host.active_game {
+                        if let Some(snake) = game.as_any_mut_snake() {
+                            snake.food = crate::games::game_snake::Coord { col: 5, row: 5 };
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut drawer_cached = WidgetsDrawer::new();
+        drawer_cached.progress = 1.0;
+        drawer_cached.target_progress = 1.0;
+        drawer_cached.current_drawer_height = 416.0;
+        drawer_cached.target_drawer_height = 416.0;
+        drawer_cached.switch_page(Page::Fun);
+        drawer_cached.page_fade = 1.0;
+        drawer_cached.card_progress.insert(Page::Fun, vec![1.0; 10]);
+
+        if let Some(cards) = drawer_cached.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if card.id() == "game_host" {
+                    let mut dummy_rect = Rect::from_xywh(0.0, 0.0, 246.0, 246.0).unwrap();
+                    card.on_event(WidgetAction::LaunchGame("Snake"), 50.0, &mut dummy_rect);
+                }
+                if let Some(host) = card.as_any_mut_game_host() {
+                    if let Some(ref mut game) = host.active_game {
+                        if let Some(snake) = game.as_any_mut_snake() {
+                            snake.food = crate::games::game_snake::Coord { col: 5, row: 5 };
+                        }
+                    }
+                }
+            }
+        }
+
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        let mut pixmap_direct = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_direct.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_direct.render(&mut pixmap_direct.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+        drawer_cached.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+        drawer_cached.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        assert_eq!(pixmap_direct.data(), pixmap_cached.data(), "Active game direct vs cached composite must be pixel identical");
+    }
+
+    #[test]
+    fn test_retained_layers_score_change_updates_pixels() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.progress = 1.0;
+        drawer.target_progress = 1.0;
+        drawer.switch_page(Page::Fun);
+        drawer.page_fade = 1.0;
+        drawer.card_progress.insert(Page::Fun, vec![1.0; 10]);
+
+        if let Some(cards) = drawer.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if card.id() == "game_host" {
+                    let mut dummy_rect = Rect::from_xywh(0.0, 0.0, 246.0, 246.0).unwrap();
+                    card.on_event(WidgetAction::LaunchGame("Snake"), 50.0, &mut dummy_rect);
+                }
+            }
+        }
+
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        // Render at initial score (0)
+        let mut pixmap1 = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap1.fill(tiny_skia::Color::TRANSPARENT);
+        drawer.render_cards(&mut pixmap1.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        // Advance score by mutating active game score
+        if let Some(cards) = drawer.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if let Some(host) = card.as_any_mut_game_host() {
+                    if let Some(ref mut game) = host.active_game {
+                        if let Some(snake) = game.as_any_mut_snake() {
+                            snake.score = 25;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Render at score 25
+        let mut pixmap2 = tiny_skia::Pixmap::new(340, 600).unwrap();
+        pixmap2.fill(tiny_skia::Color::TRANSPARENT);
+        drawer.render_cards(&mut pixmap2.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+        assert_ne!(pixmap1.data(), pixmap2.data(), "Score advance must update rendered pixels in the live header");
+    }
+
+    #[test]
+    fn test_retained_layers_settled_progress_sweep() {
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        for &prog in &[0.25f32, 0.50f32, 0.75f32, 1.0f32] {
+            let mut drawer_direct = WidgetsDrawer::new();
+            drawer_direct.progress = prog;
+            drawer_direct.target_progress = prog;
+            drawer_direct.page_fade = 1.0;
+
+            let mut drawer_cached = WidgetsDrawer::new();
+            drawer_cached.progress = prog;
+            drawer_cached.target_progress = prog;
+            drawer_cached.page_fade = 1.0;
+
+            let mut pixmap_direct = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_direct.fill(tiny_skia::Color::TRANSPARENT);
+            drawer_direct.render(&mut pixmap_direct.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer_cached.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+            drawer_cached.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            assert_eq!(
+                pixmap_direct.data(),
+                pixmap_cached.data(),
+                "Direct vs cached render must be pixel identical at progress {prog}"
+            );
+        }
     }
 }

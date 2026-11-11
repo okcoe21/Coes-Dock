@@ -17,6 +17,7 @@ mod config;
 mod services;
 pub mod sampler;
 pub mod games;
+pub mod render_layers;
 
 use widgets::{cards, Page, WidgetAction};
 
@@ -576,6 +577,8 @@ struct CurvedSidebar {
     notif_burst_reset: Instant,
     last_redraw_reason: Option<&'static str>,
     profiler: LoopProfiler,
+    retained_layers: render_layers::RetainedLayers,
+    last_drawer_hide: Option<Instant>,
 }
 
 pub static KDOTOOL_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1176,6 +1179,27 @@ fn draw_fallback_icon(
 }
 
 impl CurvedSidebar {
+    pub fn is_ui_settled(&self) -> bool {
+        let dock_reveal_settled = (self.revealed_progress - self.target_progress).abs() < 0.002
+            && self.revealed_velocity.abs() < 0.002;
+        let dock_height_settled = (self.current_tab_height - self.target_tab_height).abs() < 0.1
+            && self.tab_height_velocity.abs() < 0.1;
+        let hover_pill_settled = (self.hover_pill_y - self.hover_pill_target_y).abs() < 0.5
+            && (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() < 0.01;
+        let active_pill_settled = (self.active_pill_y - self.active_pill_target_y).abs() < 0.5
+            && (self.active_pill_opacity - self.active_pill_target_opacity).abs() < 0.01;
+        let keypress_settled = self.key_press_states.values().all(|s| s.phase == 0 || ((s.scale - 1.0).abs() < 0.005 && s.velocity.abs() < 0.005));
+
+        let drawer_settled = self.widgets.is_settled();
+
+        dock_reveal_settled
+            && dock_height_settled
+            && hover_pill_settled
+            && active_pill_settled
+            && keypress_settled
+            && drawer_settled
+    }
+
     pub fn set_redraw(&mut self, reason: &'static str) {
         self.needs_redraw = true;
         self.last_redraw_reason = Some(reason);
@@ -1633,6 +1657,7 @@ impl CurvedSidebar {
                         if self.last_config_mtime.map(|m| mtime > m).unwrap_or(false) {
                             self.last_config_mtime = Some(mtime);
                             self.services.reload_config(&cfg_path);
+                            self.retained_layers.invalidate_all();
                         }
                     }
                 }
@@ -2827,99 +2852,26 @@ impl CurvedSidebar {
         }
     }
 
-    pub fn draw(&mut self, qh: &QueueHandle<Self>) {
-        let width = self.width;
-        let height = self.height;
-        if !self.configured || width == 0 || height == 0 || self.layer.is_none() {
-            return;
-        }
-
-        // If a frame callback is already pending from the compositor,
-        // do not commit another buffer prematurely! Mark that a redraw is needed
-        // once the current frame is presented.
-        if self.frame_pending {
-            self.needs_redraw = true;
-            return;
-        }
-
-        let render_start = Instant::now();
-
-        let (tab_y, tab_height, _) = self.compute_layout();
-        let palette = self.palette.clone();
-        let progress = self.revealed_progress;
-        let hover_pill_y = self.hover_pill_y;
-        let hover_pill_h = self.hover_pill_h;
-        let hover_pill_opacity = self.hover_pill_opacity;
-        let active_pill_y = self.active_pill_y;
-        let active_pill_h = self.active_pill_h;
-        let active_pill_opacity = self.active_pill_opacity;
-        let divider2_opacity = self.divider2_opacity;
-
-        let max_slide = TAB_WIDTH;
-        let slide_x = (progress - 1.0) * max_slide;
-
-        let active_press_scale = self.items.iter().find(|it| it.is_active)
-            .and_then(|it| self.key_press_states.get(&it.id))
-            .map(|s| s.scale)
-            .unwrap_or(1.0);
-
-        let rendered_items: Vec<(Rect, String, String, bool, bool, bool, bool, f32, f32)> = self
-            .items
-            .iter()
-            .enumerate()
-            .map(|(i, item)| {
-                let rect = self.item_rect(i);
-                let item_center_y = rect.top() + rect.height() / 2.0;
-                let pill_center_y = hover_pill_y + ITEM_SIZE / 2.0;
-                let active_center_y = active_pill_y + ITEM_SIZE / 2.0;
-                let dist = (item_center_y - pill_center_y).abs();
-                let active_dist = (item_center_y - active_center_y).abs();
-                let icon_highlighted = (active_dist < ITEM_SIZE * 0.55 && active_pill_opacity > 0.35)
-                    || (dist < ITEM_SIZE * 0.55 && hover_pill_opacity > 0.35);
-                let press_scale = self.key_press_states.get(&item.id).map(|s| s.scale).unwrap_or(1.0);
-                (
-                    rect,
-                    item.id.clone(),
-                    item.icon.clone(),
-                    item.is_menu,
-                    item.is_running,
-                    item.is_active,
-                    icon_highlighted,
-                    item.entry_progress,
-                    press_scale,
-                )
-            })
-            .collect();
-
-        let div2_y = if self.items.len() > 8 {
-            Some(self.item_rect(8).bottom() + 4.0)
-        } else {
-            None
-        };
-
-        let t_buf_start = Instant::now();
-        let stride = width as i32 * 4;
-        let (buffer, canvas) = match self
-            .pool
-            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
-        {
-            Ok(res) => res,
-            Err(e) => {
-                eprintln!("Failed to create buffer: {e}");
-                return;
-            }
-        };
-        let t_buf = t_buf_start.elapsed();
-
-        let t_clear_start = Instant::now();
-        canvas.fill(0);
-        let t_clear = t_clear_start.elapsed();
-
-        let canvas_ptr = canvas.as_ptr() as usize;
-        let mut pixmap = PixmapMut::from_bytes(canvas, width, height).expect("pixmap buffer");
-
-        let t_dock_start = Instant::now();
-
+    fn render_dock_elements(
+        icon_cache: &HashMap<String, Option<tiny_skia::Pixmap>>,
+        pixmap: &mut PixmapMut,
+        tab_y: f32,
+        tab_height: f32,
+        slide_x: f32,
+        progress: f32,
+        palette: &NeobrutalistPalette,
+        rendered_items: &[(Rect, String, String, bool, bool, bool, bool, f32, f32)],
+        div2_y: Option<f32>,
+        active_press_scale: f32,
+        hovered_press_scale: f32,
+        hover_pill_y: f32,
+        hover_pill_h: f32,
+        hover_pill_opacity: f32,
+        active_pill_y: f32,
+        active_pill_h: f32,
+        active_pill_opacity: f32,
+        divider2_opacity: f32,
+    ) {
         let build_silhouette = |ox: f32, oy: f32| -> Option<tiny_skia::Path> {
             let mut pb = PathBuilder::new();
             let base_x = slide_x + ox;
@@ -3021,7 +2973,7 @@ impl CurvedSidebar {
             }
 
             // 1. Base resting tiles for all items
-            for (rect, _, _, is_menu, _, _is_active, _, entry_prog, press_scale) in &rendered_items {
+            for (rect, _, _, is_menu, _, _is_active, _, entry_prog, press_scale) in rendered_items {
                 if *entry_prog < 0.01 {
                     continue;
                 }
@@ -3143,58 +3095,26 @@ impl CurvedSidebar {
                 if let Some(pill_p) = pill_pb.finish() {
                     let mut pill_paint = Paint::default();
                     pill_paint.anti_alias = true;
-                    pill_paint.set_color_rgba8(255, 255, 255, (38.0 * pill_alpha) as u8);
+                    let fill_alpha = if active_press_scale < 0.95 { 55.0 } else { 35.0 };
+                    pill_paint.set_color_rgba8(ar, ag, ab, (fill_alpha * pill_alpha) as u8);
                     pixmap.fill_path(&pill_p, &pill_paint, FillRule::Winding, Transform::identity(), None);
 
                     let mut border_paint = Paint::default();
                     border_paint.anti_alias = true;
-                    border_paint.set_color_rgba8(ar, ag, ab, (220.0 * pill_alpha) as u8);
+                    border_paint.set_color_rgba8(ar, ag, ab, (240.0 * pill_alpha) as u8);
                     let mut stroke = Stroke::default();
-                    stroke.width = 1.4;
+                    stroke.width = 1.5;
                     pixmap.stroke_path(&pill_p, &border_paint, &stroke, Transform::identity(), None);
-                }
-
-                // Fluid active vertical indicator bar on left edge
-                let bar_h = (ph - 14.0 * active_press_scale).max(4.0);
-                let bar_y = py + (ph - bar_h) / 2.0;
-                let bar_w = 2.5f32;
-                let bar_x = px - 3.0;
-                let br = 1.25f32;
-
-                let mut bar_pb = PathBuilder::new();
-                bar_pb.move_to(bar_x + br, bar_y);
-                bar_pb.line_to(bar_x + bar_w - br, bar_y);
-                bar_pb.quad_to(bar_x + bar_w, bar_y, bar_x + bar_w, bar_y + br);
-                bar_pb.line_to(bar_x + bar_w, bar_y + bar_h - br);
-                bar_pb.quad_to(bar_x + bar_w, bar_y + bar_h, bar_x + bar_w - br, bar_y + bar_h);
-                bar_pb.line_to(bar_x + br, bar_y + bar_h);
-                bar_pb.quad_to(bar_x, bar_y + bar_h, bar_x, bar_y + bar_h - br);
-                bar_pb.line_to(bar_x, bar_y + br);
-                bar_pb.quad_to(bar_x, bar_y, bar_x + br, bar_y);
-                bar_pb.close();
-
-                if let Some(bar_p) = bar_pb.finish() {
-                    let mut bar_paint = Paint::default();
-                    bar_paint.anti_alias = true;
-                    bar_paint.set_color_rgba8(ar, ag, ab, (255.0 * pill_alpha) as u8);
-                    pixmap.fill_path(&bar_p, &bar_paint, FillRule::Winding, Transform::identity(), None);
                 }
             }
 
-            // 3. FLUID CRAWLING HOVER PILL across items
+            // 3. FLUID HOVER HIGHLIGHT PILL
             if hover_pill_opacity > 0.01 {
                 let pill_alpha = item_alpha * hover_pill_opacity;
                 let pill_x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0 + slide_x;
                 let pill_w = ITEM_SIZE;
                 let pill_h = hover_pill_h;
                 let pill_y = hover_pill_y - (pill_h - ITEM_SIZE) * 0.5;
-
-                // Scale hover pill if hovered item is being pressed
-                let hovered_press_scale = self.hovered_item
-                    .and_then(|idx| self.items.get(idx))
-                    .and_then(|it| self.key_press_states.get(&it.id))
-                    .map(|s| s.scale)
-                    .unwrap_or(1.0);
 
                 let pill_cx = pill_x + pill_w / 2.0;
                 let pill_cy = pill_y + pill_h / 2.0;
@@ -3262,9 +3182,9 @@ impl CurvedSidebar {
                 }
             }
 
-            // 3. Draw active/running indicators and app icons on top
+            // 4. Draw active/running indicators and app icons on top
             for (rect, _, icon, _, is_running, is_active, icon_highlighted, entry_prog, press_scale) in rendered_items {
-                if entry_prog < 0.01 {
+                if *entry_prog < 0.01 {
                     continue;
                 }
                 let effective_alpha = item_alpha * entry_prog;
@@ -3273,15 +3193,14 @@ impl CurvedSidebar {
                 let cx = rect.left() + slide_x + rect.width() / 2.0;
                 let cy = rect.top() + y_offset + rect.height() / 2.0;
 
-                let w = rect.width() * press_scale;
+                let _w = rect.width() * press_scale;
                 let h = rect.height() * press_scale;
-                let _x = cx - w / 2.0;
                 let y = cy - h / 2.0;
 
                 // RUNNING TASKBAR INDICATORS (Pills for running apps: active is elongated glow, inactive is compact dot)
-                if is_running {
-                    let dot_w = (if is_active { 11.0 } else { 5.0 }) * press_scale;
-                    let dot_h = (if is_active { 2.6 } else { 2.4 }) * press_scale;
+                if *is_running {
+                    let dot_w = (if *is_active { 11.0 } else { 5.0 }) * press_scale;
+                    let dot_h = (if *is_active { 2.6 } else { 2.4 }) * press_scale;
                     let dot_r = dot_h / 2.0;
                     let dot_y = y + h - (3.5 * press_scale).max(2.0);
                     let dot_x = cx - dot_w / 2.0;
@@ -3304,16 +3223,193 @@ impl CurvedSidebar {
                         let ar = (palette.accent_primary.red() * 255.0) as u8;
                         let ag = (palette.accent_primary.green() * 255.0) as u8;
                         let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                        let alpha = if is_active { 255.0 } else { 190.0 };
+                        let alpha = if *is_active { 255.0 } else { 190.0 };
                         dot_paint.set_color_rgba8(ar, ag, ab, (alpha * effective_alpha) as u8);
                         pixmap.fill_path(&dot_p, &dot_paint, FillRule::Winding, Transform::identity(), None);
                     }
                 }
 
                 // Draw clean modern icon on top with mechanical scale transform
-                let cached = self.icon_cache.get(&icon).and_then(|opt| opt.as_ref());
-                Self::draw_app_icon(&mut pixmap, &icon, cached, cx, cy, icon_highlighted, effective_alpha, press_scale);
+                let cached = icon_cache.get(icon).and_then(|opt| opt.as_ref());
+                Self::draw_app_icon(pixmap, icon, cached, cx, cy, *icon_highlighted, effective_alpha, *press_scale);
             }
+        }
+    }
+
+    pub fn draw(&mut self, qh: &QueueHandle<Self>) {
+        let width = self.width;
+        let height = self.height;
+        if !self.configured || width == 0 || height == 0 || self.layer.is_none() {
+            return;
+        }
+
+        // If a frame callback is already pending from the compositor,
+        // do not commit another buffer prematurely! Mark that a redraw is needed
+        // once the current frame is presented.
+        if self.frame_pending {
+            self.needs_redraw = true;
+            return;
+        }
+
+        let render_start = Instant::now();
+
+        let (tab_y, tab_height, _) = self.compute_layout();
+        let palette = self.palette.clone();
+        let progress = self.revealed_progress;
+        let hover_pill_y = self.hover_pill_y;
+        let hover_pill_h = self.hover_pill_h;
+        let hover_pill_opacity = self.hover_pill_opacity;
+        let active_pill_y = self.active_pill_y;
+        let active_pill_h = self.active_pill_h;
+        let active_pill_opacity = self.active_pill_opacity;
+        let divider2_opacity = self.divider2_opacity;
+
+        let max_slide = TAB_WIDTH;
+        let slide_x = (progress - 1.0) * max_slide;
+
+        let active_press_scale = self.items.iter().find(|it| it.is_active)
+            .and_then(|it| self.key_press_states.get(&it.id))
+            .map(|s| s.scale)
+            .unwrap_or(1.0);
+
+        let rendered_items: Vec<(Rect, String, String, bool, bool, bool, bool, f32, f32)> = self
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let rect = self.item_rect(i);
+                let item_center_y = rect.top() + rect.height() / 2.0;
+                let pill_center_y = hover_pill_y + ITEM_SIZE / 2.0;
+                let active_center_y = active_pill_y + ITEM_SIZE / 2.0;
+                let dist = (item_center_y - pill_center_y).abs();
+                let active_dist = (item_center_y - active_center_y).abs();
+                let icon_highlighted = (active_dist < ITEM_SIZE * 0.55 && active_pill_opacity > 0.35)
+                    || (dist < ITEM_SIZE * 0.55 && hover_pill_opacity > 0.35);
+                let press_scale = self.key_press_states.get(&item.id).map(|s| s.scale).unwrap_or(1.0);
+                (
+                    rect,
+                    item.id.clone(),
+                    item.icon.clone(),
+                    item.is_menu,
+                    item.is_running,
+                    item.is_active,
+                    icon_highlighted,
+                    item.entry_progress,
+                    press_scale,
+                )
+            })
+            .collect();
+
+        let div2_y = if self.items.len() > 8 {
+            Some(self.item_rect(8).bottom() + 4.0)
+        } else {
+            None
+        };
+
+        let hovered_press_scale = self.hovered_item
+            .and_then(|idx| self.items.get(idx))
+            .and_then(|it| self.key_press_states.get(&it.id))
+            .map(|s| s.scale)
+            .unwrap_or(1.0);
+
+        let settled = self.is_ui_settled();
+        if settled && !self.retained_layers.was_settled {
+            self.retained_layers.invalidate_all();
+        }
+        self.retained_layers.was_settled = settled;
+
+        let use_cache = self.retained_layers.enabled && settled;
+        let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
+
+        if use_cache && !self.retained_layers.is_valid(width, height) {
+            let mut static_pixmap = tiny_skia::Pixmap::new(width, height).expect("static cache pixmap");
+            Self::render_dock_elements(
+                &self.icon_cache,
+                &mut static_pixmap.as_mut(),
+                tab_y,
+                tab_height,
+                slide_x,
+                progress,
+                &palette,
+                &rendered_items,
+                div2_y,
+                active_press_scale,
+                hovered_press_scale,
+                hover_pill_y,
+                hover_pill_h,
+                hover_pill_opacity,
+                active_pill_y,
+                active_pill_h,
+                active_pill_opacity,
+                divider2_opacity,
+            );
+            if self.widgets.progress > 0.005 || self.widgets.target_progress > 0.0 {
+                self.widgets.render_chrome(
+                    &mut static_pixmap.as_mut(),
+                    TAB_WIDTH,
+                    tab_y,
+                    tab_height,
+                    &palette,
+                    self.font_engine.as_ref(),
+                    item_alpha,
+                );
+            }
+            self.retained_layers.static_cache = Some(static_pixmap);
+            self.retained_layers.static_cache_valid = true;
+        }
+
+        let t_buf_start = Instant::now();
+        let stride = width as i32 * 4;
+        let (buffer, canvas) = match self
+            .pool
+            .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+        {
+            Ok(res) => res,
+            Err(e) => {
+                eprintln!("Failed to create buffer: {e}");
+                return;
+            }
+        };
+        let t_buf = t_buf_start.elapsed();
+
+        let canvas_ptr = canvas.as_ptr() as usize;
+
+        let mut t_clear = Duration::ZERO;
+        let t_dock_start = Instant::now();
+        if use_cache {
+            render_layers::RetainedLayers::composite_method_b(
+                canvas,
+                self.retained_layers.static_cache.as_ref().unwrap(),
+            );
+        } else {
+            let t_clear_start = Instant::now();
+            canvas.fill(0);
+            t_clear = t_clear_start.elapsed();
+        }
+
+        let mut pixmap = PixmapMut::from_bytes(canvas, width, height).expect("pixmap buffer");
+
+        if !use_cache {
+            Self::render_dock_elements(
+                &self.icon_cache,
+                &mut pixmap,
+                tab_y,
+                tab_height,
+                slide_x,
+                progress,
+                &palette,
+                &rendered_items,
+                div2_y,
+                active_press_scale,
+                hovered_press_scale,
+                hover_pill_y,
+                hover_pill_h,
+                hover_pill_opacity,
+                active_pill_y,
+                active_pill_h,
+                active_pill_opacity,
+                divider2_opacity,
+            );
         }
         let t_dock = t_dock_start.elapsed();
 
@@ -3321,16 +3417,27 @@ impl CurvedSidebar {
         let t_drawer_start = Instant::now();
         if self.widgets.progress > 0.005 || self.widgets.target_progress > 0.0 {
             self.widgets.has_keyboard_focus = self.keyboard_focused;
-            let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
-            self.widgets.render(
-                &mut pixmap,
-                TAB_WIDTH,
-                tab_y,
-                tab_height,
-                &palette,
-                self.font_engine.as_ref(),
-                item_alpha,
-            );
+            if use_cache {
+                self.widgets.render_cards(
+                    &mut pixmap,
+                    TAB_WIDTH,
+                    tab_y,
+                    tab_height,
+                    &palette,
+                    self.font_engine.as_ref(),
+                    item_alpha,
+                );
+            } else {
+                self.widgets.render(
+                    &mut pixmap,
+                    TAB_WIDTH,
+                    tab_y,
+                    tab_height,
+                    &palette,
+                    self.font_engine.as_ref(),
+                    item_alpha,
+                );
+            }
         }
         let t_drawer = t_drawer_start.elapsed();
 
@@ -3657,8 +3764,13 @@ impl LayerShellHandler for CurvedSidebar {
         let w = NonZeroU32::new(configure.new_size.0).map_or(SURFACE_WIDTH, NonZeroU32::get);
         let h = NonZeroU32::new(configure.new_size.1).map_or(1080, NonZeroU32::get);
 
-        self.width = w;
-        self.height = h;
+        if self.width != w || self.height != h {
+            self.width = w;
+            self.height = h;
+            self.retained_layers.free_caches();
+        } else {
+            self.retained_layers.invalidate_all();
+        }
 
         self.configured = true;
         self.frame_pending = false;
@@ -4301,6 +4413,8 @@ fn main() {
         notif_burst_reset: Instant::now(),
         last_redraw_reason: None,
         profiler: LoopProfiler::new(),
+        retained_layers: render_layers::RetainedLayers::new(),
+        last_drawer_hide: None,
     };
 
     // Synchronize outputs with Wayland compositor (two roundtrips to receive globals and properties)
@@ -4347,18 +4461,35 @@ fn main() {
 
         if win_changed {
             sidebar.set_redraw("win_changed");
+            sidebar.retained_layers.invalidate_all();
         }
         if wp_changed {
             sidebar.set_redraw("wp_changed");
+            sidebar.retained_layers.invalidate_all();
         }
         if retract_changed {
             sidebar.set_redraw("retract_changed");
+            sidebar.retained_layers.invalidate_all();
         }
         if output_changed {
             sidebar.set_redraw("output_changed");
+            sidebar.retained_layers.free_caches();
         }
 
         let now = Instant::now();
+
+        // Drop retained caches if drawer has been hidden for more than 30s
+        if sidebar.widgets.progress < 0.005 && sidebar.widgets.target_progress == 0.0 {
+            match sidebar.last_drawer_hide {
+                None => sidebar.last_drawer_hide = Some(now),
+                Some(hide_time) if hide_time.elapsed() > Duration::from_secs(30) => {
+                    sidebar.retained_layers.free_caches();
+                }
+                _ => {}
+            }
+        } else {
+            sidebar.last_drawer_hide = None;
+        }
 
         if sidebar.widgets.progress >= 0.01 && !sidebar.animating {
             let (ticked, card_reason) = sidebar.widgets.tick(now, true);
