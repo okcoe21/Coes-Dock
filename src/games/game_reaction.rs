@@ -60,6 +60,9 @@ impl GameReaction {
     }
 
     pub fn generate_delay(&mut self) -> Duration {
+        if std::env::var_os("CURVED_SIDEBAR_TEST_REACTION_WAIT").is_some() {
+            return Duration::from_secs(60);
+        }
         // Uniform random delay between 1000 ms and 4000 ms (inclusive)
         let ms = 1000 + (self.rng.next_u64() % 3001);
         Duration::from_millis(ms)

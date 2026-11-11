@@ -223,7 +223,7 @@ impl GameRunner {
         }
 
         // 5. Collision detection
-        if self.check_collision() {
+        if self.check_collision() && std::env::var_os("CURVED_SIDEBAR_RUNNER_INVINCIBLE").is_none() {
             self.state = RunnerState::GameOver;
         }
     }
@@ -494,15 +494,26 @@ impl Game for GameRunner {
     }
 
     fn on_key(&mut self, event: &KeyEvent, _modifiers: &Modifiers) -> bool {
-        if event.keysym == Keysym::space || event.keysym == Keysym::Up || event.keysym == Keysym::Return {
-            self.handle_action()
-        } else {
-            false
+        match event.keysym {
+            Keysym::space | Keysym::Up | Keysym::Return => self.handle_action(),
+            Keysym::p | Keysym::P => {
+                if self.state == RunnerState::Running {
+                    self.pause();
+                    true
+                } else if self.state == RunnerState::Paused {
+                    self.resume();
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
         }
     }
 
     fn on_pointer(&mut self, action: PointerAction, pos: (f32, f32), rect: &Rect) -> bool {
-        if action == PointerAction::Down && rect_contains(rect, pos.0, pos.1) {
+        let runner_strip = Rect::from_xywh(rect.left(), rect.top(), 246.0, 120.0).unwrap();
+        if action == PointerAction::Down && rect_contains(&runner_strip, pos.0, pos.1) {
             self.handle_action()
         } else {
             false

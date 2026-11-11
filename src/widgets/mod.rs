@@ -1057,7 +1057,8 @@ impl WidgetsDrawer {
                     }
                 }
             }
-            WidgetAction::LaunchGame(_) => {
+            WidgetAction::LaunchGame(name) => {
+                eprintln!("[GAME] Launching game: {name}");
                 let mut should_pin = false;
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
                     if self.cached_rects.len() != cards.len() {
@@ -1081,6 +1082,7 @@ impl WidgetsDrawer {
                 self.target_drawer_height = self.compute_page_height(self.active_page);
             }
             WidgetAction::GameBack => {
+                eprintln!("[GAME] Back to picker");
                 let mut restore_pin = self.is_pinned;
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
                     if self.cached_rects.len() != cards.len() {
