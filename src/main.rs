@@ -326,7 +326,7 @@ fn is_repeatable(event: &KeyEvent, modifiers: &Modifiers) -> bool {
         return false;
     }
     match event.keysym {
-        Keysym::BackSpace | Keysym::Delete | Keysym::Left | Keysym::Right | Keysym::Home | Keysym::End => true,
+        Keysym::BackSpace | Keysym::Delete | Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::Home | Keysym::End => true,
         Keysym::Escape | Keysym::Tab | Keysym::Return | Keysym::KP_Enter => false,
         Keysym::Shift_L | Keysym::Shift_R | Keysym::Control_L | Keysym::Control_R
         | Keysym::Alt_L | Keysym::Alt_R | Keysym::Super_L | Keysym::Super_R
@@ -581,7 +581,15 @@ impl LoopProfiler {
             buffer_addrs: HashSet::new(),
         }
     }
+}
 
+impl Default for LoopProfiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LoopProfiler {
     pub fn record_timeout(&mut self, timeout: i32) {
         if !self.enabled {
             return;
@@ -738,14 +746,18 @@ pub fn next_action(mut state: PacingState, now: Instant) -> NextAction {
             };
         }
 
-        if elapsed >= target_interval {
+        // Allow a small jitter tolerance (2ms) so compositor frame callbacks arriving
+        // at nominal refresh intervals (e.g. 16.6ms or 33.3ms) don't slip into the next
+        // vblank cycle due to sub-millisecond scheduling jitter.
+        let tolerance = Duration::from_millis(2);
+        if elapsed + tolerance >= target_interval {
             return NextAction {
                 render_now: true,
                 poll_timeout: Duration::ZERO,
                 drop_lost_frame,
             };
         } else {
-            let rem = target_interval - elapsed;
+            let rem = target_interval.saturating_sub(elapsed + tolerance);
             return NextAction {
                 render_now: false,
                 poll_timeout: rem,
@@ -4162,7 +4174,7 @@ fn main() {
         let timeout = if action.poll_timeout == Duration::ZERO {
             0
         } else {
-            ((action.poll_timeout.as_micros() + 999) / 1000).min(i32::MAX as u128) as i32
+            action.poll_timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
         };
 
         let notifier_fd = sidebar.services.notifier_fd();
@@ -4410,6 +4422,22 @@ mod tests {
             utf8: None,
         };
         assert!(is_repeatable(&bs_event, &no_mods));
+
+        let up_event = KeyEvent {
+            time: 0,
+            raw_code: 111,
+            keysym: Keysym::Up,
+            utf8: None,
+        };
+        assert!(is_repeatable(&up_event, &no_mods));
+
+        let down_event = KeyEvent {
+            time: 0,
+            raw_code: 116,
+            keysym: Keysym::Down,
+            utf8: None,
+        };
+        assert!(is_repeatable(&down_event, &no_mods));
 
         let esc_event = KeyEvent {
             time: 0,

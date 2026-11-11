@@ -490,6 +490,10 @@ impl Game for Game2048 {
             return Schedule::Idle;
         }
 
+        if std::env::var_os("CURVED_SIDEBAR_CONTINUOUS_ANIM").is_some() {
+            return Schedule::Animating;
+        }
+
         if let Some(start) = self.anim_start {
             let elapsed = start.elapsed();
             if elapsed < self.anim_duration {
