@@ -702,7 +702,7 @@ impl LoopProfiler {
             return;
         }
         let elapsed = self.window_start.elapsed();
-        if elapsed < Duration::from_secs(5) {
+        if elapsed < Duration::from_secs(1) {
             return;
         }
         let secs = elapsed.as_secs_f64();
@@ -811,6 +811,69 @@ impl LoopProfiler {
         self.time_buf_create_us = 0;
         self.time_commit_us = 0;
         self.time_poll_blocked_us = 0;
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct EmptyWakeGuard {
+    pub consecutive_empty: u32,
+    pub window_start: Instant,
+    pub last_warn: Option<Instant>,
+    pub backoff_active: bool,
+}
+
+impl EmptyWakeGuard {
+    pub fn new() -> Self {
+        Self {
+            consecutive_empty: 0,
+            window_start: Instant::now(),
+            last_warn: None,
+            backoff_active: false,
+        }
+    }
+
+    pub fn record_wake(&mut self, rendered: bool, now: Instant, profile_enabled: bool) {
+        if rendered {
+            self.consecutive_empty = 0;
+            self.window_start = now;
+            self.backoff_active = false;
+            return;
+        }
+
+        if now.saturating_duration_since(self.window_start) > Duration::from_millis(100) {
+            self.consecutive_empty = 0;
+            self.window_start = now;
+            self.backoff_active = false;
+        }
+
+        self.consecutive_empty += 1;
+        if self.consecutive_empty > 20 {
+            self.backoff_active = true;
+            if profile_enabled {
+                let should_warn = match self.last_warn {
+                    Some(last) => now.saturating_duration_since(last) >= Duration::from_secs(60),
+                    None => true,
+                };
+                if should_warn {
+                    eprintln!("[SIDEBAR WARN] High frequency empty wakes (> 20 in 100ms), backing off poll timeout by 10ms");
+                    self.last_warn = Some(now);
+                }
+            }
+        }
+    }
+
+    pub fn adjust_timeout(&self, timeout_ms: i32) -> i32 {
+        if self.backoff_active {
+            timeout_ms.max(10)
+        } else {
+            timeout_ms
+        }
+    }
+}
+
+impl Default for EmptyWakeGuard {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -938,7 +1001,7 @@ pub fn next_action(mut state: PacingState, now: Instant) -> NextAction {
 
     // Idle: no render
     let timeout = match state.game_schedule {
-        games::Schedule::WakeAfter(dur) => dur.min(state.idle_timeout),
+        games::Schedule::WakeAfter(dur) => dur.max(Duration::from_millis(1)).min(state.idle_timeout),
         _ => state.idle_timeout,
     };
 
@@ -1180,15 +1243,20 @@ fn draw_fallback_icon(
 
 impl CurvedSidebar {
     pub fn is_ui_settled(&self) -> bool {
-        let dock_reveal_settled = (self.revealed_progress - self.target_progress).abs() < 0.002
-            && self.revealed_velocity.abs() < 0.002;
-        let dock_height_settled = (self.current_tab_height - self.target_tab_height).abs() < 0.1
-            && self.tab_height_velocity.abs() < 0.1;
+        let dock_reveal_settled = (self.revealed_progress - self.target_progress).abs() < 0.005
+            && self.revealed_velocity.abs() < 0.005;
+        let dock_height_settled = (self.current_tab_height - self.target_tab_height).abs() < 0.5
+            && self.tab_height_velocity.abs() < 0.5;
         let hover_pill_settled = (self.hover_pill_y - self.hover_pill_target_y).abs() < 0.5
-            && (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() < 0.01;
+            && (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() < 0.02;
         let active_pill_settled = (self.active_pill_y - self.active_pill_target_y).abs() < 0.5
-            && (self.active_pill_opacity - self.active_pill_target_opacity).abs() < 0.01;
-        let keypress_settled = self.key_press_states.values().all(|s| s.phase == 0 || ((s.scale - 1.0).abs() < 0.005 && s.velocity.abs() < 0.005));
+            && (self.active_pill_opacity - self.active_pill_target_opacity).abs() < 0.02;
+        let keypress_settled = self.key_press_states.values().all(|s| s.phase == 0 || ((s.scale - 1.0).abs() < 0.01 && s.velocity.abs() < 0.01));
+        let divider2_settled = {
+            let target_div2 = if !self.unpinned_items.is_empty() { 1.0 } else { 0.0 };
+            (self.divider2_opacity - target_div2).abs() < 0.02
+        };
+        let unpinned_fade_settled = self.unpinned_items.iter().all(|it| (it.entry_progress - 1.0).abs() < 0.02);
 
         let drawer_settled = self.widgets.is_settled();
 
@@ -1197,6 +1265,8 @@ impl CurvedSidebar {
             && hover_pill_settled
             && active_pill_settled
             && keypress_settled
+            && divider2_settled
+            && unpinned_fade_settled
             && drawer_settled
     }
 
@@ -1221,6 +1291,14 @@ impl CurvedSidebar {
             if rem < min_t {
                 min_t = rem;
                 reason = IdleCapReason::WidgetsRetract;
+            }
+        }
+
+        if let Some(fade_at) = self.widgets.scrollbar_fade_at {
+            let rem = fade_at.saturating_duration_since(now).max(Duration::from_millis(1));
+            if rem < min_t {
+                min_t = rem;
+                reason = IdleCapReason::ScrollbarFade;
             }
         }
 
@@ -1252,6 +1330,7 @@ impl CurvedSidebar {
                 Page::Fun => {
                     let sched = self.widgets.game_schedule();
                     if let games::Schedule::WakeAfter(dur) = sched {
+                        let dur = dur.max(Duration::from_millis(1));
                         if dur < min_t {
                             min_t = dur;
                             reason = IdleCapReason::GameWakeAfter;
@@ -2127,8 +2206,8 @@ impl CurvedSidebar {
 
         // 1. Fluid crawl towards target Y position (relaxed, buttery smooth glide)
         let dy = self.hover_pill_target_y - self.hover_pill_y;
-        if dy.abs() > 0.20 {
-            self.hover_pill_y += dy * 0.10;
+        if dy.abs() > 0.5 {
+            self.hover_pill_y += dy * 0.20;
             still_animating = true;
         } else {
             self.hover_pill_y = self.hover_pill_target_y;
@@ -2137,20 +2216,20 @@ impl CurvedSidebar {
         // 2. Liquid stretch calculation
         let target_h = ITEM_SIZE + (dy.abs() * 0.16).min(10.0);
         let dh = target_h - self.hover_pill_h;
-        if dh.abs() > 0.20 {
-            self.hover_pill_h += dh * 0.12;
+        if dh.abs() > 0.5 {
+            self.hover_pill_h += dh * 0.20;
             still_animating = true;
         } else {
             self.hover_pill_h = target_h;
-            if (self.hover_pill_h - ITEM_SIZE).abs() > 0.2 {
+            if (self.hover_pill_h - ITEM_SIZE).abs() > 0.5 {
                 still_animating = true;
             }
         }
 
         // 3. Smooth Opacity fade in / out
         let dop = self.hover_pill_target_opacity - self.hover_pill_opacity;
-        if dop.abs() > 0.015 {
-            self.hover_pill_opacity += dop * 0.10;
+        if dop.abs() > 0.02 {
+            self.hover_pill_opacity += dop * 0.20;
             still_animating = true;
         } else {
             self.hover_pill_opacity = self.hover_pill_target_opacity;
@@ -2190,33 +2269,32 @@ impl CurvedSidebar {
 
         let mut still_animating = false;
 
-        // 1. Fluid crawl towards target Y position (slow, buttery-smooth transition ~700ms)
+        // 1. Fluid crawl towards target Y position
         let dy = self.active_pill_target_y - self.active_pill_y;
-        if dy.abs() > 0.20 {
-            self.active_pill_y += dy * 0.050;
+        if dy.abs() > 0.5 {
+            self.active_pill_y += dy * 0.18;
             still_animating = true;
         } else {
             self.active_pill_y = self.active_pill_target_y;
         }
 
         // 2. Liquid stretch calculation along the motion axis
-        // Dynamic liquid elongation up to 28px while traveling across items
         let target_h = ITEM_SIZE + (dy.abs() * 0.38).min(28.0);
         let dh = target_h - self.active_pill_h;
-        if dh.abs() > 0.20 {
-            self.active_pill_h += dh * 0.060;
+        if dh.abs() > 0.5 {
+            self.active_pill_h += dh * 0.18;
             still_animating = true;
         } else {
             self.active_pill_h = target_h;
-            if (self.active_pill_h - ITEM_SIZE).abs() > 0.2 {
+            if (self.active_pill_h - ITEM_SIZE).abs() > 0.5 {
                 still_animating = true;
             }
         }
 
         // 3. Smooth opacity transition
         let dop = self.active_pill_target_opacity - self.active_pill_opacity;
-        if dop.abs() > 0.015 {
-            self.active_pill_opacity += dop * 0.060;
+        if dop.abs() > 0.02 {
+            self.active_pill_opacity += dop * 0.18;
             still_animating = true;
         } else {
             self.active_pill_opacity = self.active_pill_target_opacity;
@@ -2738,7 +2816,7 @@ impl CurvedSidebar {
         // 1. Reveal slide animation with spring overshoot bounce (~750ms)
         let reveal_animating = {
             let diff = self.target_progress - self.revealed_progress;
-            if diff.abs() > 0.002 || self.revealed_velocity.abs() > 0.002 {
+            if diff.abs() > 0.005 || self.revealed_velocity.abs() > 0.005 {
                 let (stiffness, damping) = if self.target_progress > 0.5 {
                     (0.038, 0.80) // Coming out: slower, deliberate spring with ~9% elastic overshoot bounce!
                 } else {
@@ -2760,7 +2838,7 @@ impl CurvedSidebar {
         // 3. Dock height spring bounce animation
         let mut height_animating = false;
         let h_diff = self.target_tab_height - self.current_tab_height;
-        if h_diff.abs() > 0.15 || self.tab_height_velocity.abs() > 0.15 {
+        if h_diff.abs() > 0.5 || self.tab_height_velocity.abs() > 0.5 {
             let stiffness = 0.10; // Gentle smooth spring pull
             let damping = 0.75;   // Buttery damped settling
             self.tab_height_velocity = (self.tab_height_velocity + h_diff * stiffness) * damping;
@@ -2775,9 +2853,9 @@ impl CurvedSidebar {
         let mut fade_animating = false;
         for item in &mut self.unpinned_items {
             if item.entry_progress < 1.0 {
-                // Smooth fade-in: step factor 0.085 (~350ms graceful blooming)
-                item.entry_progress += (1.0 - item.entry_progress) * 0.085;
-                if 1.0 - item.entry_progress < 0.01 {
+                // Smooth fade-in: step factor 0.12 (~250ms graceful blooming)
+                item.entry_progress += (1.0 - item.entry_progress) * 0.12;
+                if 1.0 - item.entry_progress < 0.02 {
                     item.entry_progress = 1.0;
                 }
                 fade_animating = true;
@@ -2788,8 +2866,8 @@ impl CurvedSidebar {
         let mut div2_animating = false;
         let target_div2 = if !self.unpinned_items.is_empty() { 1.0 } else { 0.0 };
         let d2_diff = target_div2 - self.divider2_opacity;
-        if d2_diff.abs() > 0.015 {
-            self.divider2_opacity += d2_diff * 0.12;
+        if d2_diff.abs() > 0.02 {
+            self.divider2_opacity += d2_diff * 0.18;
             div2_animating = true;
         } else {
             self.divider2_opacity = target_div2;
@@ -4430,6 +4508,8 @@ fn main() {
 
     println!("[SIDEBAR] Ready with Application Menu, Taskbar and Widgets! Hover left bezel to test.");
 
+    let mut empty_wake_guard = EmptyWakeGuard::new();
+
     while !sidebar.exit {
         let dispatched = event_queue.dispatch_pending(&mut sidebar).expect("dispatch error");
 
@@ -4542,13 +4622,16 @@ fn main() {
             sidebar.draw(&qh);
         }
 
+        empty_wake_guard.record_wake(action.render_now, now, sidebar.profiler.enabled);
+
         let _ = conn.flush();
 
-        let timeout = if action.poll_timeout == Duration::ZERO {
+        let base_timeout = if action.poll_timeout == Duration::ZERO {
             0
         } else {
             action.poll_timeout.as_micros().div_ceil(1000).min(i32::MAX as u128) as i32
         };
+        let timeout = empty_wake_guard.adjust_timeout(base_timeout);
 
         let notifier_fd = sidebar.services.notifier_fd();
         sidebar.profiler.iterations += 1;
@@ -4832,6 +4915,60 @@ mod tests {
             utf8: None,
         };
         assert!(!is_repeatable(&tab_event, &no_mods));
+    }
+
+    #[test]
+    fn test_next_action_idle_in_game_states() {
+        let now = Instant::now();
+        // Waiting, paused, idle
+        for sched in [
+            games::Schedule::Idle,
+            games::Schedule::WakeAfter(Duration::from_millis(150)),
+        ] {
+            let state = PacingState {
+                frame_pending: false,
+                frame_pending_since: None,
+                last_frame_rendered: now - Duration::from_millis(100),
+                ui_animating: false,
+                game_schedule: sched,
+                frame_cap: 60,
+                needs_redraw: false,
+                idle_timeout: Duration::from_millis(1500),
+            };
+            let action = next_action(state, now);
+            assert!(!action.render_now, "Idle game state must not render when needs_redraw is false");
+            if sched == games::Schedule::Idle {
+                assert!(action.poll_timeout >= Duration::from_millis(1000));
+            } else {
+                assert_eq!(action.poll_timeout, Duration::from_millis(150));
+            }
+        }
+    }
+
+    #[test]
+    fn test_consecutive_empty_wake_backoff() {
+        let mut guard = EmptyWakeGuard::new();
+        let t0 = Instant::now();
+
+        // 20 unrendered wakes within 50ms: backoff should NOT be active yet
+        for i in 1..=20 {
+            guard.record_wake(false, t0 + Duration::from_millis(i * 2), false);
+            assert!(!guard.backoff_active);
+            assert_eq!(guard.adjust_timeout(0), 0);
+        }
+
+        // 21st unrendered wake within 100ms: backoff MUST activate!
+        guard.record_wake(false, t0 + Duration::from_millis(45), false);
+        assert!(guard.backoff_active);
+        assert_eq!(guard.adjust_timeout(0), 10);
+        assert_eq!(guard.adjust_timeout(5), 10);
+        assert_eq!(guard.adjust_timeout(25), 25);
+
+        // A single rendered wake must immediately clear backoff!
+        guard.record_wake(true, t0 + Duration::from_millis(50), false);
+        assert!(!guard.backoff_active);
+        assert_eq!(guard.consecutive_empty, 0);
+        assert_eq!(guard.adjust_timeout(0), 0);
     }
 
     #[test]

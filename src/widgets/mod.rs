@@ -759,7 +759,7 @@ impl WidgetsDrawer {
 
         // 1. Drawer outer spring with elastic overshoot
         let diff = self.target_progress - self.progress;
-        if diff.abs() > 0.002 || self.velocity.abs() > 0.002 {
+        if diff.abs() > 0.005 || self.velocity.abs() > 0.005 {
             let (stiffness, damping) = if self.target_progress > 0.5 {
                 (0.040, 0.78)
             } else {
@@ -776,7 +776,7 @@ impl WidgetsDrawer {
         // 2. Drawer dynamic height easing
         let h_diff = self.target_drawer_height - self.current_drawer_height;
         if h_diff.abs() > 0.5 {
-            self.current_drawer_height += h_diff * 0.22;
+            self.current_drawer_height += h_diff * 0.28;
             still_animating = true;
         } else {
             self.current_drawer_height = self.target_drawer_height;
@@ -784,8 +784,8 @@ impl WidgetsDrawer {
 
         // 3. Scroll offset easing
         let s_diff = self.target_scroll_offset - self.scroll_offset;
-        if s_diff.abs() > 0.1 {
-            self.scroll_offset += s_diff * 0.25;
+        if s_diff.abs() > 0.2 {
+            self.scroll_offset += s_diff * 0.30;
             still_animating = true;
         } else {
             self.scroll_offset = self.target_scroll_offset;
@@ -801,14 +801,12 @@ impl WidgetsDrawer {
                     self.scrollbar_opacity = 0.0;
                     self.scrollbar_fade_at = None;
                 }
-            } else {
-                still_animating = true;
             }
         }
 
         // 5. Page crossfade transition
         if (self.page_fade - 1.0).abs() > 0.02 {
-            self.page_fade += (1.0 - self.page_fade) * 0.28;
+            self.page_fade += (1.0 - self.page_fade) * 0.35;
             still_animating = true;
         } else {
             self.page_fade = 1.0;
@@ -840,11 +838,11 @@ impl WidgetsDrawer {
                 };
 
                 let c_diff = target - c_progs[i];
-                if c_diff.abs() > 0.002 || c_vels[i].abs() > 0.002 {
+                if c_diff.abs() > 0.008 || c_vels[i].abs() > 0.008 {
                     let (c_stiff, c_damp) = if target > 0.5 {
-                        (0.052 + visible_idx as f32 * 0.006, 0.76)
+                        (0.070 + visible_idx as f32 * 0.008, 0.76)
                     } else {
-                        (0.075, 0.76)
+                        (0.085, 0.76)
                     };
                     c_vels[i] = (c_vels[i] + c_diff * c_stiff) * c_damp;
                     c_progs[i] = (c_progs[i] + c_vels[i]).clamp(0.0, 1.05);
@@ -876,9 +874,9 @@ impl WidgetsDrawer {
                     state.phase = 2;
                 }
             } else if state.phase == 2
-                && (state.scale - 1.0).abs() < 0.005
-                && state.velocity.abs() < 0.004
-                && state.frames_in_down > 12
+                && (state.scale - 1.0).abs() < 0.01
+                && state.velocity.abs() < 0.01
+                && state.frames_in_down > 8
             {
                 to_remove.push(*action);
             }
@@ -912,7 +910,7 @@ impl WidgetsDrawer {
             let cur = self.hover_opacities.entry(act).or_insert(0.0);
             let h_diff = target_hover - *cur;
             if h_diff.abs() > 0.02 {
-                *cur += h_diff * 0.22;
+                *cur += h_diff * 0.30;
                 still_animating = true;
             } else {
                 *cur = target_hover;
@@ -1239,15 +1237,49 @@ impl WidgetsDrawer {
     }
 
     pub fn is_settled(&self) -> bool {
-        let reveal_settled = (self.progress - self.target_progress).abs() < 0.002
-            && self.velocity.abs() < 0.002;
-        let height_settled = (self.current_drawer_height - self.target_drawer_height).abs() < 0.5;
-        let scroll_settled = (self.scroll_offset - self.target_scroll_offset).abs() < 0.1;
-        let page_settled = self.page_fade >= 0.999
-            && self.card_progress.values().all(|progs| progs.iter().all(|&p| (p - 1.0).abs() < 0.001));
-        let scrollbar_settled = self.scrollbar_opacity <= 0.001 || (self.scrollbar_opacity - 1.0).abs() < 0.001;
+        let reveal_settled = (self.progress - self.target_progress).abs() < 0.005
+            && self.velocity.abs() < 0.005;
+        if !reveal_settled {
+            return false;
+        }
 
-        reveal_settled && height_settled && scroll_settled && page_settled && scrollbar_settled
+        // If drawer is retracted/closed, inner drawer widgets are considered settled
+        if self.target_progress <= 0.01 && self.progress <= 0.01 {
+            return true;
+        }
+
+        let height_settled = (self.current_drawer_height - self.target_drawer_height).abs() < 0.5;
+        let scroll_settled = (self.scroll_offset - self.target_scroll_offset).abs() < 0.2;
+        let page_crossfade_settled = (self.page_fade - 1.0).abs() < 0.02;
+        let scrollbar_settled = self.scrollbar_fade_at.is_none()
+            && (self.scrollbar_opacity <= 0.01 || (self.scrollbar_opacity - 1.0).abs() < 0.01);
+        let buttons_settled = self.button_press_states.is_empty();
+
+        let hover_settled = self.hover_opacities.iter().all(|(&act, &opacity)| {
+            let target = if self.hovered_action == Some(act) { 1.0 } else { 0.0 };
+            (opacity - target).abs() < 0.02
+        });
+
+        let cards_settled = if let (Some(cards), Some(progs)) = (self.cards.get(&self.active_page), self.card_progress.get(&self.active_page)) {
+            let target = if self.target_progress > 0.5 { 1.0 } else { 0.0 };
+            cards.iter().zip(progs.iter()).all(|(card, &prog)| {
+                if !card.is_visible() {
+                    true
+                } else {
+                    (prog - target).abs() < 0.01
+                }
+            })
+        } else {
+            true
+        };
+
+        height_settled
+            && scroll_settled
+            && page_crossfade_settled
+            && scrollbar_settled
+            && buttons_settled
+            && hover_settled
+            && cards_settled
     }
 
     pub fn render_chrome(
@@ -2745,6 +2777,161 @@ pub mod tests {
         drawer.render_cards(&mut pixmap2.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
 
         assert_ne!(pixmap1.data(), pixmap2.data(), "Score advance must update rendered pixels in the live header");
+    }
+
+    #[test]
+    fn test_widgets_drawer_is_settled_with_hidden_cards() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.progress = 1.0;
+        drawer.target_progress = 1.0;
+        drawer.velocity = 0.0;
+        drawer.current_drawer_height = 416.0;
+        drawer.target_drawer_height = 416.0;
+        drawer.switch_page(Page::Controls);
+        drawer.page_fade = 1.0;
+
+        // Hide one card (e.g. BatteryCard)
+        if let Some(cards) = drawer.cards.get_mut(&Page::Controls) {
+            for card in cards.iter_mut() {
+                if card.id() == "battery" {
+                    if let Some(bat) = card.as_any_mut_battery() {
+                        bat.available = false;
+                    }
+                }
+            }
+            let n = cards.len();
+            let mut progs = vec![1.0; n];
+            for (i, c) in cards.iter().enumerate() {
+                if !c.is_visible() {
+                    progs[i] = 0.0;
+                }
+            }
+            drawer.card_progress.insert(Page::Controls, progs);
+        }
+
+        assert!(drawer.is_settled(), "Invisible cards must not prevent drawer from settling");
+    }
+
+    #[test]
+    fn test_is_settled_cached_vs_uncached_pixel_identity() {
+        if let Ok(mut guard) = MOCK_TIME.lock() {
+            *guard = Some(("10:45:00".to_string(), "AM", "Monday, Nov 10".to_string()));
+        }
+        if let Ok(mut guard) = MOCK_UPTIME.lock() {
+            *guard = Some("up 12h 30m".to_string());
+        }
+
+        let palette = NeobrutalistPalette::default();
+        let font = FontEngine::load();
+
+        // Scenario 1: Last frame before settle (progress = 0.992, velocity = 0.008 -> is_settled = false)
+        {
+            let mut drawer = WidgetsDrawer::new();
+            drawer.progress = 0.992;
+            drawer.target_progress = 1.0;
+            drawer.velocity = 0.008;
+            assert!(!drawer.is_settled(), "Last frame before settle must NOT be settled");
+        }
+
+        // Scenario 2: First frame after settle (cached vs uncached produces 0 pixel delta)
+        {
+            let mut drawer = WidgetsDrawer::new();
+            drawer.progress = 1.0;
+            drawer.target_progress = 1.0;
+            drawer.velocity = 0.0;
+            drawer.switch_page(Page::Controls);
+            drawer.page_fade = 1.0;
+            if let Some(cards) = drawer.cards.get(&Page::Controls) {
+                drawer.card_progress.insert(Page::Controls, vec![1.0; cards.len()]);
+            }
+            assert!(drawer.is_settled(), "First frame after settle must be settled");
+
+            let mut pixmap_uncached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_uncached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render(&mut pixmap_uncached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+            drawer.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            assert_eq!(pixmap_uncached.data(), pixmap_cached.data(), "First settled frame cached vs uncached delta must be 0");
+        }
+
+        // Scenario 3: Closed drawer (progress = 0.0, target_progress = 0.0)
+        {
+            let mut drawer = WidgetsDrawer::new();
+            drawer.progress = 0.0;
+            drawer.target_progress = 0.0;
+            drawer.velocity = 0.0;
+            assert!(drawer.is_settled(), "Closed drawer must be settled");
+
+            let mut pixmap_uncached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_uncached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render(&mut pixmap_uncached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+            drawer.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            assert_eq!(pixmap_uncached.data(), pixmap_cached.data(), "Closed drawer cached vs uncached delta must be 0");
+        }
+
+        // Scenario 4: Page with invisible cards (e.g. BatteryCard hidden)
+        {
+            let mut drawer = WidgetsDrawer::new();
+            drawer.progress = 1.0;
+            drawer.target_progress = 1.0;
+            drawer.velocity = 0.0;
+            drawer.switch_page(Page::Controls);
+            drawer.page_fade = 1.0;
+            if let Some(cards) = drawer.cards.get_mut(&Page::Controls) {
+                for card in cards.iter_mut() {
+                    if card.id() == "battery" {
+                        if let Some(bat) = card.as_any_mut_battery() {
+                            bat.available = false;
+                        }
+                    }
+                }
+                let mut progs = vec![1.0; cards.len()];
+                for (i, c) in cards.iter().enumerate() {
+                    if !c.is_visible() { progs[i] = 0.0; }
+                }
+                drawer.card_progress.insert(Page::Controls, progs);
+            }
+            assert!(drawer.is_settled(), "Page with invisible cards must settle");
+
+            let mut pixmap_uncached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_uncached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render(&mut pixmap_uncached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            let mut pixmap_cached = tiny_skia::Pixmap::new(340, 600).unwrap();
+            pixmap_cached.fill(tiny_skia::Color::TRANSPARENT);
+            drawer.render_chrome(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+            drawer.render_cards(&mut pixmap_cached.as_mut(), 52.0, 100.0, 404.0, &palette, font.as_ref(), 1.0);
+
+            assert_eq!(pixmap_uncached.data(), pixmap_cached.data(), "Page with invisible cards cached vs uncached delta must be 0");
+        }
+
+        // Scenario 5: Hidden page cards not blocking settle
+        {
+            let mut drawer = WidgetsDrawer::new();
+            drawer.progress = 1.0;
+            drawer.target_progress = 1.0;
+            drawer.velocity = 0.0;
+            drawer.switch_page(Page::Controls);
+            drawer.page_fade = 1.0;
+            if let Some(cards) = drawer.cards.get(&Page::Controls) {
+                drawer.card_progress.insert(Page::Controls, vec![1.0; cards.len()]);
+            }
+            // Other pages have progress 0.0
+            drawer.card_progress.insert(Page::Stats, vec![0.0; 10]);
+            drawer.card_progress.insert(Page::Tools, vec![0.0; 10]);
+            drawer.card_progress.insert(Page::Fun, vec![0.0; 10]);
+
+            assert!(drawer.is_settled(), "Progress on inactive pages must not block active page from settling");
+        }
     }
 
     #[test]

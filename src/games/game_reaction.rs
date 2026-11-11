@@ -158,7 +158,7 @@ impl Game for GameReaction {
                     self.state_changed = true;
                     Schedule::Idle
                 } else {
-                    Schedule::WakeAfter(delay.saturating_sub(*elapsed))
+                    Schedule::WakeAfter(delay.saturating_sub(*elapsed).max(Duration::from_millis(1)))
                 }
             }
             _ => Schedule::Idle,

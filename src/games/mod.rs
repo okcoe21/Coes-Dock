@@ -212,15 +212,16 @@ impl GameHostCard {
             Schedule::Idle
         } else {
             match self.last_schedule {
-                Schedule::WakeAfter(_) => {
+                Schedule::WakeAfter(dur) => {
+                    let clamped = dur.max(Duration::from_millis(1));
                     if let Some(due) = self.wake_due {
                         if now >= due {
-                            Schedule::WakeAfter(Duration::ZERO)
+                            Schedule::WakeAfter(Duration::from_millis(1))
                         } else {
-                            Schedule::WakeAfter(due.saturating_duration_since(now))
+                            Schedule::WakeAfter(due.saturating_duration_since(now).max(Duration::from_millis(1)))
                         }
                     } else {
-                        self.last_schedule
+                        Schedule::WakeAfter(clamped)
                     }
                 }
                 other => other,
@@ -272,7 +273,8 @@ impl GameHostCard {
             }
             match s {
                 Schedule::WakeAfter(dur) => {
-                    self.wake_due = Some(now + dur);
+                    let clamped = dur.max(Duration::from_millis(1));
+                    self.wake_due = Some(now + clamped);
                 }
                 _ => {
                     self.wake_due = None;
@@ -316,7 +318,8 @@ impl GameHostCard {
             self.last_schedule = s;
             match s {
                 Schedule::WakeAfter(dur) => {
-                    self.wake_due = Some(now + dur);
+                    let clamped = dur.max(Duration::from_millis(1));
+                    self.wake_due = Some(now + clamped);
                 }
                 _ => {
                     self.wake_due = None;
@@ -1097,6 +1100,54 @@ impl GameHostCard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_game_schedule_wake_after_sub_millisecond_clamped() {
+        let mut host = GameHostCard::new();
+        let now = Instant::now();
+
+        // Simulate game returning sub-millisecond Schedule::WakeAfter
+        host.last_schedule = Schedule::WakeAfter(Duration::from_nanos(100));
+        host.wake_due = Some(now + Duration::from_nanos(100));
+        host.is_in_picker = false;
+        host.pin_state.is_paused = false;
+
+        let sched = host.current_schedule_at(now);
+        match sched {
+            Schedule::WakeAfter(dur) => {
+                assert!(dur >= Duration::from_millis(1), "WakeAfter must be clamped to >= 1ms, got {:?}", dur);
+            }
+            other => panic!("Expected WakeAfter, got {:?}", other),
+        }
+
+        // Even when now > wake_due, clamp to >= 1ms
+        let sched_late = host.current_schedule_at(now + Duration::from_secs(1));
+        match sched_late {
+            Schedule::WakeAfter(dur) => {
+                assert!(dur >= Duration::from_millis(1), "WakeAfter when late must be clamped to >= 1ms, got {:?}", dur);
+            }
+            other => panic!("Expected WakeAfter, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_game_update_advances_deadline() {
+        let mut snake = GameSnake::new(0, false);
+        snake.queue_turn(crate::games::board::Direction::Right);
+        assert!(!snake.waiting_to_start);
+        let s0 = snake.update(Duration::ZERO);
+        assert!(matches!(s0, Schedule::WakeAfter(_)));
+
+        // Sleep until tick interval has elapsed
+        let tick = snake.current_tick_interval();
+        std::thread::sleep(tick + Duration::from_millis(2));
+
+        let due_before = snake.next_due.unwrap();
+        let s1 = snake.update(tick);
+        assert!(matches!(s1, Schedule::WakeAfter(_)));
+        let due_after = snake.next_due.unwrap();
+        assert!(due_after > due_before, "game.update() must advance tick deadline after a tick");
+    }
 
     #[test]
     fn test_pin_focus_state_machine_transitions() {

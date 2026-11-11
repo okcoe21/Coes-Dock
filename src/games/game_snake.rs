@@ -134,8 +134,8 @@ impl GameSnake {
             self.last_due = Some(now);
             self.next_due = Some(now + interval);
 
-            // A first key opposite to the heading starts the game but is ignored as a turn
-            if dir == self.heading.opposite() {
+            // A first key opposite or identical to the heading starts the game without queuing a redundant turn
+            if dir == self.heading.opposite() || dir == self.heading {
                 return true;
             }
         }
