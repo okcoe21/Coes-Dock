@@ -3,7 +3,11 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use fontdue::{Font, FontSettings, Metrics};
+
+pub static GLYPH_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+pub static GLYPH_CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
 use tiny_skia::{
     Color, FillRule, Mask, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect, Stroke, Transform,
 };
@@ -379,7 +383,10 @@ impl FontEngine {
         for ch in text.chars() {
             let key = (ch, (px_size * 10.0).round() as u32, use_bold);
             let mut cache = self.glyph_cache.borrow_mut();
-            if !cache.contains_key(&key) {
+            if cache.contains_key(&key) {
+                GLYPH_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                GLYPH_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
                 if cache.len() >= 512 {
                     cache.clear();
                 }
@@ -492,8 +499,10 @@ impl FontEngine {
         for ch in text.chars() {
             let key = (ch, (px_size * 10.0).round() as u32, use_bold);
             if let Some(g) = cache.get(&key) {
+                GLYPH_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 width += g.metrics.advance_width;
             } else {
+                GLYPH_CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
                 let metrics = font.metrics(ch, px_size);
                 width += metrics.advance_width;
             }

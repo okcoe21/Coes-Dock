@@ -382,7 +382,7 @@ pub fn dispatch_key_event(
             if let Some(cards) = widgets.cards.get_mut(&Page::Fun) {
                 for card in cards {
                     if let Some(gh) = card.as_any_mut_game_host() {
-                        gh.on_drawer_hidden();
+                        gh.on_drawer_close();
                     }
                 }
             }
@@ -643,6 +643,14 @@ impl LoopProfiler {
             self.time_game_us as f64 / f_count,
             self.time_commit_us as f64 / f_count,
             (self.time_poll_blocked_us as f64 / 1000.0) / secs,
+        );
+        let g_hits = crate::widgets::draw::GLYPH_CACHE_HITS.load(std::sync::atomic::Ordering::Relaxed);
+        let g_misses = crate::widgets::draw::GLYPH_CACHE_MISSES.load(std::sync::atomic::Ordering::Relaxed);
+        let g_total = g_hits + g_misses;
+        let g_rate = if g_total > 0 { (g_hits as f64 / g_total as f64) * 100.0 } else { 0.0 };
+        eprintln!(
+            "[PROFILE] Glyph cache: hits={}, misses={}, hit_rate={:.2}%",
+            g_hits, g_misses, g_rate
         );
 
         self.window_start = Instant::now();
@@ -2337,7 +2345,7 @@ impl CurvedSidebar {
                     if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
                         for card in cards {
                             if let Some(gh) = card.as_any_mut_game_host() {
-                                gh.on_drawer_hidden();
+                                gh.on_drawer_close();
                             }
                         }
                     }
@@ -2358,7 +2366,7 @@ impl CurvedSidebar {
                     if let Some(cards) = self.widgets.cards.get_mut(&Page::Fun) {
                         for card in cards {
                             if let Some(gh) = card.as_any_mut_game_host() {
-                                gh.on_drawer_hidden();
+                                gh.on_drawer_close();
                             }
                         }
                     }
@@ -4568,6 +4576,140 @@ mod tests {
 
         let second_call = next_action(state, t0);
         assert!(!second_call.render_now);
+    }
+
+    #[test]
+    fn test_next_action_wake_after_respects_timeout_and_no_render_without_redraw() {
+        let t0 = Instant::now();
+        let state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0 - Duration::from_millis(500),
+            ui_animating: false,
+            game_schedule: games::Schedule::WakeAfter(Duration::from_millis(150)),
+            frame_cap: 60,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+
+        // When needs_redraw is false, WakeAfter produces NO render and sleeps for exactly WakeAfter duration
+        let action = next_action(state.clone(), t0);
+        assert!(!action.render_now);
+        assert_eq!(action.poll_timeout, Duration::from_millis(150));
+
+        // When a tick marks needs_redraw = true, next_action allows exactly one render immediately
+        let mut ready_state = state;
+        ready_state.needs_redraw = true;
+        let ready_action = next_action(ready_state, t0);
+        assert!(ready_action.render_now);
+        assert_eq!(ready_action.poll_timeout, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_next_action_wake_after_min_with_other_deadlines() {
+        let t0 = Instant::now();
+        // Case 1: WakeAfter is shorter than idle timeout (e.g. 80ms vs 2000ms) -> 80ms
+        let state1 = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0,
+            ui_animating: false,
+            game_schedule: games::Schedule::WakeAfter(Duration::from_millis(80)),
+            frame_cap: 30,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+        let act1 = next_action(state1, t0);
+        assert_eq!(act1.poll_timeout, Duration::from_millis(80));
+
+        // Case 2: Other deadline is shorter than WakeAfter (e.g. 50ms clock deadline vs 150ms WakeAfter) -> 50ms
+        let state2 = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0,
+            ui_animating: false,
+            game_schedule: games::Schedule::WakeAfter(Duration::from_millis(150)),
+            frame_cap: 30,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(50),
+        };
+        let act2 = next_action(state2, t0);
+        assert_eq!(act2.poll_timeout, Duration::from_millis(50));
+    }
+
+    #[test]
+    fn test_next_action_wake_after_never_animates_at_cap() {
+        let t0 = Instant::now();
+        // Even if 100ms has elapsed since last render, WakeAfter without needs_redraw does NOT trigger a frame
+        let state = PacingState {
+            frame_pending: false,
+            frame_pending_since: None,
+            last_frame_rendered: t0 - Duration::from_millis(100),
+            ui_animating: false,
+            game_schedule: games::Schedule::WakeAfter(Duration::from_millis(120)),
+            frame_cap: 60,
+            needs_redraw: false,
+            idle_timeout: Duration::from_millis(2000),
+        };
+        let action = next_action(state, t0);
+        assert!(!action.render_now);
+        assert_eq!(action.poll_timeout, Duration::from_millis(120));
+    }
+
+    #[test]
+    fn test_fake_game_wake_after_cadence() {
+        use crate::widgets::card::Card;
+
+        struct FakeTickGame {
+            tick_count: u32,
+            interval: Duration,
+            acc: Duration,
+        }
+        impl games::Game for FakeTickGame {
+            fn name(&self) -> &'static str { "fake" }
+            fn icon(&self) -> &'static str { "fake" }
+            fn update(&mut self, dt: Duration) -> games::Schedule {
+                self.acc += dt;
+                while self.acc >= self.interval {
+                    self.acc -= self.interval;
+                    self.tick_count += 1;
+                }
+                games::Schedule::WakeAfter(self.interval)
+            }
+            fn render(&self, _: &mut tiny_skia::PixmapMut, _: &tiny_skia::Rect, _: Option<&widgets::draw::FontEngine>, _: &theme::NeobrutalistPalette, _: f32, _: bool) {}
+            fn on_key(&mut self, _: &smithay_client_toolkit::seat::keyboard::KeyEvent, _: &smithay_client_toolkit::seat::keyboard::Modifiers) -> bool { false }
+            fn on_pointer(&mut self, _: games::PointerAction, _: (f32, f32), _: &tiny_skia::Rect) -> bool { false }
+            fn pause(&mut self) {}
+            fn resume(&mut self) {}
+            fn score(&self) -> u32 { self.tick_count }
+            fn best(&self) -> u32 { self.tick_count }
+            fn restart(&mut self) { self.tick_count = 0; self.acc = Duration::ZERO; }
+        }
+
+        let mut host = games::GameHostCard::new();
+        let fake = Box::new(FakeTickGame {
+            tick_count: 0,
+            interval: Duration::from_millis(100),
+            acc: Duration::ZERO,
+        });
+        host.active_game = Some(fake);
+        host.is_in_picker = false;
+
+        let t0 = Instant::now();
+        // Initial step returns WakeAfter(100ms)
+        let s0 = host.step_game(t0);
+        assert_eq!(s0, games::Schedule::WakeAfter(Duration::from_millis(100)));
+
+        // At t0 + 50ms, schedule remaining is 50ms and no tick occurs
+        let sched_50 = host.current_schedule_at(t0 + Duration::from_millis(50));
+        assert_eq!(sched_50, games::Schedule::WakeAfter(Duration::from_millis(50)));
+        assert!(!host.tick(t0 + Duration::from_millis(50), true));
+
+        // At t0 + 100ms, tick occurs, returns true (changed), and schedules next WakeAfter(100ms)
+        assert!(host.tick(t0 + Duration::from_millis(100), true));
+        let sched_100 = host.current_schedule_at(t0 + Duration::from_millis(100));
+        assert_eq!(sched_100, games::Schedule::WakeAfter(Duration::from_millis(100)));
+        assert_eq!(host.active_game.as_ref().unwrap().score(), 1);
     }
 
     #[test]

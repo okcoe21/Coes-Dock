@@ -783,6 +783,14 @@ impl Game for Game2048 {
             render_focus_hint(pixmap, board_x, board_y, board_w, board_h, f, alpha);
         }
     }
+
+    fn as_any_2048(&self) -> Option<&Game2048> {
+        Some(self)
+    }
+
+    fn as_any_mut_2048(&mut self) -> Option<&mut Game2048> {
+        Some(self)
+    }
 }
 
 fn render_focus_hint(

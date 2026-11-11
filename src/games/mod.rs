@@ -1,12 +1,22 @@
+pub mod board;
 pub mod game_2048;
+pub mod game_memory;
+pub mod game_snake;
 pub mod scores;
 
 pub use game_2048::Game2048;
+pub use game_memory::GameMemory;
+pub use game_snake::GameSnake;
 pub use scores::Scores;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tiny_skia::{Color, FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
+
+use board::{
+    compute_back_button_rect, compute_board_rect, compute_restart_button_rect,
+    compute_retry_button_rect,
+};
 
 pub static LAST_GAME_RENDER_US: AtomicU64 = AtomicU64::new(0);
 
@@ -53,6 +63,15 @@ pub trait Game: Send {
     fn restart(&mut self);
 
     fn as_any_mut_2048(&mut self) -> Option<&mut Game2048> {
+        None
+    }
+    fn as_any_2048(&self) -> Option<&Game2048> {
+        None
+    }
+    fn as_any_snake(&self) -> Option<&GameSnake> {
+        None
+    }
+    fn as_any_memory(&self) -> Option<&GameMemory> {
         None
     }
 }
@@ -123,12 +142,15 @@ impl PinFocusState {
 pub struct GameHostCard {
     pub scores: Scores,
     pub active_game: Option<Box<dyn Game>>,
+    pub retained_games: std::collections::HashMap<&'static str, Box<dyn Game>>,
     pub pin_state: PinFocusState,
     pub is_in_picker: bool,
     pub last_update: Option<Instant>,
     pub has_keyboard_focus: bool,
     pub pending_save_scores: bool,
     pub last_schedule: Schedule,
+    pub wake_due: Option<Instant>,
+    pub snake_wrap: bool,
 }
 
 impl GameHostCard {
@@ -138,20 +160,45 @@ impl GameHostCard {
         Self {
             scores,
             active_game: None,
+            retained_games: std::collections::HashMap::new(),
             pin_state: PinFocusState::new(false),
             is_in_picker: true,
             last_update: None,
             has_keyboard_focus: false,
             pending_save_scores: false,
             last_schedule: Schedule::Idle,
+            wake_due: None,
+            snake_wrap: false,
         }
     }
 
+    pub fn with_snake_wrap(mut self, snake_wrap: bool) -> Self {
+        self.snake_wrap = snake_wrap;
+        self
+    }
+
     pub fn current_schedule(&self) -> Schedule {
+        self.current_schedule_at(Instant::now())
+    }
+
+    pub fn current_schedule_at(&self, now: Instant) -> Schedule {
         if self.is_in_picker || self.pin_state.is_paused {
             Schedule::Idle
         } else {
-            self.last_schedule
+            match self.last_schedule {
+                Schedule::WakeAfter(_) => {
+                    if let Some(due) = self.wake_due {
+                        if now >= due {
+                            Schedule::WakeAfter(Duration::ZERO)
+                        } else {
+                            Schedule::WakeAfter(due.saturating_duration_since(now))
+                        }
+                    } else {
+                        self.last_schedule
+                    }
+                }
+                other => other,
+            }
         }
     }
 
@@ -159,23 +206,43 @@ impl GameHostCard {
         let dt = match self.last_update {
             Some(last) => {
                 let elapsed = now.duration_since(last);
-                // Clamp dt to 50ms max to prevent huge dt after lag or idle
-                elapsed.min(Duration::from_millis(50))
+                let max_dt = match self.last_schedule {
+                    Schedule::WakeAfter(dur) => (dur + Duration::from_millis(100)).max(Duration::from_millis(1000)),
+                    _ => Duration::from_millis(50),
+                };
+                elapsed.min(max_dt)
             }
             None => Duration::ZERO, // first frame after idle/launch gets dt = 0
         };
         self.last_update = Some(now);
 
         let schedule = if self.is_in_picker || self.pin_state.is_paused {
+            self.wake_due = None;
             Schedule::Idle
         } else if let Some(ref mut game) = self.active_game {
             let s = game.update(dt);
+            let name = game.name();
             let score = game.score();
-            if self.scores.submit(game.name(), score, false) {
+            if name == "Memory" {
+                if game.as_any_memory().map_or(false, |m| m.has_won) && score > 0 {
+                    if self.scores.submit(name, score, true) {
+                        self.pending_save_scores = true;
+                    }
+                }
+            } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
+            }
+            match s {
+                Schedule::WakeAfter(dur) => {
+                    self.wake_due = Some(now + dur);
+                }
+                _ => {
+                    self.wake_due = None;
+                }
             }
             s
         } else {
+            self.wake_due = None;
             Schedule::Idle
         };
         self.last_schedule = schedule;
@@ -186,15 +253,38 @@ impl GameHostCard {
         self.pin_state.is_pinned = pinned;
     }
 
+    pub fn update_schedule(&mut self, now: Instant) {
+        if let Some(ref mut g) = self.active_game {
+            let s = g.update(Duration::ZERO);
+            self.last_schedule = s;
+            match s {
+                Schedule::WakeAfter(dur) => {
+                    self.wake_due = Some(now + dur);
+                }
+                _ => {
+                    self.wake_due = None;
+                }
+            }
+        } else {
+            self.last_schedule = Schedule::Idle;
+            self.wake_due = None;
+        }
+    }
+
     pub fn on_drawer_hidden(&mut self) {
         self.pin_state = self.pin_state.transition(PinFocusEvent::DrawerHideOrRetract);
-        if let Some(ref mut game) = self.active_game {
+        if let Some(mut game) = self.active_game.take() {
             game.pause();
+            self.retained_games.insert(game.name(), game);
+        } else {
+            for game in self.retained_games.values_mut() {
+                game.pause();
+            }
         }
-        self.active_game = None;
         self.is_in_picker = true;
         self.last_update = None;
         self.last_schedule = Schedule::Idle;
+        self.wake_due = None;
     }
 
     pub fn on_user_unpin(&mut self) {
@@ -203,9 +293,15 @@ impl GameHostCard {
             game.pause();
         }
         self.active_game = None;
+        self.retained_games.clear();
         self.is_in_picker = true;
         self.last_update = None;
         self.last_schedule = Schedule::Idle;
+        self.wake_due = None;
+    }
+
+    pub fn on_drawer_close(&mut self) {
+        self.on_user_unpin();
     }
 }
 
@@ -222,8 +318,8 @@ impl Card for GameHostCard {
 
     fn height(&self) -> f32 {
         if self.is_in_picker {
-            // Header (28) + 2048 Card (76) + bottom padding (16)
-            120.0
+            // Header (26) + 3 tiles (64 * 3 = 192) + 2 gaps (12) + bottom padding (12)
+            242.0
         } else {
             // Header (36) + Gap (6) + Board (246) + Gap (6) + Footer (30) + bottom padding (18)
             342.0
@@ -246,7 +342,16 @@ impl Card for GameHostCard {
         self.has_keyboard_focus = focused;
     }
 
-    fn tick(&mut self, _now: Instant, _visible: bool) -> bool {
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
+        if !visible || self.is_in_picker || self.pin_state.is_paused {
+            return false;
+        }
+        if let Some(due) = self.wake_due {
+            if now >= due {
+                self.step_game(now);
+                return true;
+            }
+        }
         false
     }
 
@@ -268,118 +373,173 @@ impl Card for GameHostCard {
         };
 
         if self.is_in_picker {
-            // --- PICKER GRID VIEW ---
-            // 1. Header: "ARCADE"
+            // --- PICKER GRID VIEW (3 TILES) ---
             let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c_alpha) as u8);
             f.draw_text(pixmap, "ARCADE", left_x, card_y + 17.0, 10.0, header_color, true);
 
-            let best_score = self.scores.get_best("2048").unwrap_or(0);
-            if best_score > 0 {
-                let best_badge = format!("TOP: {best_score}");
-                let badge_color = Color::from_rgba8(150, 165, 185, (180.0 * c_alpha) as u8);
-                f.draw_text_right(pixmap, &best_badge, right_x, card_y + 17.0, 9.5, badge_color, true);
+            let tile_w = card_w - 24.0;
+            let tile_h = 64.0;
+            let tile_gap = 6.0;
+
+            struct GameTileSpec {
+                name: &'static str,
+                title: &'static str,
+                subtitle: &'static str,
+                badge_text: &'static str,
+                badge_bg: (u8, u8, u8),
+                badge_fg: (u8, u8, u8),
+                is_lower_is_better: bool,
             }
 
-            // 2. Featured 2048 Game Tile
-            let tile_y = card_y + 26.0;
-            let tile_w = card_w - 24.0;
-            let tile_h = 76.0;
-            let is_hover = ctx.hovered_action == Some(WidgetAction::LaunchGame("2048"));
+            let games = [
+                GameTileSpec {
+                    name: "2048",
+                    title: "2048",
+                    subtitle: "Slide & merge tiles",
+                    badge_text: "2048",
+                    badge_bg: (237, 194, 46),
+                    badge_fg: (25, 28, 38),
+                    is_lower_is_better: false,
+                },
+                GameTileSpec {
+                    name: "Snake",
+                    title: "Snake",
+                    subtitle: "Eat & grow, don't crash",
+                    badge_text: "SNAKE",
+                    badge_bg: (46, 204, 113),
+                    badge_fg: (25, 28, 38),
+                    is_lower_is_better: false,
+                },
+                GameTileSpec {
+                    name: "Memory",
+                    title: "Memory Match",
+                    subtitle: "Find 8 matching pairs",
+                    badge_text: "MEM",
+                    badge_bg: (155, 89, 182),
+                    badge_fg: (255, 255, 255),
+                    is_lower_is_better: true,
+                },
+            ];
 
-            if let Some(tile_p) = build_rounded_rect(left_x, tile_y, tile_w, tile_h, 7.0) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                if is_hover {
-                    p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
-                } else {
-                    p.set_color_rgba8(255, 255, 255, (8.0 * c_alpha) as u8);
+            for (i, spec) in games.iter().enumerate() {
+                let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
+                let is_hover = ctx.hovered_action == Some(WidgetAction::LaunchGame(spec.name));
+                let is_retained = self.retained_games.contains_key(spec.name)
+                    || self.active_game.as_ref().map_or(false, |g| g.name() == spec.name);
+
+                // Tile card background
+                if let Some(tile_p) = build_rounded_rect(left_x, tile_y, tile_w, tile_h, 7.0) {
+                    let mut p = Paint::default();
+                    p.anti_alias = true;
+                    if is_hover {
+                        p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
+                    } else {
+                        p.set_color_rgba8(255, 255, 255, (8.0 * c_alpha) as u8);
+                    }
+                    pixmap.fill_path(&tile_p, &p, FillRule::Winding, Transform::identity(), None);
+
+                    let mut stroke = Stroke::default();
+                    stroke.width = 1.0;
+                    let mut sp = Paint::default();
+                    sp.anti_alias = true;
+                    if is_hover {
+                        let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                        let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                        let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                        sp.set_color_rgba8(ar, ag, ab, (200.0 * c_alpha) as u8);
+                    } else {
+                        sp.set_color_rgba8(255, 255, 255, (30.0 * c_alpha) as u8);
+                    }
+                    pixmap.stroke_path(&tile_p, &sp, &stroke, Transform::identity(), None);
                 }
-                pixmap.fill_path(&tile_p, &p, FillRule::Winding, Transform::identity(), None);
 
-                let mut stroke = Stroke::default();
-                stroke.width = 1.0;
-                let mut sp = Paint::default();
-                sp.anti_alias = true;
-                if is_hover {
+                // Badge (left side)
+                let badge_size = 44.0;
+                let bx = left_x + 10.0;
+                let by = tile_y + (tile_h - badge_size) / 2.0;
+                if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 6.0) {
+                    let mut p = Paint::default();
+                    p.anti_alias = true;
+                    p.set_color_rgba8(spec.badge_bg.0, spec.badge_bg.1, spec.badge_bg.2, (240.0 * c_alpha) as u8);
+                    pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
+
+                    let font_size = if spec.badge_text.len() > 4 { 9.0 } else { 11.5 };
+                    let bw = f.measure_text(spec.badge_text, font_size, true);
+                    f.draw_text(
+                        pixmap,
+                        spec.badge_text,
+                        bx + (badge_size - bw) / 2.0,
+                        by + badge_size / 2.0 + 4.0,
+                        font_size,
+                        Color::from_rgba8(spec.badge_fg.0, spec.badge_fg.1, spec.badge_fg.2, (255.0 * c_alpha) as u8),
+                        true,
+                    );
+                }
+
+                // Title and subtitle
+                let tx = bx + badge_size + 10.0;
+                f.draw_text(
+                    pixmap,
+                    spec.title,
+                    tx,
+                    tile_y + 24.0,
+                    12.0,
+                    Color::from_rgba8(240, 245, 255, (245.0 * c_alpha) as u8),
+                    true,
+                );
+                f.draw_text(
+                    pixmap,
+                    spec.subtitle,
+                    tx,
+                    tile_y + 40.0,
+                    9.5,
+                    Color::from_rgba8(160, 175, 195, (190.0 * c_alpha) as u8),
+                    false,
+                );
+
+                // Best score badge
+                if let Some(best) = self.scores.get_best(spec.name) {
+                    if best > 0 {
+                        let best_str = if spec.is_lower_is_better {
+                            format!("BEST: {best} moves")
+                        } else {
+                            format!("TOP: {best}")
+                        };
+                        let badge_color = Color::from_rgba8(150, 165, 185, (180.0 * c_alpha) as u8);
+                        f.draw_text_right(pixmap, &best_str, right_x - 10.0, tile_y + 22.0, 9.0, badge_color, true);
+                    }
+                }
+
+                // Action button ([PLAY >] or [RESUME >])
+                let btn_label = if is_retained {
+                    "[RESUME >]"
+                } else {
+                    "[PLAY >]"
+                };
+                let btn_color = if is_hover {
                     let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
                     let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
                     let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                    sp.set_color_rgba8(ar, ag, ab, (200.0 * c_alpha) as u8);
+                    Color::from_rgba8(ar, ag, ab, (240.0 * c_alpha) as u8)
                 } else {
-                    sp.set_color_rgba8(255, 255, 255, (30.0 * c_alpha) as u8);
-                }
-                pixmap.stroke_path(&tile_p, &sp, &stroke, Transform::identity(), None);
+                    Color::from_rgba8(180, 195, 215, (200.0 * c_alpha) as u8)
+                };
+                f.draw_text_right(pixmap, btn_label, right_x - 10.0, tile_y + 45.0, 10.0, btn_color, true);
             }
-
-            // Game Logo Badge (left side)
-            let badge_size = 46.0;
-            let bx = left_x + 12.0;
-            let by = tile_y + (tile_h - badge_size) / 2.0;
-            if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 6.0) {
-                let mut p = Paint::default();
-                p.anti_alias = true;
-                p.set_color_rgba8(237, 194, 46, (240.0 * c_alpha) as u8);
-                pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
-
-                let bw = f.measure_text("2048", 12.0, true);
-                f.draw_text(
-                    pixmap,
-                    "2048",
-                    bx + (badge_size - bw) / 2.0,
-                    by + badge_size / 2.0 + 4.5,
-                    12.0,
-                    Color::from_rgba8(25, 28, 38, (255.0 * c_alpha) as u8),
-                    true,
-                );
-            }
-
-            // Game Titles
-            let tx = bx + badge_size + 12.0;
-            f.draw_text(
-                pixmap,
-                "2048",
-                tx,
-                tile_y + 26.0,
-                12.5,
-                Color::from_rgba8(240, 245, 255, (245.0 * c_alpha) as u8),
-                true,
-            );
-            f.draw_text(
-                pixmap,
-                "Slide & merge tiles",
-                tx,
-                tile_y + 42.0,
-                9.5,
-                Color::from_rgba8(160, 175, 195, (190.0 * c_alpha) as u8),
-                false,
-            );
-
-            // Action button ([PLAY >] or [RESUME >])
-            let btn_label = if self.active_game.is_some() {
-                "[RESUME >]"
-            } else {
-                "[PLAY >]"
-            };
-            let btn_color = if is_hover {
-                let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
-                let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
-                let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                Color::from_rgba8(ar, ag, ab, (240.0 * c_alpha) as u8)
-            } else {
-                Color::from_rgba8(180, 195, 215, (200.0 * c_alpha) as u8)
-            };
-            f.draw_text_right(pixmap, btn_label, right_x - 10.0, tile_y + 44.0, 10.0, btn_color, true);
         } else {
             // --- ACTIVE GAME VIEW ---
+            let is_memory = self.active_game.as_ref().map_or(false, |g| g.name() == "Memory");
+            let is_snake = self.active_game.as_ref().map_or(false, |g| g.name() == "Snake");
+
             let (score, best) = if let Some(ref game) = self.active_game {
                 (game.score(), game.best())
             } else {
-                (0, self.scores.get_best("2048").unwrap_or(0))
+                (0, 0)
             };
 
             // 1. Header: [< BACK] on left, Score & Best badges on right
             let is_back_hover = ctx.hovered_action == Some(WidgetAction::GameBack);
-            let back_rect = Rect::from_xywh(left_x, card_y + 6.0, 64.0, 24.0).unwrap();
+            let back_rect = compute_back_button_rect(left_x, card_y);
             if let Some(bp) = build_rounded_rect(back_rect.left(), back_rect.top(), back_rect.width(), back_rect.height(), 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
@@ -397,8 +557,30 @@ impl Card for GameHostCard {
             };
             f.draw_text(pixmap, "[< BACK]", left_x + 8.0, card_y + 22.0, 9.5, back_color, true);
 
+            // Timer for Memory Match
+            if is_memory {
+                if let Some(ref game) = self.active_game {
+                    if let Some(mem) = game.as_any_memory() {
+                        let elapsed = mem.elapsed_time();
+                        let total_secs = elapsed.as_secs().min(5999);
+                        let mins = (total_secs / 60).min(99);
+                        let secs = total_secs % 60;
+                        let time_str = format!("TIME {:02}:{:02}", mins, secs);
+                        f.draw_text(pixmap, &time_str, left_x + 80.0, card_y + 22.0, 9.5, Color::from_rgba8(160, 185, 215, (220.0 * c_alpha) as u8), true);
+                    }
+                }
+            }
+
             // Best Badge
-            let best_str = format!("BEST {best}");
+            let best_str = if is_memory {
+                if best > 0 {
+                    format!("BEST {best}")
+                } else {
+                    "BEST --".to_string()
+                }
+            } else {
+                format!("BEST {best}")
+            };
             let best_w = f.measure_text(&best_str, 9.5, true);
             let best_x = right_x - best_w - 6.0;
             if let Some(best_p) = build_rounded_rect(best_x - 6.0, card_y + 6.0, best_w + 12.0, 24.0, 4.0) {
@@ -412,8 +594,12 @@ impl Card for GameHostCard {
             }
             f.draw_text_right(pixmap, &best_str, right_x, card_y + 22.0, 9.5, Color::from_rgba8(240, 245, 255, (240.0 * c_alpha) as u8), true);
 
-            // Score Badge
-            let score_str = format!("SCORE {score}");
+            // Score / Moves Badge
+            let score_str = if is_memory {
+                format!("MOVES {score}")
+            } else {
+                format!("SCORE {score}")
+            };
             let score_w = f.measure_text(&score_str, 9.5, true);
             let score_x = best_x - score_w - 18.0;
             if let Some(sc_p) = build_rounded_rect(score_x - 6.0, card_y + 6.0, score_w + 12.0, 24.0, 4.0) {
@@ -425,8 +611,7 @@ impl Card for GameHostCard {
             f.draw_text(pixmap, &score_str, score_x, card_y + 22.0, 9.5, Color::from_rgba8(210, 225, 245, (220.0 * c_alpha) as u8), true);
 
             // 2. Game Board Canvas: 246 x 246 px
-            let board_y = card_y + 38.0;
-            let board_rect = Rect::from_xywh(left_x, board_y, 246.0, 246.0).unwrap();
+            let board_rect = compute_board_rect(left_x, card_y);
 
             if let Some(ref game) = self.active_game {
                 let t_start = Instant::now();
@@ -435,9 +620,8 @@ impl Card for GameHostCard {
             }
 
             // 3. Footer: [RESTART] button and controls reminder
-            let footer_y = board_y + 246.0 + 8.0;
+            let restart_rect = compute_restart_button_rect(left_x, card_y);
             let is_restart_hover = ctx.hovered_action == Some(WidgetAction::GameRestart);
-            let restart_rect = Rect::from_xywh(left_x, footer_y, 74.0, 24.0).unwrap();
             if let Some(rp) = build_rounded_rect(restart_rect.left(), restart_rect.top(), restart_rect.width(), restart_rect.height(), 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
@@ -453,14 +637,20 @@ impl Card for GameHostCard {
             } else {
                 Color::from_rgba8(160, 175, 195, (180.0 * c_alpha) as u8)
             };
-            f.draw_text(pixmap, "[RESTART]", left_x + 8.0, footer_y + 16.0, 9.0, restart_color, true);
+            f.draw_text(pixmap, "[RESTART]", left_x + 8.0, restart_rect.top() + 16.0, 9.0, restart_color, true);
 
-            let hint = "Arrows / WASD / Swipe";
+            let hint = if is_memory {
+                "Arrows / Enter | Click"
+            } else if is_snake {
+                "Arrows / WASD / Swipe | Space"
+            } else {
+                "Arrows / WASD / Swipe"
+            };
             f.draw_text_right(
                 pixmap,
                 hint,
                 right_x,
-                footer_y + 16.0,
+                restart_rect.top() + 16.0,
                 9.0,
                 Color::from_rgba8(130, 145, 165, (160.0 * c_alpha) as u8),
                 false,
@@ -476,32 +666,37 @@ impl Card for GameHostCard {
         let left_x = card_x + 12.0;
 
         if self.is_in_picker {
-            let tile_y = card_y + 26.0;
-            let tile_rect = Rect::from_xywh(left_x, tile_y, card_w - 24.0, 76.0).unwrap();
-            if rect_contains(&tile_rect, cx, cy) {
-                return Some(WidgetAction::LaunchGame("2048"));
+            let tile_w = card_w - 24.0;
+            let tile_h = 64.0;
+            let tile_gap = 6.0;
+            let names = ["2048", "Snake", "Memory"];
+
+            for (i, name) in names.iter().enumerate() {
+                let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
+                let tile_rect = Rect::from_xywh(left_x, tile_y, tile_w, tile_h).unwrap();
+                if rect_contains(&tile_rect, cx, cy) {
+                    return Some(WidgetAction::LaunchGame(name));
+                }
             }
         } else {
             // Active game view
-            let back_rect = Rect::from_xywh(left_x, card_y + 6.0, 64.0, 24.0).unwrap();
+            let back_rect = compute_back_button_rect(left_x, card_y);
             if rect_contains(&back_rect, cx, cy) {
                 return Some(WidgetAction::GameBack);
             }
 
-            let board_y = card_y + 38.0;
-            let footer_y = board_y + 246.0 + 8.0;
-            let restart_rect = Rect::from_xywh(left_x, footer_y, 74.0, 24.0).unwrap();
+            let restart_rect = compute_restart_button_rect(left_x, card_y);
             if rect_contains(&restart_rect, cx, cy) {
                 return Some(WidgetAction::GameRestart);
             }
 
+            let board_rect = compute_board_rect(left_x, card_y);
+
             // Check overlay buttons if win banner or game over
             if let Some(ref game) = self.active_game {
-                let board_w = 246.0;
-                let board_h = 246.0;
-                let b_y = board_y + board_h / 2.0 + 8.0;
-
                 if let Some(g2048) = game.as_any_2048() {
+                    let board_w = board_rect.width();
+                    let b_y = board_rect.top() + board_w / 2.0 + 8.0;
                     if g2048.show_win_banner {
                         let b1_rect = Rect::from_xywh(left_x + board_w / 2.0 - 96.0 - 6.0, b_y, 96.0, 26.0).unwrap();
                         if rect_contains(&b1_rect, cx, cy) {
@@ -512,7 +707,21 @@ impl Card for GameHostCard {
                             return Some(WidgetAction::GameRetry);
                         }
                     } else if g2048.game_over {
-                        let retry_rect = Rect::from_xywh(left_x + (board_w - 96.0) / 2.0, b_y, 96.0, 26.0).unwrap();
+                        let retry_rect = compute_retry_button_rect(&board_rect);
+                        if rect_contains(&retry_rect, cx, cy) {
+                            return Some(WidgetAction::GameRetry);
+                        }
+                    }
+                } else if let Some(gsnake) = game.as_any_snake() {
+                    if gsnake.game_over || gsnake.has_won {
+                        let retry_rect = compute_retry_button_rect(&board_rect);
+                        if rect_contains(&retry_rect, cx, cy) {
+                            return Some(WidgetAction::GameRetry);
+                        }
+                    }
+                } else if let Some(gmem) = game.as_any_memory() {
+                    if gmem.has_won {
+                        let retry_rect = compute_retry_button_rect(&board_rect);
                         if rect_contains(&retry_rect, cx, cy) {
                             return Some(WidgetAction::GameRetry);
                         }
@@ -526,35 +735,61 @@ impl Card for GameHostCard {
 
     fn on_event(&mut self, action: WidgetAction, _cursor_x: f32, _rect: &Rect) {
         match action {
-            WidgetAction::LaunchGame("2048") => {
+            WidgetAction::LaunchGame(name) => {
                 self.pin_state = self.pin_state.transition(PinFocusEvent::LaunchGame);
-                let best = self.scores.get_best("2048").unwrap_or(0);
-                if self.active_game.is_none() {
-                    self.active_game = Some(Box::new(Game2048::new(best)));
-                } else if let Some(ref mut game) = self.active_game {
-                    game.resume();
+                if let Some(mut prev) = self.active_game.take() {
+                    prev.pause();
+                    self.retained_games.insert(prev.name(), prev);
                 }
+
+                if let Some(mut retained) = self.retained_games.remove(name) {
+                    retained.resume();
+                    self.active_game = Some(retained);
+                } else {
+                    let new_game: Box<dyn Game> = match name {
+                        "2048" => {
+                            let best = self.scores.get_best("2048").unwrap_or(0);
+                            Box::new(Game2048::new(best))
+                        }
+                        "Snake" => {
+                            let best = self.scores.get_best("Snake").unwrap_or(0);
+                            Box::new(GameSnake::new(best, self.snake_wrap))
+                        }
+                        "Memory" => {
+                            let best_moves = self.scores.get_best("Memory");
+                            Box::new(GameMemory::new(best_moves))
+                        }
+                        _ => {
+                            let best = self.scores.get_best("2048").unwrap_or(0);
+                            Box::new(Game2048::new(best))
+                        }
+                    };
+                    self.active_game = Some(new_game);
+                }
+
                 self.is_in_picker = false;
                 self.last_update = None;
                 self.has_keyboard_focus = true;
-                self.last_schedule = Schedule::Animating;
+                self.update_schedule(Instant::now());
             }
             WidgetAction::GameBack => {
                 self.pin_state = self.pin_state.transition(PinFocusEvent::BackOrEscInGame);
-                if let Some(ref mut game) = self.active_game {
+                if let Some(mut game) = self.active_game.take() {
                     game.pause();
+                    self.retained_games.insert(game.name(), game);
                 }
                 self.is_in_picker = true;
                 self.last_update = None;
                 self.pending_save_scores = true;
                 self.last_schedule = Schedule::Idle;
+                self.wake_due = None;
             }
             WidgetAction::GameRestart | WidgetAction::GameRetry => {
                 if let Some(ref mut game) = self.active_game {
                     game.restart();
+                    self.update_schedule(Instant::now());
                 }
                 self.pending_save_scores = true;
-                self.last_schedule = Schedule::Animating;
             }
             WidgetAction::GameKeepGoing => {
                 if let Some(ref mut game) = self.active_game {
@@ -579,12 +814,19 @@ impl Card for GameHostCard {
 
         if let Some(ref mut game) = self.active_game {
             let handled = game.on_key(event, modifiers);
-            if handled {
-                self.last_schedule = Schedule::Animating;
-            }
+            let name = game.name();
             let score = game.score();
-            if self.scores.submit(game.name(), score, false) {
+            if name == "Memory" {
+                if game.as_any_memory().map_or(false, |m| m.has_won) && score > 0 {
+                    if self.scores.submit(name, score, true) {
+                        self.pending_save_scores = true;
+                    }
+                }
+            } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
+            }
+            if handled {
+                self.update_schedule(Instant::now());
             }
             handled
         } else {
@@ -614,7 +856,7 @@ impl GameInspect for Game2048 {
     }
 }
 
-impl<T: Game + GameInspect> Game for Box<T> {
+impl<T: Game + ?Sized> Game for Box<T> {
     fn name(&self) -> &'static str {
         (**self).name()
     }
@@ -659,6 +901,15 @@ impl<T: Game + GameInspect> Game for Box<T> {
     fn as_any_mut_2048(&mut self) -> Option<&mut Game2048> {
         (**self).as_any_mut_2048()
     }
+    fn as_any_2048(&self) -> Option<&Game2048> {
+        (**self).as_any_2048()
+    }
+    fn as_any_snake(&self) -> Option<&GameSnake> {
+        (**self).as_any_snake()
+    }
+    fn as_any_memory(&self) -> Option<&GameMemory> {
+        (**self).as_any_memory()
+    }
 }
 
 impl GameHostCard {
@@ -666,27 +917,27 @@ impl GameHostCard {
         if self.is_in_picker {
             return false;
         }
-        let board_y = rect.top() + 38.0;
-        let board_rect = Rect::from_xywh(rect.left() + 12.0, board_y, 246.0, 246.0).unwrap();
+        let board_rect = compute_board_rect(rect.left() + 12.0, rect.top());
         if let Some(ref mut game) = self.active_game {
             let handled = game.on_pointer(action, pos, &board_rect);
-            if handled {
-                self.last_schedule = Schedule::Animating;
-            }
+            let name = game.name();
             let score = game.score();
-            if self.scores.submit(game.name(), score, false) {
+            if name == "Memory" {
+                if game.as_any_memory().map_or(false, |m| m.has_won) && score > 0 {
+                    if self.scores.submit(name, score, true) {
+                        self.pending_save_scores = true;
+                    }
+                }
+            } else if score > 0 && self.scores.submit(name, score, false) {
                 self.pending_save_scores = true;
+            }
+            if handled {
+                self.update_schedule(Instant::now());
             }
             handled
         } else {
             false
         }
-    }
-}
-
-impl dyn Game {
-    pub fn as_any_2048(&self) -> Option<&Game2048> {
-        None
     }
 }
 
@@ -892,12 +1143,12 @@ mod tests {
         use crate::widgets::layout::MIN_DRAWER_HEIGHT;
 
         let mut card = GameHostCard::new();
-        // 1. In picker mode: height is 120px
+        // 1. In picker mode: height is 242px (3 tiles)
         assert!(card.is_in_picker);
-        assert_eq!(card.height(), 120.0);
+        assert_eq!(card.height(), 242.0);
 
         // 2. Active game mode: height is 342px
-        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 120.0).unwrap());
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 242.0).unwrap());
         assert!(!card.is_in_picker);
         assert_eq!(card.height(), 342.0);
 
@@ -922,12 +1173,23 @@ mod tests {
     #[test]
     fn test_hit_testing_uses_layout_rects() {
         let mut card = GameHostCard::new();
-        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 110.0).unwrap();
+        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 242.0).unwrap();
 
-        // Picker hit-testing: tile is at x=72..294, y=126..202
+        // Picker hit-testing:
+        // Tile 0 (2048): y=126..190
         assert_eq!(
             card.hit_test(&rect, (100.0, 150.0)),
             Some(WidgetAction::LaunchGame("2048"))
+        );
+        // Tile 1 (Snake): y=196..260
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 210.0)),
+            Some(WidgetAction::LaunchGame("Snake"))
+        );
+        // Tile 2 (Memory): y=266..330
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 280.0)),
+            Some(WidgetAction::LaunchGame("Memory"))
         );
         // Outside tile returns None
         assert_eq!(card.hit_test(&rect, (65.0, 110.0)), None);
@@ -942,11 +1204,101 @@ mod tests {
             Some(WidgetAction::GameBack)
         );
 
-        // Restart button in footer: at left_x=72..168, y=392..416
+        // Restart button in footer: at left_x=72..146, y=392..416
         assert_eq!(
             card.hit_test(&active_rect, (100.0, 400.0)),
             Some(WidgetAction::GameRestart)
         );
+    }
+
+    #[test]
+    fn test_three_tile_picker_layout_and_hit_testing() {
+        let card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 242.0).unwrap();
+        // Gap between Tile 0 and 1: y = 193 (tile 0 ends at 190, tile 1 starts at 196)
+        assert_eq!(card.hit_test(&rect, (100.0, 193.0)), None);
+
+        // Hit Tile 0 (2048)
+        assert_eq!(card.hit_test(&rect, (120.0, 150.0)), Some(WidgetAction::LaunchGame("2048")));
+        // Hit Tile 1 (Snake)
+        assert_eq!(card.hit_test(&rect, (120.0, 220.0)), Some(WidgetAction::LaunchGame("Snake")));
+        // Hit Tile 2 (Memory)
+        assert_eq!(card.hit_test(&rect, (120.0, 290.0)), Some(WidgetAction::LaunchGame("Memory")));
+    }
+
+    #[test]
+    fn test_host_resume_state_per_game() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 242.0).unwrap();
+
+        // Launch 2048
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "2048");
+
+        // Back to picker
+        card.on_event(WidgetAction::GameBack, 0.0, &rect);
+        assert!(card.is_in_picker);
+        assert!(card.active_game.is_none());
+        assert!(card.retained_games.contains_key("2048"));
+
+        // Launch Snake
+        card.on_event(WidgetAction::LaunchGame("Snake"), 0.0, &rect);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "Snake");
+        assert!(card.retained_games.contains_key("2048"));
+
+        // Back to picker
+        card.on_event(WidgetAction::GameBack, 0.0, &rect);
+        assert!(card.retained_games.contains_key("2048"));
+        assert!(card.retained_games.contains_key("Snake"));
+
+        // Resume 2048
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "2048");
+        assert!(!card.retained_games.contains_key("2048"));
+        assert!(card.retained_games.contains_key("Snake"));
+    }
+
+    #[test]
+    fn test_host_lifecycle_drop_on_unpin() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 242.0).unwrap();
+
+        // Launch 2048 and back to retain it
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        card.on_event(WidgetAction::GameBack, 0.0, &rect);
+        assert!(card.retained_games.contains_key("2048"));
+
+        // Launch Snake
+        card.on_event(WidgetAction::LaunchGame("Snake"), 0.0, &rect);
+        assert!(card.active_game.is_some());
+
+        // Unpin drops all retained games and resets picker
+        card.on_user_unpin();
+        assert!(card.active_game.is_none());
+        assert!(card.retained_games.is_empty());
+        assert!(card.is_in_picker);
+        assert!(!card.pin_state.is_pinned);
+    }
+
+    #[test]
+    fn test_host_lifecycle_hide_keeps_games() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 242.0).unwrap();
+
+        // Launch 2048
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        assert!(card.active_game.is_some());
+
+        // Drawer hide pauses and keeps in retained_games
+        card.on_drawer_hidden();
+        assert!(card.active_game.is_none());
+        assert!(card.retained_games.contains_key("2048"));
+        assert!(card.is_in_picker);
+
+        // Resume 2048
+        card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "2048");
+        assert!(card.retained_games.is_empty());
     }
 
     #[test]
@@ -961,7 +1313,7 @@ mod tests {
         assert!(back_h >= 24.0, "Back hit area must be >= 24px high");
         assert!(back_w >= 48.0);
 
-        // Restart button dimensions: 96x24 px (height >= 24px requirement)
+        // Restart button dimensions: 74x24 px (height >= 24px requirement)
         let restart_h = 24.0;
         assert!(restart_h >= 24.0, "Restart hit area must be >= 24px high");
 

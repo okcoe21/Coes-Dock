@@ -121,7 +121,7 @@ impl WidgetsDrawer {
 
         cards.insert(
             Page::Fun,
-            vec![Box::new(GameHostCard::new())],
+            vec![Box::new(GameHostCard::new().with_snake_wrap(config.games.snake_wrap))],
         );
 
         let mut card_progress = HashMap::new();
@@ -598,6 +598,13 @@ impl WidgetsDrawer {
                     quick.update_actions(self.config.quick.actions.clone());
                 } else if let Some(tog) = card.as_any_mut_toggles() {
                     tog.update_configured_toggles(self.config.cards.toggles.clone(), &self.config.cards.hidden);
+                }
+            }
+        }
+        if let Some(cards) = self.cards.get_mut(&Page::Fun) {
+            for card in cards {
+                if let Some(gh) = card.as_any_mut_game_host() {
+                    gh.snake_wrap = self.config.games.snake_wrap;
                 }
             }
         }

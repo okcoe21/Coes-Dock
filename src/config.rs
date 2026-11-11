@@ -191,11 +191,15 @@ pub struct CalendarConfig {
 #[serde(default)]
 pub struct GamesConfig {
     pub frame_cap: u32,
+    pub snake_wrap: bool,
 }
 
 impl Default for GamesConfig {
     fn default() -> Self {
-        Self { frame_cap: 30 }
+        Self {
+            frame_cap: 30,
+            snake_wrap: false,
+        }
     }
 }
 
@@ -470,6 +474,7 @@ mod tests {
         assert_eq!(cfg.notif.max_history, 100);
         assert_eq!(cfg.thresholds.cpu.elevated, 100.0);
         assert_eq!(cfg.thresholds.cpu.high, 100.0);
+        assert!(!cfg.games.snake_wrap);
     }
 
     #[test]
