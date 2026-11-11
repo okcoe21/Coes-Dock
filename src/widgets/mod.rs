@@ -545,7 +545,7 @@ impl WidgetsDrawer {
             if let Some(cards) = self.cards.get_mut(&Page::Fun) {
                 for card in cards {
                     if let Some(gh) = card.as_any_mut_game_host() {
-                        return gh.step_game(now);
+                        return gh.step_game(now).0;
                     }
                 }
             }
@@ -1138,6 +1138,14 @@ impl WidgetsDrawer {
         }
     }
 
+    pub fn is_text_input_focused(&self) -> bool {
+        if let Some(cards) = self.cards.get(&self.active_page) {
+            cards.iter().any(|c| c.has_focused_text_input())
+        } else {
+            false
+        }
+    }
+
     pub fn unfocus_all(&mut self) {
         for cards in self.cards.values_mut() {
             for card in cards {
@@ -1198,19 +1206,21 @@ impl WidgetsDrawer {
         100
     }
 
-    pub fn tick(&mut self, now: Instant, visible: bool) -> bool {
+    pub fn tick(&mut self, now: Instant, visible: bool) -> (bool, Option<&'static str>) {
         if !visible || self.progress < 0.01 {
-            return false;
+            return (false, None);
         }
         let mut changed = false;
+        let mut changed_card = None;
         if let Some(cards) = self.cards.get_mut(&self.active_page) {
             for card in cards {
                 if card.tick(now, visible) {
                     changed = true;
+                    changed_card = Some(card.id());
                 }
             }
         }
-        changed
+        (changed, changed_card)
     }
 
     pub fn render(
@@ -2450,5 +2460,34 @@ pub mod tests {
         // Switch to Tools page -> unread notifications reset to 0
         drawer.switch_page(Page::Tools);
         assert_eq!(drawer.unread_notifications, 0, "Viewing Tools page must clear unread count");
+    }
+
+    #[test]
+    fn test_text_input_focus_clipboard_vs_game() {
+        let mut drawer = WidgetsDrawer::new();
+        assert!(!drawer.is_text_input_focused());
+
+        // Switch to Tools page (contains clipboard card)
+        drawer.switch_page(Page::Tools);
+        assert!(!drawer.is_text_input_focused());
+
+        // Find clipboard card and focus it
+        for card in drawer.cards.get_mut(&Page::Tools).unwrap() {
+            if let Some(clip) = card.as_any_mut_clipboard() {
+                clip.is_pinned = true;
+                clip.set_focused(true);
+            }
+        }
+        assert!(drawer.is_text_input_focused(), "Clipboard card with focus must report is_text_input_focused == true");
+
+        // Switch to Fun page (contains game_host card)
+        drawer.switch_page(Page::Fun);
+        for card in drawer.cards.get_mut(&Page::Fun).unwrap() {
+            if card.id() == "game_host" {
+                card.set_focused(true);
+            }
+        }
+        // GameHost has keyboard focus, but NOT text input focus
+        assert!(!drawer.is_text_input_focused(), "GameHostCard with focus must NOT report is_text_input_focused == true");
     }
 }

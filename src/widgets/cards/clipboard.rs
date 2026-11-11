@@ -147,6 +147,10 @@ impl Card for ClipboardCard {
         self.search_input.is_focused()
     }
 
+    fn text_inputs(&self) -> Vec<&crate::widgets::TextInput> {
+        vec![&self.search_input]
+    }
+
     fn set_focused(&mut self, focused: bool) {
         if focused && !self.is_pinned {
             return;

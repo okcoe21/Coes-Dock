@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, FillRule, Paint, PixmapMut, Rect, Stroke, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, PixmapMut, Rect, Stroke, Transform};
 
 use smithay_client_toolkit::seat::keyboard::{KeyEvent, Keysym, Modifiers};
 
 use crate::theme::NeobrutalistPalette;
-use crate::widgets::draw::{build_rounded_rect, rect_contains, FontEngine};
+use crate::widgets::draw::{append_rounded_rect, build_rounded_rect, rect_contains, FontEngine};
 use super::board::{
     compute_retry_button_rect, draw_board_frame, Direction, Rng64, BOARD_SIZE,
 };
@@ -38,6 +38,7 @@ pub struct GameSnake {
     pub last_due: Option<Instant>,
     pub next_due: Option<Instant>,
     pub drag_start: Option<(f32, f32)>,
+    pub steps_total: u64,
 }
 
 impl GameSnake {
@@ -60,6 +61,7 @@ impl GameSnake {
             last_due: None,
             next_due: None,
             drag_start: None,
+            steps_total: 0,
         };
         game.reset_state();
         game
@@ -161,6 +163,8 @@ impl GameSnake {
         if self.game_over || self.has_won || self.is_paused || self.waiting_to_start {
             return;
         }
+
+        self.steps_total += 1;
 
         if let Some(next_dir) = self.input_queue.pop_front() {
             self.heading = next_dir;
@@ -290,18 +294,20 @@ impl Game for GameSnake {
         let grid_x0 = rect.left() + BOARD_MARGIN;
         let grid_y0 = rect.top() + BOARD_MARGIN;
 
-        // Subtle grid cells
-        let mut cell_paint = Paint::default();
-        cell_paint.anti_alias = true;
-        cell_paint.set_color_rgba8(255, 255, 255, (4.0 * alpha) as u8);
+        // Subtle grid cells: batched into a single path for fast rasterization
+        let mut pb = PathBuilder::new();
         for r in 0..GRID_SIZE {
             for c in 0..GRID_SIZE {
                 let cx = grid_x0 + c as f32 * CELL_SIZE;
                 let cy = grid_y0 + r as f32 * CELL_SIZE;
-                if let Some(cp) = build_rounded_rect(cx + 0.5, cy + 0.5, CELL_SIZE - 1.0, CELL_SIZE - 1.0, 1.0) {
-                    pixmap.fill_path(&cp, &cell_paint, FillRule::Winding, Transform::identity(), None);
-                }
+                append_rounded_rect(&mut pb, cx + 0.5, cy + 0.5, CELL_SIZE - 1.0, CELL_SIZE - 1.0, 1.0);
             }
+        }
+        if let Some(path) = pb.finish() {
+            let mut cell_paint = Paint::default();
+            cell_paint.anti_alias = true;
+            cell_paint.set_color_rgba8(255, 255, 255, (4.0 * alpha) as u8);
+            pixmap.fill_path(&path, &cell_paint, FillRule::Winding, Transform::identity(), None);
         }
 
         // 2. Draw Food (glowing red/accent rounded rectangle)
@@ -544,6 +550,10 @@ impl Game for GameSnake {
     }
 
     fn as_any_snake(&self) -> Option<&GameSnake> {
+        Some(self)
+    }
+
+    fn as_any_mut_snake(&mut self) -> Option<&mut GameSnake> {
         Some(self)
     }
 }

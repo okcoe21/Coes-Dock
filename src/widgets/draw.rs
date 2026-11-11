@@ -22,9 +22,8 @@ pub fn rect_contains(r: &Rect, x: f32, y: f32) -> bool {
     x >= r.left() && x <= r.right() && y >= r.top() && y <= r.bottom()
 }
 
-pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+pub fn append_rounded_rect(pb: &mut tiny_skia::PathBuilder, x: f32, y: f32, w: f32, h: f32, r: f32) {
     let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
-    let mut pb = PathBuilder::new();
     pb.move_to(x + r, y);
     pb.line_to(x + w - r, y);
     pb.quad_to(x + w, y, x + w, y + r);
@@ -35,6 +34,11 @@ pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny
     pb.line_to(x, y + r);
     pb.quad_to(x, y, x + r, y);
     pb.close();
+}
+
+pub fn build_rounded_rect(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    let mut pb = PathBuilder::new();
+    append_rounded_rect(&mut pb, x, y, w, h, r);
     pb.finish()
 }
 

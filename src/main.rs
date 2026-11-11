@@ -233,12 +233,54 @@ fn get_primary_output_name(known_outputs: Option<&[String]>) -> Option<String> {
     Some(primary.name.clone())
 }
 
-#[derive(Deserialize, Debug, Clone)]
+#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct RawWindow {
     pub wid: String,
     pub class: String,
     pub active: bool,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
     pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DockVisibleWindow {
+    pub wid: String,
+    pub class: String,
+    pub active: bool,
+    pub minimized: bool,
+}
+
+impl From<&RawWindow> for DockVisibleWindow {
+    fn from(w: &RawWindow) -> Self {
+        Self {
+            wid: w.wid.clone(),
+            class: w.class.clone(),
+            active: w.active,
+            minimized: w.minimized,
+        }
+    }
+}
+
+pub fn windows_dock_signature(windows: &[RawWindow]) -> Vec<DockVisibleWindow> {
+    let mut sig: Vec<DockVisibleWindow> = windows.iter().map(DockVisibleWindow::from).collect();
+    sig.sort();
+    sig
+}
+
+pub fn are_window_lists_equal_dock(a: &[RawWindow], b: &[RawWindow]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    windows_dock_signature(a) == windows_dock_signature(b)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PollerCadence {
+    Fast250ms,
+    Relaxed1s,
+    Slow2s,
 }
 
 #[allow(dead_code)]
@@ -495,7 +537,8 @@ struct CurvedSidebar {
     key_press_states: HashMap<String, KeyPressState>,
     last_focused_wids: HashMap<String, String>,
     last_active_window_wid: Option<String>,
-    window_poller: Arc<(Mutex<bool>, Condvar)>,
+    last_dock_signature: Option<Vec<DockVisibleWindow>>,
+    window_poller: Arc<(Mutex<PollerCadence>, Condvar)>,
 
     // Items & Icon Cache
     pinned_items: Vec<DockItem>,
@@ -531,7 +574,24 @@ struct CurvedSidebar {
     last_notif_redraw: Instant,
     notif_burst_count: u32,
     notif_burst_reset: Instant,
+    last_redraw_reason: Option<&'static str>,
     profiler: LoopProfiler,
+}
+
+pub static KDOTOOL_SPAWNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WINDOW_LIST_CHANGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdleCapReason {
+    Base2000,
+    Retract,
+    WidgetsRetract,
+    ClockSecond,
+    StatsSample,
+    GameWakeAfter,
+    KeyRepeat,
+    CaretBlink,
+    ScrollbarFade,
 }
 
 pub struct LoopProfiler {
@@ -544,8 +604,26 @@ pub struct LoopProfiler {
     pub timeout_max: i32,
     pub timeout_count: u64,
     pub wake_timeout: u64,
+    pub wake_timeout_caret: u64,
+    pub wake_timeout_game: u64,
+    pub wake_timeout_other: u64,
     pub wake_wayland: u64,
     pub wake_notifier: u64,
+    pub wake_key_repeat: u64,
+    pub wake_window_poller: u64,
+    pub wake_physics_accumulator: u64,
+
+    pub render_input: u64,
+    pub render_win_changed: u64,
+    pub render_retract: u64,
+    pub render_wallpaper: u64,
+    pub render_output: u64,
+    pub render_tick_game: u64,
+    pub render_tick_other: u64,
+    pub render_periodic: u64,
+    pub render_game_animating: u64,
+    pub render_ui_animating: u64,
+
     pub time_clear_us: u64,
     pub time_dock_us: u64,
     pub time_drawer_us: u64,
@@ -569,8 +647,24 @@ impl LoopProfiler {
             timeout_max: i32::MIN,
             timeout_count: 0,
             wake_timeout: 0,
+            wake_timeout_caret: 0,
+            wake_timeout_game: 0,
+            wake_timeout_other: 0,
             wake_wayland: 0,
             wake_notifier: 0,
+            wake_key_repeat: 0,
+            wake_window_poller: 0,
+            wake_physics_accumulator: 0,
+            render_input: 0,
+            render_win_changed: 0,
+            render_retract: 0,
+            render_wallpaper: 0,
+            render_output: 0,
+            render_tick_game: 0,
+            render_tick_other: 0,
+            render_periodic: 0,
+            render_game_animating: 0,
+            render_ui_animating: 0,
             time_clear_us: 0,
             time_dock_us: 0,
             time_drawer_us: 0,
@@ -605,7 +699,7 @@ impl LoopProfiler {
             return;
         }
         let elapsed = self.window_start.elapsed();
-        if elapsed < Duration::from_secs(1) {
+        if elapsed < Duration::from_secs(5) {
             return;
         }
         let secs = elapsed.as_secs_f64();
@@ -618,16 +712,44 @@ impl LoopProfiler {
         };
         let f_count = self.frames.max(1) as f64;
         eprintln!(
-            "[PROFILE] sec={:.2}: iters={:.1}/s, frames={:.1}/s, timeout_avg={:.1}ms (min={}, max={}), wakeups: timeout={}, wayland={}, notifier={}",
+            "[PROFILE] sec={:.2}: iters={:.1}/s, frames={:.1}/s, timeout_avg={:.1}ms (min={}, max={})",
             secs,
             iters_per_sec,
             frames_per_sec,
             avg_timeout,
             if self.timeout_min == i32::MAX { 0 } else { self.timeout_min },
             if self.timeout_max == i32::MIN { 0 } else { self.timeout_max },
-            self.wake_timeout,
-            self.wake_wayland,
-            self.wake_notifier
+        );
+        eprintln!(
+            "[PROFILE] Wakeups (/s): timeout={:.1} (caret={:.1}, game={:.1}, other={:.1}), wayland={:.1}, notifier={:.1}, key_repeat={:.1}, win_poller={:.1}, physics={:.1}",
+            self.wake_timeout as f64 / secs,
+            self.wake_timeout_caret as f64 / secs,
+            self.wake_timeout_game as f64 / secs,
+            self.wake_timeout_other as f64 / secs,
+            self.wake_wayland as f64 / secs,
+            self.wake_notifier as f64 / secs,
+            self.wake_key_repeat as f64 / secs,
+            self.wake_window_poller as f64 / secs,
+            self.wake_physics_accumulator as f64 / secs,
+        );
+        eprintln!(
+            "[PROFILE] Renders (/s): input={:.1}, win_changed={:.1}, retract={:.1}, wp={:.1}, output={:.1}, tick_game={:.1}, tick_other={:.1}, periodic={:.1}, game_anim={:.1}, ui_anim={:.1}",
+            self.render_input as f64 / secs,
+            self.render_win_changed as f64 / secs,
+            self.render_retract as f64 / secs,
+            self.render_wallpaper as f64 / secs,
+            self.render_output as f64 / secs,
+            self.render_tick_game as f64 / secs,
+            self.render_tick_other as f64 / secs,
+            self.render_periodic as f64 / secs,
+            self.render_game_animating as f64 / secs,
+            self.render_ui_animating as f64 / secs,
+        );
+        let k_spawns = KDOTOOL_SPAWNS.swap(0, std::sync::atomic::Ordering::Relaxed);
+        let w_changes = WINDOW_LIST_CHANGES.swap(0, std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[PROFILE] External: kdotool_spawns={:.2}/s, window_list_changes={}/{}s",
+            k_spawns as f64 / secs, w_changes, secs as u64
         );
         eprintln!(
             "[PROFILE] distinct_buffers_seen={} (recycling: {})",
@@ -661,8 +783,24 @@ impl LoopProfiler {
         self.timeout_max = i32::MIN;
         self.timeout_count = 0;
         self.wake_timeout = 0;
+        self.wake_timeout_caret = 0;
+        self.wake_timeout_game = 0;
+        self.wake_timeout_other = 0;
         self.wake_wayland = 0;
         self.wake_notifier = 0;
+        self.wake_key_repeat = 0;
+        self.wake_window_poller = 0;
+        self.wake_physics_accumulator = 0;
+        self.render_input = 0;
+        self.render_win_changed = 0;
+        self.render_retract = 0;
+        self.render_wallpaper = 0;
+        self.render_output = 0;
+        self.render_tick_game = 0;
+        self.render_tick_other = 0;
+        self.render_periodic = 0;
+        self.render_game_animating = 0;
+        self.render_ui_animating = 0;
         self.time_clear_us = 0;
         self.time_dock_us = 0;
         self.time_drawer_us = 0;
@@ -1038,14 +1176,28 @@ fn draw_fallback_icon(
 }
 
 impl CurvedSidebar {
-    pub fn compute_idle_timeout(&self, now: Instant) -> Duration {
+    pub fn set_redraw(&mut self, reason: &'static str) {
+        self.needs_redraw = true;
+        self.last_redraw_reason = Some(reason);
+    }
+
+    pub fn compute_idle_timeout(&self, now: Instant) -> (Duration, IdleCapReason) {
         let mut min_t = Duration::from_millis(2000);
+        let mut reason = IdleCapReason::Base2000;
 
         if let Some(deadline) = self.retract_at {
-            min_t = min_t.min(deadline.saturating_duration_since(now));
+            let rem = deadline.saturating_duration_since(now);
+            if rem < min_t {
+                min_t = rem;
+                reason = IdleCapReason::Retract;
+            }
         }
         if let Some(deadline) = self.widgets_retract_at {
-            min_t = min_t.min(deadline.saturating_duration_since(now));
+            let rem = deadline.saturating_duration_since(now);
+            if rem < min_t {
+                min_t = rem;
+                reason = IdleCapReason::WidgetsRetract;
+            }
         }
 
         if self.widgets.progress >= 0.05 {
@@ -1058,17 +1210,28 @@ impl CurvedSidebar {
                         .map(|d| d.subsec_millis())
                         .unwrap_or(0);
                     let millis_to_next_sec = (1000 - subsecond_millis).max(1);
-                    min_t = min_t.min(Duration::from_millis(millis_to_next_sec as u64));
+                    let rem = Duration::from_millis(millis_to_next_sec as u64);
+                    if rem < min_t {
+                        min_t = rem;
+                        reason = IdleCapReason::ClockSecond;
+                    }
                 }
                 Page::Stats => {
                     if let Some(next_sample) = self.next_stats_sample {
-                        min_t = min_t.min(next_sample.saturating_duration_since(now));
+                        let rem = next_sample.saturating_duration_since(now);
+                        if rem < min_t {
+                            min_t = rem;
+                            reason = IdleCapReason::StatsSample;
+                        }
                     }
                 }
                 Page::Fun => {
                     let sched = self.widgets.game_schedule();
                     if let games::Schedule::WakeAfter(dur) = sched {
-                        min_t = min_t.min(dur);
+                        if dur < min_t {
+                            min_t = dur;
+                            reason = IdleCapReason::GameWakeAfter;
+                        }
                     }
                 }
                 _ => {}
@@ -1077,22 +1240,47 @@ impl CurvedSidebar {
 
         if self.keyboard_focused {
             if let Some(repeat_at) = self.next_repeat_at {
-                min_t = min_t.min(repeat_at.saturating_duration_since(now));
+                let rem = repeat_at.saturating_duration_since(now);
+                if rem < min_t {
+                    min_t = rem;
+                    reason = IdleCapReason::KeyRepeat;
+                }
             }
-            if self.widgets.is_input_focused() {
-                min_t = min_t.min(Duration::from_millis(self.widgets.time_until_caret_blink_ms() as u64));
+            if self.widgets.is_text_input_focused() {
+                let rem = Duration::from_millis(self.widgets.time_until_caret_blink_ms() as u64);
+                if rem < min_t {
+                    min_t = rem;
+                    reason = IdleCapReason::CaretBlink;
+                }
             }
         }
 
-        min_t
+        (min_t, reason)
     }
 
-    pub fn notify_window_poller(&self, extended: bool) {
+    pub fn current_poller_cadence(&self) -> PollerCadence {
+        let is_pointer_near_dock = self.cursor_pos.map_or(false, |(cx, _)| cx < TAB_WIDTH as f64 + 40.0);
+        let is_dock_animating = self.animating || self.revealed_velocity.abs() > 0.01;
+        let is_dock_extended = self.revealed_progress > 0.01
+            || self.target_progress > 0.0
+            || self.widgets.is_pinned
+            || self.widgets.progress > 0.01;
+
+        if !is_dock_extended {
+            PollerCadence::Slow2s
+        } else if is_pointer_near_dock || is_dock_animating {
+            PollerCadence::Fast250ms
+        } else {
+            PollerCadence::Relaxed1s
+        }
+    }
+
+    pub fn notify_window_poller(&self, cadence: PollerCadence) {
         let (lock, cvar) = &*self.window_poller;
         if let Ok(mut state) = lock.lock() {
-            let was_extended = *state;
-            *state = extended;
-            if extended && !was_extended {
+            let was = *state;
+            *state = cadence;
+            if cadence == PollerCadence::Fast250ms && was != PollerCadence::Fast250ms {
                 cvar.notify_one();
             }
         }
@@ -2156,6 +2344,12 @@ impl CurvedSidebar {
         }
 
         if let Some(raw_windows) = latest_windows {
+            let sig = windows_dock_signature(&raw_windows);
+            if self.last_dock_signature.as_ref() == Some(&sig) {
+                return false;
+            }
+            self.last_dock_signature = Some(sig);
+
             if let Some(act) = raw_windows.iter().find(|w| w.active && !w.wid.is_empty()) {
                 self.last_active_window_wid = Some(act.wid.clone());
             }
@@ -2203,6 +2397,9 @@ impl CurvedSidebar {
                     let key = w.class.to_lowercase();
                     unpinned_groups.entry(key).or_default().push(w.clone());
                 }
+            }
+            for wins in unpinned_groups.values_mut() {
+                wins.sort_by(|a, b| a.wid.cmp(&b.wid));
             }
 
             let mut final_unpinned = Vec::new();
@@ -2281,6 +2478,9 @@ impl CurvedSidebar {
             let active_highlight_changed = self.update_active_highlight();
             if changed || active_highlight_changed {
                 self.animating = true;
+            }
+            if changed {
+                WINDOW_LIST_CHANGES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
 
@@ -3152,6 +3352,24 @@ impl CurvedSidebar {
 
         if self.profiler.enabled {
             self.profiler.frames += 1;
+            if let Some(reason) = self.last_redraw_reason.take() {
+                match reason {
+                    "input" => self.profiler.render_input += 1,
+                    "win_changed" => self.profiler.render_win_changed += 1,
+                    "retract_changed" => self.profiler.render_retract += 1,
+                    "wp_changed" => self.profiler.render_wallpaper += 1,
+                    "output_changed" => self.profiler.render_output += 1,
+                    "game_host" => self.profiler.render_tick_game += 1,
+                    "periodic_controls_stats" => self.profiler.render_periodic += 1,
+                    _ => self.profiler.render_tick_other += 1,
+                }
+            } else if matches!(self.widgets.game_schedule(), crate::games::Schedule::Animating) {
+                self.profiler.render_game_animating += 1;
+            } else if self.animating {
+                self.profiler.render_ui_animating += 1;
+            } else {
+                self.profiler.render_tick_other += 1;
+            }
             self.profiler.time_buf_create_us += t_buf.as_micros() as u64;
             self.profiler.time_clear_us += t_clear.as_micros() as u64;
             self.profiler.time_dock_us += t_dock.as_micros() as u64;
@@ -3614,7 +3832,7 @@ impl PointerHandler for CurvedSidebar {
 
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
-                        self.notify_window_poller(true);
+                        self.notify_window_poller(PollerCadence::Fast250ms);
                         self.request_animation_step(qh);
                     } else {
                         let hover_changed = self.update_hover();
@@ -3663,7 +3881,7 @@ impl PointerHandler for CurvedSidebar {
 
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
-                        self.notify_window_poller(true);
+                        self.notify_window_poller(PollerCadence::Fast250ms);
                         self.request_animation_step(qh);
                     } else {
                         let win_changed = self.update_windows();
@@ -3924,14 +4142,16 @@ fn main() {
 
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("Failed to create SHM pool");
 
-    let poller_state = Arc::new((Mutex::new(false), Condvar::new()));
+    let poller_state = Arc::new((Mutex::new(PollerCadence::Slow2s), Condvar::new()));
     let poller_worker_state = poller_state.clone();
 
     // Spawn background worker to track running KWin windows with zero UI lag
     let (window_tx, window_rx) = channel::<Vec<RawWindow>>();
     std::thread::spawn(move || {
         let script_path = "/home/coes/Projects/curved-sidebar/scripts/get_windows.js";
+        let mut last_sig: Option<Vec<DockVisibleWindow>> = None;
         loop {
+            KDOTOOL_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match std::process::Command::new("kdotool")
                 .args(["kwinscript", "--file", script_path])
                 .output()
@@ -3940,7 +4160,11 @@ fn main() {
                     if output.status.success() {
                         match serde_json::from_slice::<Vec<RawWindow>>(&output.stdout) {
                             Ok(wins) => {
-                                let _ = window_tx.send(wins);
+                                let sig = windows_dock_signature(&wins);
+                                if last_sig.as_ref() != Some(&sig) {
+                                    last_sig = Some(sig);
+                                    let _ = window_tx.send(wins);
+                                }
                             }
                             Err(e) => {
                                 eprintln!("[TASKBAR] JSON parse error: {e}, stdout: {}", String::from_utf8_lossy(&output.stdout));
@@ -3956,13 +4180,13 @@ fn main() {
             }
 
             let (lock, cvar) = &*poller_worker_state;
-            if let Ok(is_extended) = lock.lock() {
-                let timeout = if *is_extended {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_millis(2000)
+            if let Ok(cadence) = lock.lock() {
+                let timeout = match *cadence {
+                    PollerCadence::Fast250ms => Duration::from_millis(250),
+                    PollerCadence::Relaxed1s => Duration::from_millis(1000),
+                    PollerCadence::Slow2s => Duration::from_millis(2000),
                 };
-                let _ = cvar.wait_timeout(is_extended, timeout);
+                let _ = cvar.wait_timeout(cadence, timeout);
             } else {
                 std::thread::sleep(Duration::from_millis(250));
             }
@@ -4050,6 +4274,7 @@ fn main() {
         key_press_states: HashMap::new(),
         last_focused_wids: HashMap::new(),
         last_active_window_wid: None,
+        last_dock_signature: None,
         window_poller: poller_state,
         pinned_items,
         unpinned_items: vec![],
@@ -4074,6 +4299,7 @@ fn main() {
         last_notif_redraw: Instant::now(),
         notif_burst_count: 0,
         notif_burst_reset: Instant::now(),
+        last_redraw_reason: None,
         profiler: LoopProfiler::new(),
     };
 
@@ -4103,7 +4329,7 @@ fn main() {
                 if now >= deadline {
                     let event_clone = event.clone();
                     if sidebar.widgets.handle_key(&event_clone, &sidebar.modifiers) {
-                        sidebar.needs_redraw = true;
+                        sidebar.set_redraw("key_repeat");
                     }
                     let interval_ms = (1000 / sidebar.repeat_rate).max(1);
                     sidebar.next_repeat_at = Some(now + Duration::from_millis(interval_ms as u64));
@@ -4116,21 +4342,29 @@ fn main() {
         let wp_changed = sidebar.check_wallpaper();
         let output_changed = sidebar.check_display_config(&qh);
 
-        let is_dock_extended = sidebar.revealed_progress > 0.01
-            || sidebar.target_progress > 0.0
-            || sidebar.widgets.is_pinned
-            || sidebar.widgets.progress > 0.01;
-        sidebar.notify_window_poller(is_dock_extended);
+        let cadence = sidebar.current_poller_cadence();
+        sidebar.notify_window_poller(cadence);
 
-        if win_changed || wp_changed || retract_changed || output_changed {
-            sidebar.needs_redraw = true;
+        if win_changed {
+            sidebar.set_redraw("win_changed");
+        }
+        if wp_changed {
+            sidebar.set_redraw("wp_changed");
+        }
+        if retract_changed {
+            sidebar.set_redraw("retract_changed");
+        }
+        if output_changed {
+            sidebar.set_redraw("output_changed");
         }
 
         let now = Instant::now();
 
         if sidebar.widgets.progress >= 0.01 && !sidebar.animating {
-            if sidebar.widgets.tick(now, true) {
-                sidebar.needs_redraw = true;
+            let (ticked, card_reason) = sidebar.widgets.tick(now, true);
+            if ticked {
+                let reason = card_reason.unwrap_or("widgets_tick");
+                sidebar.set_redraw(reason);
             }
 
             // Periodic redraw only for active Controls or Stats page
@@ -4138,7 +4372,7 @@ fn main() {
                 && sidebar.widgets.last_periodic_draw.elapsed().as_millis() >= 1000
             {
                 sidebar.widgets.last_periodic_draw = now;
-                sidebar.needs_redraw = true;
+                sidebar.set_redraw("periodic_controls_stats");
             }
         }
 
@@ -4152,7 +4386,7 @@ fn main() {
         let game_sched = sidebar.widgets.game_schedule();
 
         // 3. Compute demand-driven idle timeout and next pacing action
-        let idle_timeout = sidebar.compute_idle_timeout(now);
+        let (idle_timeout, idle_reason) = sidebar.compute_idle_timeout(now);
         let pacing_state = PacingState {
             frame_pending: sidebar.frame_pending,
             frame_pending_since: sidebar.frame_pending_since,
@@ -4208,6 +4442,11 @@ fn main() {
                 sidebar.profiler.time_poll_blocked_us += t_poll_start.elapsed().as_micros() as u64;
                 if ret == 0 {
                     sidebar.profiler.wake_timeout += 1;
+                    match idle_reason {
+                        IdleCapReason::CaretBlink => sidebar.profiler.wake_timeout_caret += 1,
+                        IdleCapReason::GameWakeAfter => sidebar.profiler.wake_timeout_game += 1,
+                        _ => sidebar.profiler.wake_timeout_other += 1,
+                    }
                 } else if ret > 0 {
                     if pfds[0].revents & libc::POLLIN != 0 {
                         sidebar.profiler.wake_wayland += 1;
@@ -4697,7 +4936,7 @@ mod tests {
 
         let t0 = Instant::now();
         // Initial step returns WakeAfter(100ms)
-        let s0 = host.step_game(t0);
+        let (s0, _) = host.step_game(t0);
         assert_eq!(s0, games::Schedule::WakeAfter(Duration::from_millis(100)));
 
         // At t0 + 50ms, schedule remaining is 50ms and no tick occurs
@@ -4785,6 +5024,7 @@ mod tests {
                 wid: "win-kate-101".into(),
                 class: "kate".into(),
                 active: false,
+                minimized: false,
                 title: "Kate".into(),
             }],
             entry_progress: 1.0,
@@ -4837,5 +5077,53 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn test_window_dedupe_reordered_list() {
+        let w1 = RawWindow { wid: "1".into(), class: "firefox".into(), active: true, minimized: false, title: "Title 1".into() };
+        let w2 = RawWindow { wid: "2".into(), class: "konsole".into(), active: false, minimized: true, title: "Title 2".into() };
+
+        let list_a = vec![w1.clone(), w2.clone()];
+        let list_b = vec![w2, w1];
+
+        assert!(are_window_lists_equal_dock(&list_a, &list_b));
+        assert_eq!(windows_dock_signature(&list_a), windows_dock_signature(&list_b));
+    }
+
+    #[test]
+    fn test_window_dedupe_changed_caption_only() {
+        let w1 = RawWindow { wid: "1".into(), class: "firefox".into(), active: true, minimized: false, title: "Google Search".into() };
+        let w2 = RawWindow { wid: "1".into(), class: "firefox".into(), active: true, minimized: false, title: "YouTube".into() };
+
+        let list_a = vec![w1];
+        let list_b = vec![w2];
+
+        assert!(are_window_lists_equal_dock(&list_a, &list_b));
+        assert_eq!(windows_dock_signature(&list_a), windows_dock_signature(&list_b));
+    }
+
+    #[test]
+    fn test_window_dedupe_window_added() {
+        let w1 = RawWindow { wid: "1".into(), class: "firefox".into(), active: true, minimized: false, title: "Title 1".into() };
+        let w2 = RawWindow { wid: "2".into(), class: "konsole".into(), active: false, minimized: false, title: "Title 2".into() };
+
+        let list_a = vec![w1.clone()];
+        let list_b = vec![w1, w2];
+
+        assert!(!are_window_lists_equal_dock(&list_a, &list_b));
+        assert_ne!(windows_dock_signature(&list_a), windows_dock_signature(&list_b));
+    }
+
+    #[test]
+    fn test_window_dedupe_window_minimized() {
+        let w1 = RawWindow { wid: "1".into(), class: "firefox".into(), active: true, minimized: false, title: "Title 1".into() };
+        let w1_min = RawWindow { wid: "1".into(), class: "firefox".into(), active: false, minimized: true, title: "Title 1".into() };
+
+        let list_a = vec![w1];
+        let list_b = vec![w1_min];
+
+        assert!(!are_window_lists_equal_dock(&list_a, &list_b));
+        assert_ne!(windows_dock_signature(&list_a), windows_dock_signature(&list_b));
     }
 }

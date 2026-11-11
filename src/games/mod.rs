@@ -71,7 +71,13 @@ pub trait Game: Send {
     fn as_any_snake(&self) -> Option<&GameSnake> {
         None
     }
+    fn as_any_mut_snake(&mut self) -> Option<&mut GameSnake> {
+        None
+    }
     fn as_any_memory(&self) -> Option<&GameMemory> {
+        None
+    }
+    fn as_any_mut_memory(&mut self) -> Option<&mut GameMemory> {
         None
     }
 }
@@ -202,7 +208,7 @@ impl GameHostCard {
         }
     }
 
-    pub fn step_game(&mut self, now: Instant) -> Schedule {
+    pub fn step_game(&mut self, now: Instant) -> (Schedule, bool) {
         let dt = match self.last_update {
             Some(last) => {
                 let elapsed = now.duration_since(last);
@@ -216,10 +222,16 @@ impl GameHostCard {
         };
         self.last_update = Some(now);
 
-        let schedule = if self.is_in_picker || self.pin_state.is_paused {
+        let (schedule, changed) = if self.is_in_picker || self.pin_state.is_paused {
             self.wake_due = None;
-            Schedule::Idle
+            (Schedule::Idle, false)
         } else if let Some(ref mut game) = self.active_game {
+            let prev_2048_animating = game.as_any_2048().map_or(false, |g| g.is_animating());
+            let prev_snake_steps = game.as_any_snake().map_or(0, |s| s.steps_total);
+            let prev_memory_anim = game.as_any_memory().map_or(false, |m| m.is_animating());
+            let prev_memory_sec = game.as_any_memory().map_or(0, |m| m.elapsed_secs());
+            let prev_score = game.score();
+
             let s = game.update(dt);
             let name = game.name();
             let score = game.score();
@@ -240,13 +252,24 @@ impl GameHostCard {
                     self.wake_due = None;
                 }
             }
-            s
+
+            let changed = if let Some(g) = game.as_any_2048() {
+                prev_2048_animating || g.is_animating() || matches!(s, Schedule::Animating)
+            } else if let Some(sn) = game.as_any_snake() {
+                sn.steps_total != prev_snake_steps || sn.game_over || sn.has_won
+            } else if let Some(mem) = game.as_any_memory() {
+                prev_memory_anim || mem.is_animating() || mem.elapsed_secs() != prev_memory_sec || mem.has_won
+            } else {
+                matches!(s, Schedule::Animating) || score != prev_score
+            };
+
+            (s, changed)
         } else {
             self.wake_due = None;
-            Schedule::Idle
+            (Schedule::Idle, false)
         };
         self.last_schedule = schedule;
-        schedule
+        (schedule, changed)
     }
 
     pub fn set_pinned(&mut self, pinned: bool) {
@@ -348,8 +371,8 @@ impl Card for GameHostCard {
         }
         if let Some(due) = self.wake_due {
             if now >= due {
-                self.step_game(now);
-                return true;
+                let (_, changed) = self.step_game(now);
+                return changed;
             }
         }
         false

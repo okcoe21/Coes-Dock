@@ -158,6 +158,10 @@ impl Game2048 {
     }
 
     /// Finishes any active animation immediately.
+    pub fn is_animating(&self) -> bool {
+        self.anim_start.is_some() && !self.animations.is_empty()
+    }
+
     pub fn finish_animation_instantly(&mut self) {
         if self.anim_start.is_some() {
             self.anim_start = None;

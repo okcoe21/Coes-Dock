@@ -203,6 +203,14 @@ impl GameMemory {
 
         true
     }
+    pub fn is_animating(&self) -> bool {
+        self.cards.iter().any(|c| matches!(c, CardState::FlippingUp(_) | CardState::FlippingDown(_)))
+            || self.mismatch_until.is_some()
+    }
+
+    pub fn elapsed_secs(&self) -> u64 {
+        self.elapsed_time().as_secs()
+    }
 }
 
 impl Game for GameMemory {
@@ -602,6 +610,10 @@ impl Game for GameMemory {
     }
 
     fn as_any_memory(&self) -> Option<&GameMemory> {
+        Some(self)
+    }
+
+    fn as_any_mut_memory(&mut self) -> Option<&mut GameMemory> {
         Some(self)
     }
 }

@@ -22,6 +22,7 @@ try {
             wid: w.internalId ? w.internalId.toString() : "",
             class: cls,
             active: isAct,
+            minimized: w.minimized === true,
             title: w.caption ? w.caption.toString() : ""
         });
     }

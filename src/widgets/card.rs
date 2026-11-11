@@ -149,6 +149,14 @@ pub trait Card: Send {
         self.height() > 0.0
     }
 
+    fn text_inputs(&self) -> Vec<&crate::widgets::TextInput> {
+        Vec::new()
+    }
+
+    fn has_focused_text_input(&self) -> bool {
+        self.text_inputs().into_iter().any(|ti| ti.is_focused)
+    }
+
     // Downcasting hooks for testing / inspection
     fn as_any_mut_clock(&mut self) -> Option<&mut super::cards::clock::ClockCard> {
         None
