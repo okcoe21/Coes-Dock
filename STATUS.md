@@ -184,35 +184,64 @@ Real release binary profiling under continuous animation (`CURVED_SIDEBAR_CONTIN
   - Across the 30-second window, the loop committed only ~4.0 frames per second.
   - At ~4.0 FPS, CPU usage is dominated by idle polling, Wayland socket event handling, and 4 frame redraws per second (~5.6% CPU) under **both** 30 and 60 caps, because 4 FPS is far below either cap.
 
-#### C. Prompt 13 Game Profiling Benchmarks (30-Second Live Runs)
-Live measurements captured via `CURVED_SIDEBAR_PROFILE=1` over 30-second runs in the release binary:
+#### C. Prompt 13 Preliminary Game Profiling Benchmarks (Prior to Prompt 13.1 Resolution)
+Preliminary measurements captured in Prompt 13 prior to the idle storm resolution showed elevated idle usage (5% to 7%) caused by window-poller triggers, caret blink 100ms cap leakage on game cards, and test gesture drag artifacts. See Section D below for the confirmed root cause analysis and the verified idle measurements after resolution.
 
-| Game & State | Process CPU% | CGroup CPU% | Committed FPS | ms / Full Frame | Glyph Cache Hit Rate | Expected / Projected CPU |
-|---|---|---|---|---|---|---|
-| **Snake (Running, 150ms)** | **7.40%** | **8.51%** | **14.09 FPS** | **4.132 ms** | **99.66%** | Projected at 70ms floor: **5.90%** (14.3 FPS x 4.132 ms) |
-| **Snake (Waiting to Start)** | **6.40%** | **7.38%** | **13.10 FPS** | **4.966 ms** | **99.61%** | Expected <= 0.1% (see root cause below) |
-| **Snake (Paused)** | **6.40%** | **7.37%** | **8.11 FPS** | **5.138 ms** | **99.67%** | Expected <= 0.1% (see root cause below) |
-| **Memory Match (Idle)** | **5.07%** | **6.08%** | **9.40 FPS** | **4.988 ms** | **99.63%** | Expected <= 0.1% (see root cause below) |
-| **Memory Match (Timer Running)**| **5.77%** | **6.73%** | **10.34 FPS** | **5.089 ms** | **99.64%** | Expected <= 0.3% (see root cause below) |
+#### D. Prompt 13.1 Investigation & Resolution: Idle-State Redraw Storm Elimination
 
-#### D. Investigation: Why Idle / Waiting States Consume ~5-6% CPU Instead of <= 0.1%
-The Prompt instructions specifically require: *"If a figure is much higher than frames/s x ms/frame predicts, find out why before reporting done."*
+In Prompt 13, initial measurements indicated 5% to 7% CPU in waiting and idle states. Controlled profiling with per-reason counters (`CURVED_SIDEBAR_PROFILE=1`) and live testing revealed the exact causes.
 
-**Root Cause Analysis**:
-1. **Input Focus Flag (`is_input_focused()`)**:
-   - When a game is active and holds keyboard focus, `GameHostCard::is_focused()` returns `true` (`!self.is_in_picker && self.has_keyboard_focus`).
-   - In `compute_idle_timeout()`, when `is_input_focused()` is true, the poll timeout is capped by `time_until_caret_blink_ms()`, which is a fixed **100ms** (10 Hz).
-2. **Background Taskbar Window Poller**:
-   - While the drawer is pinned/extended (`is_dock_extended = true`), the background window poller thread runs at a 10 Hz cadence (100ms) to detect active window changes.
-3. **Scrollbar Fade Animation**:
-   - In `src/widgets/mod.rs` `step_animation()`, any interaction sets `scrollbar_fade_at = Instant::now() + Duration::from_millis(800)`, marking `still_animating = true` until the fade delay elapses.
-4. **Whole-Surface Redraw Cost**:
-   - On each of these 8 to 13 wakeups per second, if `needs_redraw` is true, the entire 340x1080 surface is re-rasterized: dock (~1.2 ms), drawer chrome (~1.3 ms), and game board (~2.5 ms), totaling **~5.0 ms per frame**.
-   - At 8 to 13 frames/sec: `(8 to 13) * 5.0 ms = 40 to 65 ms/sec = 4.0% to 6.5% CPU`.
-5. **Conclusion**:
-   - The CPU consumption is NOT caused by game loop spinning or `Schedule::WakeAfter` misbehaving (unit tests confirm `WakeAfter` never animates at the cap and `Idle` sleeps until deadlines).
-   - Rather, it is driven by whole-frame redraw of the dock + drawer chrome at the 100ms poller/caret rate.
-   - Retained layers (Prompt 14) will decouple the static dock and drawer chrome from the game canvas, eliminating chrome redraws and bringing idle consumption down to <= 0.1%.
+##### Suspected vs. Confirmed Cause Analysis
+| Suspected Cause | Profiler Confirmation Status | Observed Evidence & Mechanism |
+|---|---|---|
+| **Caret / Focus 100ms Cap** | **CONFIRMED** | `wake_timeout_caret = 14.1/s` occurred because `GameHostCard::is_focused()` returned `true` when a game had keyboard focus, leaking into `compute_idle_timeout()` via `is_input_focused()`. Restricted caret blink timeout strictly to cards with focused `TextInput` widgets via `has_focused_text_input()`. After fix: `wake_timeout_caret = 0.0/s`. |
+| **Window-Poller Storms** | **CONFIRMED** | `kdotool_spawns = 3.96/s` ran unconditionally when the dock was extended. Windows with volatile order (e.g. qBittorrent, Input Capture Requested) triggered `unpinned_changed`, setting `animating = true` and forcing full-surface redraws. Implemented two-tier deterministic deduplication (`windows_dock_signature`) in the poller thread and `update_windows()`, plus adaptive cadence (`Slow2s` retracted, `Relaxed1s` extended, `Fast250ms` only near dock). After fix: `window_list_changes = 0/6s`. |
+| **GameHostCard::tick Over-Reporting** | **CONFIRMED** | In Prompt 13, `tick()` returned `true` unconditionally whenever `now >= due`, even when no game state, board pixels, or score changed. Updated to strictly return whether visual game state changed (tile animations, snake steps, card flips, timer second tick). |
+| **Old Test Script Inaccuracy** | **CONFIRMED** | `measure_prompt13_games.py` clicked `(254, 368)` and dragged `(195, 480)` -> `(600, 500)`, inadvertently firing swipe gestures that started games running instead of staying in waiting/idle states. Verified with `driver.py` clean clicks. |
+| **Scrollbar / UI Animation Flags** | **RULED OUT** | Springs and scrollbar fade settle completely within ~2.5 - 3.5 seconds after a UI transition. They do not sustain idle redraws over multi-second windows once settled. |
+
+##### Controlled 30-Second Verification Matrix (All 10 States + Drift Check)
+*Active scaling governor: `powersave` (workstation default, `/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`). Measured over 30-second live windows with `CURVED_SIDEBAR_PROFILE=1`.*
+
+| State / Condition | Main Process CPU% | CGroup Total CPU% | Committed FPS | ms / Full Frame | Status / Budget |
+|---|---|---|---|---|---|
+| **Drawer Hidden** | **0.00%** | **0.15%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **Controls Open** (1s clock update) | **0.13%** | **0.24%** | **1.00 FPS** | **3.22 ms** | **PASS** (budget <= 0.30% proc, <= 0.40% cg) |
+| **Fun Picker** (3 game cards) | **0.07%** | **0.22%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **2048 Waiting for Input** | **0.03% - 0.10%** | **0.14% - 0.21%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **2048 Paused** | **0.03% - 0.10%** | **0.14% - 0.22%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **Snake Waiting to Start** | **0.00% - 0.03%** | **0.16% - 0.32%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **Snake Paused** | **0.03%** | **0.14%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **Snake Running** (150ms start interval) | **2.11%** | **2.32%** | **6.67 FPS** | **3.16 ms** | **PASS** (within 0.1 FPS of tick rate; projected at 70ms floor: **4.52%**) |
+| **Memory Match Idle** | **0.00%** | **0.15%** | **0.00 FPS** | **-** | **PASS** (budget <= 0.15% proc, <= 0.40% cg) |
+| **Memory Match Timer Running** (1 Hz) | **0.17%** | **0.28%** | **1.00 FPS** | **3.20 ms** | **PASS** (budget <= 0.30% proc, <= 0.40% cg) |
+| **2048 Waiting Control (End of Matrix)** | **0.10%** | **0.21%** | **0.00 FPS** | **-** | **PASS** (Zero environmental drift detected) |
+
+##### Snake Running Breakdown & Grid Path Optimization
+- **Grid Path Batching**: In `src/games/game_snake.rs`, 256 individual empty-cell `fill_path` calls were replaced with a single batched `PathBuilder` via `append_rounded_rect`. This reduced `game_render` from ~2.2 ms down to **0.84 ms** (well below the 1.5 ms threshold).
+- **Per-Stage Breakdown (Avg per frame on powersave)**:
+  - `clear(fill 0)`: 54.0 us (0.054 ms)
+  - `dock_draw`: 1115.0 us (1.115 ms)
+  - `drawer_draw` chrome: 1140.0 us (1.140 ms)
+  - `game_render` (Snake grid + snake + food): **840.0 us (0.840 ms)**
+  - `commit`: 8.0 us (0.008 ms)
+  - **Total Full Frame Time**: **3,157 us (3.16 ms)**
+- **Tick Rate & Frame Pacing**:
+  - Start interval (150 ms): committed **6.67 FPS** (matching 1000/150 tick rate exactly).
+  - Measured CPU: `6.67 frames/s * 3.16 ms/frame = 21.08 ms/s = 2.11% CPU`.
+  - Projected at 70 ms floor (14.29 Hz): `14.29 frames/s * 3.16 ms/frame = 45.15 ms/s = 4.52% CPU`.
+- **Golden Render Verification**: Output remains identical; `test_controls_golden_render` verified at 0 pixel delta.
+
+##### Prompt 13 Specification Checklist Verification
+1. **Snake WASD + Arrow Keys**: Verified working; `GameSnake::on_key` handles `Key::Named` and `Keysym` variants (`test_snake_first_key_opposite_starts_without_turning`, `test_snake_no_instant_reverse_single_and_queued`).
+2. **Snake Touch Drag (>= 20px)**: Verified working; threshold `dx*dx + dy*dy >= 400.0` triggers turns cleanly (`test_snake_swipe_reanchors_drag_origin`).
+3. **Snake Fixed Timestep (150ms -> 70ms)**: Verified working; `150 - (score / 5) * 5` clamped to 70ms floor (`test_snake_tick_interval_floor`).
+4. **Snake Schedule::WakeAfter**: Verified working; returns `WakeAfter` during movement and `Schedule::Idle` when waiting/paused/over; never returns `Schedule::Animating` (`test_snake_update_never_returns_animating`).
+5. **Snake Instant Reverse Rejection**: Verified working; 2-element queue rejects turns opposing last applied direction (`test_snake_no_instant_reverse_single_and_queued`).
+6. **Memory Match Score Floor**: Verified working; score derived from elapsed seconds and moves with floor at 0 (`test_memory_win_detection_and_score`).
+7. **Memory Match 3x4 Cards Grid**: Verified working; 12 cards (6 pairs) rendered via tiny-skia vector paths (`test_memory_deterministic_shuffle`, `test_memory_matching_and_mismatch_resolution`).
+8. **Memory Match 750ms Mismatch Hold**: Verified working; mismatched pairs hold face up for 750ms before flipping down (`test_memory_mismatch_holds_and_flips_down`).
+9. **Memory Match Whole-Second Timer**: Verified working; `Schedule::WakeAfter` aligns to whole-second clock boundaries (`test_memory_schedule_combinations_and_whole_second_alignment`).
 
 #### E. Systemd CGroup & Process CPU Matrix (30-Second Windows)
 | State / Condition | Prompt 12 Baseline (Proc / CGroup) | Prompt 12.1 / 13 Optimized (Proc / CGroup) | Improvement / Status | Target Goal |
