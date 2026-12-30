@@ -36,30 +36,59 @@ pub struct QuickConfig {
 
 impl Default for QuickConfig {
     fn default() -> Self {
-        Self {
-            actions: vec![
-                QuickActionConfig {
-                    icon: "screenshot".to_string(),
-                    label: "SPECTACLE".to_string(),
-                    command: vec!["spectacle".to_string(), "-r".to_string()],
-                },
-                QuickActionConfig {
-                    icon: "search".to_string(),
-                    label: "KRUNNER".to_string(),
-                    command: vec!["krunner".to_string()],
-                },
-                QuickActionConfig {
-                    icon: "terminal".to_string(),
-                    label: "KONSOLE".to_string(),
-                    command: vec!["konsole".to_string()],
-                },
-                QuickActionConfig {
-                    icon: "lock".to_string(),
-                    label: "LOGINCTL".to_string(),
-                    command: vec!["loginctl".to_string(), "lock-session".to_string()],
-                },
-            ],
+        let pick = |candidates: &[(&str, &str, &[&str])]| -> Option<QuickActionConfig> {
+            for (icon, label, cmd) in candidates {
+                if let Some(bin) = cmd.first() {
+                    if crate::window_backend::command_exists(bin) {
+                        return Some(QuickActionConfig {
+                            icon: (*icon).to_string(),
+                            label: (*label).to_string(),
+                            command: cmd.iter().map(|s| (*s).to_string()).collect(),
+                        });
+                    }
+                }
+            }
+            None
+        };
+
+        let mut actions = Vec::new();
+        if let Some(a) = pick(&[
+            ("screenshot", "SCREENSHOT", &["spectacle", "-r"]),
+            ("screenshot", "SCREENSHOT", &["grim"]),
+            ("screenshot", "SCREENSHOT", &["flameshot", "gui"]),
+            ("screenshot", "SCREENSHOT", &["gnome-screenshot", "-a"]),
+        ]) {
+            actions.push(a);
         }
+        if let Some(a) = pick(&[
+            ("search", "LAUNCHER", &["krunner"]),
+            ("search", "LAUNCHER", &["fuzzel"]),
+            ("search", "LAUNCHER", &["wofi", "--show", "drun"]),
+            ("search", "LAUNCHER", &["rofi", "-show", "drun"]),
+            ("search", "LAUNCHER", &["tofi-drun"]),
+        ]) {
+            actions.push(a);
+        }
+        if let Some(a) = pick(&[
+            ("terminal", "TERMINAL", &["konsole"]),
+            ("terminal", "TERMINAL", &["kitty"]),
+            ("terminal", "TERMINAL", &["alacritty"]),
+            ("terminal", "TERMINAL", &["foot"]),
+            ("terminal", "TERMINAL", &["wezterm"]),
+            ("terminal", "TERMINAL", &["ghostty"]),
+            ("terminal", "TERMINAL", &["gnome-terminal"]),
+            ("terminal", "TERMINAL", &["xfce4-terminal"]),
+        ]) {
+            actions.push(a);
+        }
+        if let Some(a) = pick(&[
+            ("lock", "LOCK", &["loginctl", "lock-session"]),
+            ("lock", "LOCK", &["hyprlock"]),
+            ("lock", "LOCK", &["swaylock"]),
+        ]) {
+            actions.push(a);
+        }
+        Self { actions }
     }
 }
 

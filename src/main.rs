@@ -13,6 +13,8 @@
 mod theme;
 mod widgets;
 mod paths;
+mod window_backend;
+pub use window_backend::{RawWindow, WindowBackend};
 mod config;
 mod services;
 pub mod sampler;
@@ -51,7 +53,7 @@ use smithay_client_toolkit::{
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
 use theme::{
-    extract_wallpaper_palette, get_kde_wallpaper, load_sys_theme_palette, sys_theme_json_path,
+    extract_wallpaper_palette, get_system_wallpaper, load_sys_theme_palette, sys_theme_json_path,
     NeobrutalistPalette,
 };
 use tiny_skia::{
@@ -235,17 +237,6 @@ fn get_primary_output_name(known_outputs: Option<&[String]>) -> Option<String> {
         .min_by_key(|o| o.priority)?;
 
     Some(primary.name.clone())
-}
-
-#[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct RawWindow {
-    pub wid: String,
-    pub class: String,
-    pub active: bool,
-    #[serde(default)]
-    pub minimized: bool,
-    #[serde(default)]
-    pub title: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -541,6 +532,7 @@ struct CurvedSidebar {
     key_press_states: HashMap<String, KeyPressState>,
     last_focused_wids: HashMap<String, String>,
     last_active_window_wid: Option<String>,
+    window_backend: WindowBackend,
     last_dock_signature: Option<Vec<DockVisibleWindow>>,
     window_poller: Arc<(Mutex<PollerCadence>, Condvar)>,
 
@@ -1551,9 +1543,9 @@ impl CurvedSidebar {
                     &self.items,
                 ) {
                     println!("[KEYBOARD] Restoring focus to previous window: {target_wid}");
-                    let mut cmd = std::process::Command::new("kdotool");
-                    cmd.args(["windowactivate", &target_wid]);
-                    spawn_detached(cmd);
+                    if let Some(cmd) = self.window_backend.activate_command(&target_wid) {
+                        spawn_detached(cmd);
+                    }
                 }
             }
         }
@@ -2818,7 +2810,7 @@ impl CurvedSidebar {
             }
         }
 
-        if let Some(wp_path) = get_kde_wallpaper() {
+        if let Some(wp_path) = get_system_wallpaper() {
             if self.current_wallpaper.as_ref() != Some(&wp_path) {
                 println!("[SIDEBAR] Wallpaper changed to: {}", wp_path.display());
                 self.palette = extract_wallpaper_palette(&wp_path);
@@ -4368,17 +4360,17 @@ impl PointerHandler for CurvedSidebar {
                                 if item.windows.len() == 1 {
                                     let wid = item.windows[0].wid.clone();
                                     if item.is_active {
-                                        println!("[SIDEBAR] Minimizing active window: {wid}");
-                                        self.minimize_window_for_item(&item_id, &wid);
-                                        let mut cmd = std::process::Command::new("kdotool");
-                                        cmd.args(["windowminimize", &wid]);
-                                        spawn_detached(cmd);
+                                        if let Some(cmd) = self.window_backend.minimize_command(&wid) {
+                                            println!("[SIDEBAR] Minimizing active window: {wid}");
+                                            self.minimize_window_for_item(&item_id, &wid);
+                                            spawn_detached(cmd);
+                                        }
                                     } else {
                                         println!("[SIDEBAR] Activating single window: {wid}");
                                         self.activate_window_for_item(&item_id, &wid);
-                                        let mut cmd = std::process::Command::new("kdotool");
-                                        cmd.args(["windowactivate", &wid]);
-                                        spawn_detached(cmd);
+                                        if let Some(cmd) = self.window_backend.activate_command(&wid) {
+                                            spawn_detached(cmd);
+                                        }
                                     }
                                 } else {
                                     // Multiple windows: CYCLE through them on every click!
@@ -4412,9 +4404,9 @@ impl PointerHandler for CurvedSidebar {
                                     // Immediately update internal state so fast repeated clicks switch immediately!
                                     self.activate_window_for_item(&item_id, &target_wid);
 
-                                    let mut cmd = std::process::Command::new("kdotool");
-                                    cmd.args(["windowactivate", &target_wid]);
-                                    spawn_detached(cmd);
+                                    if let Some(cmd) = self.window_backend.activate_command(&target_wid) {
+                                        spawn_detached(cmd);
+                                    }
                                 }
                             } else {
                                 // Launch app
@@ -4442,9 +4434,9 @@ impl PointerHandler for CurvedSidebar {
                             if !item.is_menu && !item.windows.is_empty() {
                                 let target = item.windows.iter().find(|w| w.active).unwrap_or(&item.windows[0]);
                                 println!("[SIDEBAR] Middle click: closing window {}", target.wid);
-                                let mut cmd = std::process::Command::new("kdotool");
-                                cmd.args(["windowclose", &target.wid]);
-                                spawn_detached(cmd);
+                                if let Some(cmd) = self.window_backend.close_command(&target.wid) {
+                                    spawn_detached(cmd);
+                                }
                             }
 
                             self.request_animation_step(qh);
@@ -4536,7 +4528,7 @@ fn main() {
     let layer_shell = LayerShell::bind(&globals, &qh).expect("zwlr_layer_shell_v1 is not available");
     let shm = Shm::bind(&globals, &qh).expect("wl_shm is not available");
 
-    let current_wallpaper = get_kde_wallpaper();
+    let current_wallpaper = get_system_wallpaper();
     let palette = if let Some(ref wp) = current_wallpaper {
         println!("[SIDEBAR] Active wallpaper: {}", wp.display());
         extract_wallpaper_palette(wp)
@@ -4549,73 +4541,96 @@ fn main() {
     let poller_state = Arc::new((Mutex::new(PollerCadence::Slow2s), Condvar::new()));
     let poller_worker_state = poller_state.clone();
 
-    // Spawn background worker to track running KWin windows with zero UI lag
+    // Spawn background worker to track running windows across Wayland compositors
+    let window_backend = WindowBackend::detect();
+    println!("[TASKBAR] Using window backend: {}", window_backend.name());
     let (window_tx, window_rx) = channel::<Vec<RawWindow>>();
-    std::thread::spawn(move || {
-        let Some(script_path) = paths::resolve_script_path("get_windows.js") else {
-            eprintln!("[TASKBAR] Could not locate scripts/get_windows.js; window tracking disabled");
-            return;
-        };
-        let Some(script_path_str) = script_path.to_str() else {
-            eprintln!("[TASKBAR] Non-UTF8 script path: {:?}", script_path);
-            return;
-        };
-        let mut last_sig: Option<Vec<DockVisibleWindow>> = None;
-        loop {
-            KDOTOOL_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            match std::process::Command::new("kdotool")
-                .args(["kwinscript", "--file", script_path_str])
-                .output()
-            {
-                Ok(output) => {
-                    if output.status.success() {
-                        match serde_json::from_slice::<Vec<RawWindow>>(&output.stdout) {
-                            Ok(wins) => {
-                                let sig = windows_dock_signature(&wins);
-                                if last_sig.as_ref() != Some(&sig) {
-                                    last_sig = Some(sig);
-                                    let _ = window_tx.send(wins);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("[TASKBAR] JSON parse error: {e}, stdout: {}", String::from_utf8_lossy(&output.stdout));
-                            }
+    if window_backend != WindowBackend::None {
+        let poller_backend = window_backend;
+        std::thread::spawn(move || {
+            let kwin_script = if poller_backend == WindowBackend::KWin {
+                let s = paths::resolve_script_path("get_windows.js");
+                if s.is_none() {
+                    eprintln!("[TASKBAR] Could not locate scripts/get_windows.js; KWin window tracking disabled");
+                    return;
+                }
+                s
+            } else {
+                None
+            };
+            let mut last_sig: Option<Vec<DockVisibleWindow>> = None;
+            loop {
+                KDOTOOL_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                match poller_backend.list_windows(kwin_script.as_ref()) {
+                    Ok(wins) => {
+                        let sig = windows_dock_signature(&wins);
+                        if last_sig.as_ref() != Some(&sig) {
+                            last_sig = Some(sig);
+                            let _ = window_tx.send(wins);
                         }
-                    } else {
-                        eprintln!("[TASKBAR] kdotool command failed: status={:?}, stderr={}", output.status, String::from_utf8_lossy(&output.stderr));
+                    }
+                    Err(e) => {
+                        eprintln!("[TASKBAR] {e}");
                     }
                 }
-                Err(e) => {
-                    eprintln!("[TASKBAR] kdotool spawn error: {e}");
+
+                let (lock, cvar) = &*poller_worker_state;
+                if let Ok(cadence) = lock.lock() {
+                    let timeout = match *cadence {
+                        PollerCadence::Fast250ms => Duration::from_millis(250),
+                        PollerCadence::Relaxed1s => Duration::from_millis(1000),
+                        PollerCadence::Slow2s => Duration::from_millis(2000),
+                    };
+                    let _ = cvar.wait_timeout(cadence, timeout);
+                } else {
+                    std::thread::sleep(Duration::from_millis(250));
                 }
             }
+        });
+    } else {
+        eprintln!("[TASKBAR] No supported window-tracking backend found (kdotool/hyprctl/swaymsg/niri); running as launcher only");
+    }
 
-            let (lock, cvar) = &*poller_worker_state;
-            if let Ok(cadence) = lock.lock() {
-                let timeout = match *cadence {
-                    PollerCadence::Fast250ms => Duration::from_millis(250),
-                    PollerCadence::Relaxed1s => Duration::from_millis(1000),
-                    PollerCadence::Slow2s => Duration::from_millis(2000),
-                };
-                let _ = cvar.wait_timeout(cadence, timeout);
-            } else {
-                std::thread::sleep(Duration::from_millis(250));
+    // Auto-detect installed cross-DE pinned apps (with Widgets drawer toggle at top)
+    let mut pinned_items = vec![
+        DockItem::new_pinned("widgets", "Dashboard Widgets", "widgets", &[], &[], true),
+    ];
+    let pin_first_installed = |items: &mut Vec<DockItem>, candidates: &[(&str, &str, &str, &str, &[&str])]| {
+        for (id, name, icon, bin, classes) in candidates {
+            if window_backend::command_exists(bin) {
+                items.push(DockItem::new_pinned(id, name, icon, &[bin], classes, false));
+                break;
             }
         }
-    });
-
-    // Pinned Application items with Application Menu at top
-    let pinned_items = vec![
-        DockItem::new_pinned("widgets", "Dashboard Widgets", "widgets", &[], &[], true),
-        DockItem::new_pinned("firefox", "Firefox", "firefox", &["firefox"], &["firefox", "org.mozilla.firefox"], false),
-        DockItem::new_pinned("dolphin", "Dolphin", "dolphin", &["dolphin"], &["dolphin", "org.kde.dolphin"], false),
-        DockItem::new_pinned("konsole", "Konsole", "konsole", &["konsole"], &["konsole", "org.kde.konsole"], false),
-        DockItem::new_pinned("whatsapp", "WhatsApp", "whatsapp", &["whatsapp-web"], &["whatsapp-web", "whatsapp"], false),
-        DockItem::new_pinned("heroic", "Heroic Games", "heroic", &["heroic"], &["heroic", "heroicgameslauncher"], false),
-        DockItem::new_pinned("steam", "Steam", "steam", &["steam"], &["steam", "steamwebhelper"], false),
-        DockItem::new_pinned("settings", "System Settings", "settings", &["systemsettings"], &["systemsettings", "org.kde.systemsettings"], false),
-        DockItem::new_pinned("discord", "Discord", "discord", &["discord"], &["discord", "webcord", "vesktop"], false),
-    ];
+    };
+    pin_first_installed(&mut pinned_items, &[
+        ("firefox", "Firefox", "firefox", "firefox", &["firefox", "org.mozilla.firefox"]),
+        ("chromium", "Chromium", "chromium", "chromium", &["chromium", "chromium-browser"]),
+        ("brave", "Brave", "brave-browser", "brave", &["brave-browser", "brave"]),
+        ("google-chrome", "Chrome", "google-chrome", "google-chrome", &["google-chrome"]),
+    ]);
+    pin_first_installed(&mut pinned_items, &[
+        ("dolphin", "Dolphin", "dolphin", "dolphin", &["dolphin", "org.kde.dolphin"]),
+        ("nautilus", "Files", "org.gnome.Nautilus", "nautilus", &["org.gnome.nautilus", "nautilus"]),
+        ("thunar", "Thunar", "thunar", "thunar", &["thunar"]),
+        ("nemo", "Nemo", "nemo", "nemo", &["nemo"]),
+        ("pcmanfm", "PCManFM", "system-file-manager", "pcmanfm", &["pcmanfm", "pcmanfm-qt"]),
+    ]);
+    pin_first_installed(&mut pinned_items, &[
+        ("konsole", "Konsole", "konsole", "konsole", &["konsole", "org.kde.konsole"]),
+        ("kitty", "Kitty", "kitty", "kitty", &["kitty"]),
+        ("alacritty", "Alacritty", "Alacritty", "alacritty", &["alacritty"]),
+        ("foot", "Foot", "foot", "foot", &["foot"]),
+        ("wezterm", "WezTerm", "org.wezfurlong.wezterm", "wezterm", &["org.wezfurlong.wezterm", "wezterm"]),
+        ("ghostty", "Ghostty", "com.mitchellh.ghostty", "ghostty", &["com.mitchellh.ghostty", "ghostty"]),
+        ("gnome-terminal", "Terminal", "org.gnome.Terminal", "gnome-terminal", &["gnome-terminal-server", "gnome-terminal"]),
+        ("xfce4-terminal", "Terminal", "org.xfce.terminal", "xfce4-terminal", &["xfce4-terminal"]),
+    ]);
+    pin_first_installed(&mut pinned_items, &[
+        ("settings", "System Settings", "settings", "systemsettings", &["systemsettings", "org.kde.systemsettings"]),
+        ("gnome-settings", "Settings", "org.gnome.Settings", "gnome-control-center", &["gnome-control-center", "org.gnome.settings"]),
+        ("xfce-settings", "Settings", "org.xfce.settings.manager", "xfce4-settings-manager", &["xfce4-settings-manager"]),
+    ]);
 
     let items = pinned_items.clone();
     let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;
@@ -4685,6 +4700,7 @@ fn main() {
         key_press_states: HashMap::new(),
         last_focused_wids: HashMap::new(),
         last_active_window_wid: None,
+        window_backend,
         last_dock_signature: None,
         window_poller: poller_state,
         pinned_items,

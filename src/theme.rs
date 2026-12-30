@@ -48,6 +48,90 @@ fn decode_uri(s: &str) -> String {
         .replace("%2B", "+")
 }
 
+/// Resolve the active desktop wallpaper across KDE Plasma, Hyprland, Sway/Niri (swww), GNOME, and XFCE.
+pub fn get_system_wallpaper() -> Option<PathBuf> {
+    // 1. swww (common on Hyprland, Sway, Niri, River)
+    if let Ok(out) = Command::new("swww").arg("query").output() {
+        if out.status.success() {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            for line in stdout.lines() {
+                if let Some((_, rest)) = line.split_once("image:") {
+                    let p = PathBuf::from(rest.trim());
+                    if p.is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. hyprpaper (Hyprland)
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some() {
+        if let Ok(out) = Command::new("hyprctl").args(["hyprpaper", "listactive"]).output() {
+            if out.status.success() {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    if let Some((_, rest)) = line.split_once('=') {
+                        let p = PathBuf::from(rest.trim());
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. KDE Plasma
+    if let Some(p) = get_kde_wallpaper() {
+        return Some(p);
+    }
+
+    // 4. GNOME / Cinnamon / Budgie via gsettings
+    for key in ["picture-uri-dark", "picture-uri"] {
+        if let Ok(out) = Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.background", key])
+            .output()
+        {
+            if out.status.success() {
+                let s = String::from_utf8_lossy(&out.stdout);
+                let trimmed = s.trim().trim_matches('\'');
+                let raw = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+                let decoded = decode_uri(raw);
+                let p = PathBuf::from(decoded);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    // 5. XFCE via xfconf-query
+    if let Ok(out) = Command::new("xfconf-query")
+        .args(["-c", "xfce4-desktop", "-l"])
+        .output()
+    {
+        if out.status.success() {
+            let list = String::from_utf8_lossy(&out.stdout);
+            for prop in list.lines().filter(|l| l.ends_with("/last-image")) {
+                if let Ok(val) = Command::new("xfconf-query")
+                    .args(["-c", "xfce4-desktop", "-p", prop.trim()])
+                    .output()
+                {
+                    if val.status.success() {
+                        let p = PathBuf::from(String::from_utf8_lossy(&val.stdout).trim());
+                        if p.is_file() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 pub fn get_kde_wallpaper() -> Option<PathBuf> {
     // 1. Fast path: Parse plasma-org.kde.plasma.desktop-appletsrc directly (0 child processes)
     if let Ok(home) = std::env::var("HOME") {
