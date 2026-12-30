@@ -1,11 +1,11 @@
 [Unit]
-Description=Curved Sidebar Wayland Dock & Widgets Drawer
+Description=Coes-Dock Wayland Dock & Widgets Drawer
 After=graphical-session.target
 PartOf=graphical-session.target
 
 [Service]
 Type=simple
-ExecStart=%h/.local/bin/curved-sidebar
+ExecStart=%h/.local/bin/coes-dock
 Restart=on-failure
 RestartSec=2
 

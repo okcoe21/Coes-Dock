@@ -1,4 +1,4 @@
-# curved-sidebar
+# Coes-Dock
 
 A native Rust Wayland auto-hiding curved dock and widgets drawer built directly on `smithay-client-toolkit`, `wlr-layer-shell`, `tiny-skia`, `resvg`, and `fontdue`.
 
@@ -34,26 +34,26 @@ No Electron, no GTK/GJS runtime overhead, and click-through input regions so tra
 ### Quick Install
 ```bash
 git clone <repo-url>
-cd curved-sidebar
+cd coes-dock
 chmod +x install.sh
 ./install.sh
 ```
 
 To enable as a systemd user service:
 ```bash
-systemctl --user enable --now curved-sidebar
+systemctl --user enable --now coes-dock
 ```
 
 Or run manually:
 ```bash
 cargo build --release
-./target/release/curved-sidebar
+./target/release/coes-dock
 ```
 
 ## Customization
 
 ### Replace Pinned Applications
-Edit `~/.config/curved-sidebar/config.json` (see [config.example.json](config.example.json)):
+Edit `~/.config/coes-dock/config.json` (see [config.example.json](config.example.json)):
 
 ```json
 {
@@ -75,16 +75,16 @@ If `pinned_apps` is omitted or empty, installed browser/file-manager/terminal/se
 Drop a `<name>.svg`, `<name>.png`, `<name>.jpg`, `<name>.jpeg`, or `<name>.ico` file into:
 
 ```text
-~/.config/curved-sidebar/icons/
+~/.config/coes-dock/icons/
 ```
 
 Files in this directory take priority over all system icon themes (`XDG_DATA_HOME`, Flatpak exports, `XDG_DATA_DIRS`, `hicolor`, `breeze`, `Adwaita`, `Papirus`).
 
 ## Data & Config Locations
 
-- Config: `$XDG_CONFIG_HOME/curved-sidebar/config.json` (default `~/.config/curved-sidebar/config.json`)
-- Icon overrides: `$XDG_CONFIG_HOME/curved-sidebar/icons/`
-- Runtime data (state, weather cache, notifications, tasks, scores): `$XDG_DATA_HOME/curved-sidebar/`
+- Config: `$XDG_CONFIG_HOME/coes-dock/config.json` (default `~/.config/coes-dock/config.json`)
+- Icon overrides: `$XDG_CONFIG_HOME/coes-dock/icons/`
+- Runtime data (state, weather cache, notifications, tasks, scores): `$XDG_DATA_HOME/coes-dock/`
 
 ## License
 

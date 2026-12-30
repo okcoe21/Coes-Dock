@@ -2124,7 +2124,7 @@ pub fn ingest_notification(
     now_secs: u64,
     max_history: usize,
 ) -> IngestResult {
-    if app == "curved-sidebar" {
+    if app == "coes-dock" {
         return IngestResult::IgnoredOwnApp;
     }
 
@@ -2844,15 +2844,15 @@ END:VCALENDAR
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].app, "app2");
 
-        // 7. Ignore own app ("curved-sidebar")
-        let res_own = ingest_notification(&mut items, &mut next_id, "curved-sidebar", 0, "Sidebar", "Text", now + 40, 50);
+        // 7. Ignore own app ("coes-dock")
+        let res_own = ingest_notification(&mut items, &mut next_id, "coes-dock", 0, "Sidebar", "Text", now + 40, 50);
         assert_eq!(res_own, IngestResult::IgnoredOwnApp);
         assert_eq!(items.len(), 3);
     }
 
     #[test]
     fn test_notification_persistence_and_permissions() {
-        let dir = std::env::temp_dir().join(format!("curved_sidebar_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("coes_dock_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("notifications.json");
 

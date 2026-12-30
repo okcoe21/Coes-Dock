@@ -2899,7 +2899,7 @@ impl CurvedSidebar {
             }
         };
 
-        println!("[SIDEBAR] Binding curved-sidebar to primary display: {target_name}");
+        println!("[SIDEBAR] Binding coes-dock to primary display: {target_name}");
 
         // Drop previous layer surface so it is cleanly destroyed by the compositor
         self.layer = None;
@@ -2909,7 +2909,7 @@ impl CurvedSidebar {
             qh,
             surface,
             Layer::Top,
-            Some("curved_sidebar"),
+            Some("coes_dock"),
             Some(&target_output),
         );
 
@@ -4787,7 +4787,7 @@ fn main() {
     event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
     event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
 
-    // Bind curved-sidebar to the primary monitor
+    // Bind coes-dock to the primary monitor
     sidebar.ensure_on_primary_output(&qh);
 
     // Synchronize initial window state & active app highlight

@@ -9,7 +9,7 @@ try {
         if (!w.normalWindow && !w.dialog) continue;
 
         let cls = w.resourceClass ? w.resourceClass.toString() : "";
-        if (!cls || cls === "plasmashell" || cls === "gjs-console" || cls === "krunner" || cls === "kscreenlocker_greet" || cls === "curved-sidebar") {
+        if (!cls || cls === "plasmashell" || cls === "gjs-console" || cls === "krunner" || cls === "kscreenlocker_greet" || cls === "coes-dock") {
             continue;
         }
 

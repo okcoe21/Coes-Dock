@@ -8,11 +8,11 @@ pub fn home_dir() -> Option<PathBuf> {
 
 pub fn config_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
-        PathBuf::from(xdg).join("curved-sidebar")
+        PathBuf::from(xdg).join("coes-dock")
     } else if let Some(home) = home_dir() {
-        home.join(".config/curved-sidebar")
+        home.join(".config/coes-dock")
     } else {
-        PathBuf::from("/tmp/curved-sidebar/config")
+        PathBuf::from("/tmp/coes-dock/config")
     }
 }
 
@@ -20,7 +20,7 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
-/// User-overridable icon directory (`$XDG_CONFIG_HOME/curved-sidebar/icons`).
+/// User-overridable icon directory (`$XDG_CONFIG_HOME/coes-dock/icons`).
 /// Dropping `<name>.svg` or `<name>.png` here overrides any dock/app icon.
 pub fn icons_dir() -> PathBuf {
     config_dir().join("icons")
@@ -58,11 +58,11 @@ pub fn menu_apps_path() -> PathBuf {
 
 pub fn data_dir() -> PathBuf {
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
-        PathBuf::from(xdg).join("curved-sidebar")
+        PathBuf::from(xdg).join("coes-dock")
     } else if let Some(home) = home_dir() {
-        home.join(".local/share/curved-sidebar")
+        home.join(".local/share/coes-dock")
     } else {
-        PathBuf::from("/tmp/curved-sidebar/data")
+        PathBuf::from("/tmp/coes-dock/data")
     }
 }
 
@@ -92,14 +92,14 @@ pub fn resolve_script_path(name: &str) -> Option<PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("scripts").join(name));
-            // FHS layout: <prefix>/bin/curved-sidebar -> <prefix>/share/curved-sidebar/scripts/<name>
+            // FHS layout: <prefix>/bin/coes-dock -> <prefix>/share/coes-dock/scripts/<name>
             if let Some(prefix) = dir.parent() {
-                candidates.push(prefix.join("share/curved-sidebar/scripts").join(name));
+                candidates.push(prefix.join("share/coes-dock/scripts").join(name));
             }
         }
     }
     candidates.push(data_dir().join("scripts").join(name));
-    candidates.push(PathBuf::from("/usr/share/curved-sidebar/scripts").join(name));
+    candidates.push(PathBuf::from("/usr/share/coes-dock/scripts").join(name));
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("scripts").join(name));
     }
@@ -135,12 +135,12 @@ mod tests {
     #[test]
     fn test_paths_resolution() {
         let cfg = config_path();
-        assert!(cfg.ends_with(".config/curved-sidebar/config.json") || cfg.ends_with("curved-sidebar/config.json"));
+        assert!(cfg.ends_with(".config/coes-dock/config.json") || cfg.ends_with("coes-dock/config.json"));
         let st = state_path();
-        assert!(st.ends_with(".local/share/curved-sidebar/state.json") || st.ends_with("curved-sidebar/state.json"));
+        assert!(st.ends_with(".local/share/coes-dock/state.json") || st.ends_with("coes-dock/state.json"));
         let w = weather_cache_path();
-        assert!(w.ends_with(".local/share/curved-sidebar/weather.json") || w.ends_with("curved-sidebar/weather.json"));
+        assert!(w.ends_with(".local/share/coes-dock/weather.json") || w.ends_with("coes-dock/weather.json"));
         let n = notifications_path();
-        assert!(n.ends_with(".local/share/curved-sidebar/notifications.json") || n.ends_with("curved-sidebar/notifications.json"));
+        assert!(n.ends_with(".local/share/coes-dock/notifications.json") || n.ends_with("coes-dock/notifications.json"));
     }
 }

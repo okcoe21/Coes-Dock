@@ -132,7 +132,7 @@ impl PomodoroCard {
                 }
             };
             let _ = std::process::Command::new("notify-send")
-                .args(["-a", "curved-sidebar", "Pomodoro", msg])
+                .args(["-a", "coes-dock", "Pomodoro", msg])
                 .spawn();
         }
         #[cfg(test)]

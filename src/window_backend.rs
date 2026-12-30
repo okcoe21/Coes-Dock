@@ -233,7 +233,7 @@ pub fn parse_hyprland_clients(data: &[u8], active_addr: Option<&str>) -> Result<
             .or_else(|| item.get("initialClass").and_then(|v| v.as_str()))
             .unwrap_or("")
             .to_string();
-        if class.is_empty() || class == "curved-sidebar" {
+        if class.is_empty() || class == "coes-dock" {
             continue;
         }
         let mapped = item.get("mapped").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -280,7 +280,7 @@ fn collect_sway_nodes(node: &serde_json::Value, out: &mut Vec<RawWindow>) {
 
     if (node_type == "con" || node_type == "floating_con") && app_id.is_some() {
         let class = app_id.unwrap_or("").to_string();
-        if !class.is_empty() && class != "curved-sidebar" {
+        if !class.is_empty() && class != "coes-dock" {
             let wid = node
                 .get("id")
                 .and_then(|v| v.as_i64())
@@ -329,7 +329,7 @@ pub fn parse_niri_windows(data: &[u8]) -> Result<Vec<RawWindow>, String> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if class.is_empty() || class == "curved-sidebar" {
+        if class.is_empty() || class == "coes-dock" {
             continue;
         }
         let title = item
@@ -357,7 +357,7 @@ mod tests {
     fn test_parse_hyprland_clients() {
         let json = br#"[
             {"address":"0xabc","class":"firefox","title":"Docs","mapped":true,"hidden":false,"at":[10,20],"size":[800,600]},
-            {"address":"0xdef","class":"curved-sidebar","title":"","mapped":true,"hidden":false,"at":[0,0],"size":[340,1080]},
+            {"address":"0xdef","class":"coes-dock","title":"","mapped":true,"hidden":false,"at":[0,0],"size":[340,1080]},
             {"address":"0x123","class":"kitty","title":"zsh","mapped":false,"hidden":false,"at":[0,0],"size":[400,300]}
         ]"#;
         let wins = parse_hyprland_clients(json, Some("0xabc")).unwrap();
@@ -378,7 +378,7 @@ mod tests {
                     "type": "workspace",
                     "nodes": [
                         {"type":"con","id":42,"app_id":"org.gnome.Nautilus","name":"Files","focused":true,"rect":{"x":0,"y":0,"width":960,"height":1080}},
-                        {"type":"con","id":43,"app_id":"curved-sidebar","name":"","focused":false,"rect":{"x":0,"y":0,"width":340,"height":1080}}
+                        {"type":"con","id":43,"app_id":"coes-dock","name":"","focused":false,"rect":{"x":0,"y":0,"width":340,"height":1080}}
                     ],
                     "floating_nodes": [
                         {"type":"floating_con","id":99,"window_properties":{"class":"Alacritty"},"name":"term","focused":false,"rect":{"x":100,"y":100,"width":600,"height":400}}
@@ -399,7 +399,7 @@ mod tests {
     fn test_parse_niri_windows() {
         let json = br#"[
             {"id":7,"app_id":"firefox","title":"Tab","is_focused":true},
-            {"id":8,"app_id":"curved-sidebar","title":"","is_focused":false}
+            {"id":8,"app_id":"coes-dock","title":"","is_focused":false}
         ]"#;
         let wins = parse_niri_windows(json).unwrap();
         assert_eq!(wins.len(), 1);

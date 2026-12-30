@@ -128,7 +128,7 @@ mod tests {
 
     #[test]
     fn test_scores_atomic_save_and_corrupt_resilience() {
-        let dir = std::env::temp_dir().join(format!("curved_sidebar_scores_test_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("coes_dock_scores_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scores.json");

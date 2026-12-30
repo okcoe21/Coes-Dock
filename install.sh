@@ -6,17 +6,17 @@ PREFIX="${PREFIX:-${HOME}/.local}"
 BIN_DIR="${PREFIX}/bin"
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 CONFIG_HOME="${XDG_CONFIG_HOME:-${HOME}/.config}"
-SCRIPT_DEST="${DATA_HOME}/curved-sidebar/scripts"
-CFG_DIR="${CONFIG_HOME}/curved-sidebar"
+SCRIPT_DEST="${DATA_HOME}/coes-dock/scripts"
+CFG_DIR="${CONFIG_HOME}/coes-dock"
 ICON_DIR="${CFG_DIR}/icons"
 SYSTEMD_DIR="${CONFIG_HOME}/systemd/user"
 
-echo "[*] Building curved-sidebar (release)..."
+echo "[*] Building coes-dock (release)..."
 cargo build --release --manifest-path "${REPO_DIR}/Cargo.toml"
 
-echo "[*] Installing binary to ${BIN_DIR}/curved-sidebar..."
+echo "[*] Installing binary to ${BIN_DIR}/coes-dock..."
 mkdir -p "${BIN_DIR}"
-install -m 0755 "${REPO_DIR}/target/release/curved-sidebar" "${BIN_DIR}/curved-sidebar"
+install -m 0755 "${REPO_DIR}/target/release/coes-dock" "${BIN_DIR}/coes-dock"
 
 echo "[*] Installing helper scripts to ${SCRIPT_DEST}..."
 mkdir -p "${SCRIPT_DEST}"
@@ -33,10 +33,10 @@ fi
 
 if command -v systemctl >/dev/null 2>&1; then
     mkdir -p "${SYSTEMD_DIR}"
-    install -m 0644 "${REPO_DIR}/packaging/curved-sidebar.service" "${SYSTEMD_DIR}/curved-sidebar.service"
+    install -m 0644 "${REPO_DIR}/packaging/coes-dock.service" "${SYSTEMD_DIR}/coes-dock.service"
     systemctl --user daemon-reload || true
-    echo "[+] Installed systemd user service to ${SYSTEMD_DIR}/curved-sidebar.service"
-    echo "    Enable with: systemctl --user enable --now curved-sidebar"
+    echo "[+] Installed systemd user service to ${SYSTEMD_DIR}/coes-dock.service"
+    echo "    Enable with: systemctl --user enable --now coes-dock"
 fi
 
 echo "[OK] Installation complete."

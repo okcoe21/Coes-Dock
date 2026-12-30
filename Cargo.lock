@@ -106,6 +106,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
+name = "coes-dock"
+version = "0.1.0"
+dependencies = [
+ "fontdue",
+ "image",
+ "libc",
+ "resvg",
+ "serde",
+ "serde_json",
+ "smithay-client-toolkit",
+ "tiny-skia",
+ "wayland-client",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -143,21 +158,6 @@ name = "cursor-icon"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
-
-[[package]]
-name = "curved-sidebar"
-version = "0.1.0"
-dependencies = [
- "fontdue",
- "image",
- "libc",
- "resvg",
- "serde",
- "serde_json",
- "smithay-client-toolkit",
- "tiny-skia",
- "wayland-client",
-]
 
 [[package]]
 name = "data-url"
