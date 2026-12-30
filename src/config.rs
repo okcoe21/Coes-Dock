@@ -4,10 +4,21 @@ use std::fs;
 use crate::paths::{config_path, ensure_config_dir, state_path};
 use crate::widgets::card::Page;
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
     pub close_after_action: bool,
+    /// Icon rendering style: "dynamic" (wallpaper-tinted real icons), "system" (full-color), or "vector" (minimal glyphs for pinned apps).
+    pub icon_style: String,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            close_after_action: false,
+            icon_style: "dynamic".to_string(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

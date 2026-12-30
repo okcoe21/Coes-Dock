@@ -533,6 +533,7 @@ struct CurvedSidebar {
     last_focused_wids: HashMap<String, String>,
     last_active_window_wid: Option<String>,
     window_backend: WindowBackend,
+    icon_style: String,
     last_dock_signature: Option<Vec<DockVisibleWindow>>,
     window_poller: Arc<(Mutex<PollerCadence>, Condvar)>,
 
@@ -1390,6 +1391,63 @@ fn find_app_icon_paths(app_class: &str) -> Vec<PathBuf> {
 #[cfg(test)]
 fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
     find_app_icon_paths(app_class).into_iter().next()
+}
+
+fn tint_pixmap_to_palette(src: &tiny_skia::Pixmap, palette: &NeobrutalistPalette) -> tiny_skia::Pixmap {
+    let w = src.width();
+    let h = src.height();
+    let Some(mut out) = tiny_skia::Pixmap::new(w, h) else {
+        return src.clone();
+    };
+
+    let pr = palette.accent_primary.red();
+    let pg = palette.accent_primary.green();
+    let pb = palette.accent_primary.blue();
+
+    let sr = palette.accent_secondary.red();
+    let sg = palette.accent_secondary.green();
+    let sb = palette.accent_secondary.blue();
+
+    // Subtle lifted highlight keeps icons crisp on dark docks
+    let hr = pr * 0.55 + 0.45;
+    let hg = pg * 0.55 + 0.45;
+    let hb = pb * 0.55 + 0.45;
+
+    // Deepened shadow preserves internal contrast inside icons
+    let dr = sr * 0.35;
+    let dg = sg * 0.35;
+    let db = sb * 0.35;
+
+    for (dst_px, src_px) in out.pixels_mut().iter_mut().zip(src.pixels().iter()) {
+        let a = src_px.alpha();
+        if a == 0 {
+            *dst_px = PremultipliedColorU8::TRANSPARENT;
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        let r = (src_px.red() as f32 / 255.0 / af).clamp(0.0, 1.0);
+        let g = (src_px.green() as f32 / 255.0 / af).clamp(0.0, 1.0);
+        let b = (src_px.blue() as f32 / 255.0 / af).clamp(0.0, 1.0);
+
+        // Perceptual luminance with gentle lift so dark app icons stay visible
+        let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
+        let t = (0.22 + 0.78 * lum.powf(0.85)).clamp(0.0, 1.0);
+
+        let (tr, tg, tb) = if t < 0.55 {
+            let k = t / 0.55;
+            (dr + (pr - dr) * k, dg + (pg - dg) * k, db + (pb - db) * k)
+        } else {
+            let k = (t - 0.55) / 0.45;
+            (pr + (hr - pr) * k, pg + (hg - pg) * k, pb + (hb - pb) * k)
+        };
+
+        let r8 = (tr * af * 255.0).round().clamp(0.0, a as f32) as u8;
+        let g8 = (tg * af * 255.0).round().clamp(0.0, a as f32) as u8;
+        let b8 = (tb * af * 255.0).round().clamp(0.0, a as f32) as u8;
+        *dst_px = PremultipliedColorU8::from_rgba(r8, g8, b8, a)
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    }
+    out
 }
 
 fn load_app_pixmap(app_class: &str) -> Option<tiny_skia::Pixmap> {
@@ -2422,11 +2480,33 @@ impl CurvedSidebar {
     }
 
     fn ensure_icon_cached(&mut self, app_class: &str) {
-        if self.icon_cache.contains_key(app_class) {
+        if app_class == "widgets" || self.icon_cache.contains_key(app_class) {
             return;
         }
-        let pixmap = load_app_pixmap(app_class);
+        let pixmap = load_app_pixmap(app_class).map(|pm| {
+            if self.icon_style == "dynamic" {
+                tint_pixmap_to_palette(&pm, &self.palette)
+            } else {
+                pm
+            }
+        });
         self.icon_cache.insert(app_class.to_string(), pixmap);
+    }
+
+    fn refresh_icon_cache_for_palette(&mut self) {
+        if self.icon_style == "dynamic" {
+            self.icon_cache.clear();
+            let icons: Vec<String> = self
+                .pinned_items
+                .iter()
+                .chain(self.unpinned_items.iter())
+                .filter(|i| !i.is_menu)
+                .map(|i| i.icon.clone())
+                .collect();
+            for icon in icons {
+                self.ensure_icon_cached(&icon);
+            }
+        }
     }
 
     fn compute_item_metrics(&self) -> (f32, f32) {
@@ -3044,6 +3124,7 @@ impl CurvedSidebar {
                         println!("[THEME] Loaded live sys-theme-engine palette from {}", sys_path.display());
                         self.last_wallpaper_mtime = Some(mtime);
                         self.palette = pal;
+                        self.refresh_icon_cache_for_palette();
                         self.retained_layers.invalidate_all();
                         return true;
                     }
@@ -3068,6 +3149,7 @@ impl CurvedSidebar {
             if self.current_wallpaper.as_ref() != Some(&wp_path) {
                 println!("[SIDEBAR] Wallpaper changed to: {}", wp_path.display());
                 self.palette = extract_wallpaper_palette(&wp_path);
+                self.refresh_icon_cache_for_palette();
                 self.current_wallpaper = Some(wp_path);
                 return true;
             }
@@ -4907,6 +4989,12 @@ fn main() {
         ]);
     }
 
+    let icon_style = match loaded_cfg.ui.icon_style.to_lowercase().as_str() {
+        "system" => "system".to_string(),
+        "vector" => "vector".to_string(),
+        _ => "dynamic".to_string(),
+    };
+
     let items = pinned_items.clone();
     let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;
     let services = services::Services::new().expect("Failed to initialize background services");
@@ -4976,6 +5064,7 @@ fn main() {
         last_focused_wids: HashMap::new(),
         last_active_window_wid: None,
         window_backend,
+        icon_style,
         last_dock_signature: None,
         window_poller: poller_state,
         pinned_items,
@@ -5012,6 +5101,17 @@ fn main() {
     event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
 
     // Bind coes-dock to the primary monitor
+    if sidebar.icon_style != "vector" {
+        let initial_icons: Vec<String> = sidebar
+            .pinned_items
+            .iter()
+            .filter(|i| !i.is_menu)
+            .map(|i| i.icon.clone())
+            .collect();
+        for icon in initial_icons {
+            sidebar.ensure_icon_cached(&icon);
+        }
+    }
     sidebar.ensure_on_primary_output(&qh);
 
     // Synchronize initial window state & active app highlight

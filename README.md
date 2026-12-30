@@ -80,6 +80,20 @@ Drop a `<name>.svg`, `<name>.png`, `<name>.jpg`, `<name>.jpeg`, or `<name>.ico` 
 
 Files in this directory take priority over all system icon themes (`XDG_DATA_HOME`, Flatpak exports, `XDG_DATA_DIRS`, `hicolor`, `breeze`, `Adwaita`, `Papirus`).
 
+You can also choose how dock icons are styled in `config.json`:
+
+```json
+{
+  "ui": {
+    "icon_style": "dynamic"
+  }
+}
+```
+
+- `"dynamic"` *(default)* — real app icons dynamically tinted to match your active wallpaper palette.
+- `"system"` — real app icons in full original color.
+- `"vector"` — legacy minimalist line-art glyphs for pinned apps.
+
 ## Data & Config Locations
 
 - Config: `$XDG_CONFIG_HOME/coes-dock/config.json` (default `~/.config/coes-dock/config.json`)

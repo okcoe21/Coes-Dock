@@ -1,6 +1,7 @@
 {
   "ui": {
-    "close_after_action": false
+    "close_after_action": false,
+    "icon_style": "dynamic"
   },
   "pinned_apps": [
     {
