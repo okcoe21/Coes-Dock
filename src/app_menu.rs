@@ -651,8 +651,7 @@ impl AppMenuState {
 }
 
 pub fn load_or_scan_menu_apps() -> Vec<MenuApp> {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/coes".to_string());
-    let cfg_path = Path::new(&home).join(".config/curved-sidebar/menu_apps.json");
+    let cfg_path = crate::paths::menu_apps_path();
 
     if cfg_path.exists() {
         if let Ok(content) = fs::read_to_string(&cfg_path) {
@@ -680,67 +679,70 @@ fn scan_system_apps() -> Vec<MenuApp> {
     let mut result = Vec::new();
     let mut added_ids = HashSet::new();
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/coes".to_string());
+    let home_opt = crate::paths::home_dir();
 
-    // 1. Scan Heroic installed games
-    let heroic_installed = PathBuf::from(&home).join(".config/heroic/legendaryConfig/legendary/installed.json");
-    if let Ok(content) = fs::read_to_string(&heroic_installed) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
-            if let Some(obj) = val.as_object() {
-                for (app_name, game) in obj {
-                    let title = game.get("title").and_then(|t| t.as_str()).unwrap_or(app_name);
-                    let icon_path = format!("{home}/.config/heroic/icons/{app_name}.jpg");
-                    let icon = if Path::new(&icon_path).exists() {
-                        icon_path
-                    } else {
-                        "heroic".to_string()
-                    };
-                    let exec = vec!["heroic".to_string(), format!("heroic://launch/legendary/{app_name}")];
-                    if added_ids.insert(format!("heroic_{app_name}")) {
-                        result.push(MenuApp {
-                            id: format!("heroic_{app_name}"),
-                            name: title.to_string(),
-                            icon,
-                            exec,
-                        });
+    if let Some(home_dir) = &home_opt {
+        let home = home_dir.to_string_lossy();
+        // 1. Scan Heroic installed games
+        let heroic_installed = home_dir.join(".config/heroic/legendaryConfig/legendary/installed.json");
+        if let Ok(content) = fs::read_to_string(&heroic_installed) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) {
+                if let Some(obj) = val.as_object() {
+                    for (app_name, game) in obj {
+                        let title = game.get("title").and_then(|t| t.as_str()).unwrap_or(app_name);
+                        let icon_path = format!("{home}/.config/heroic/icons/{app_name}.jpg");
+                        let icon = if Path::new(&icon_path).exists() {
+                            icon_path
+                        } else {
+                            "heroic".to_string()
+                        };
+                        let exec = vec!["heroic".to_string(), format!("heroic://launch/legendary/{app_name}")];
+                        if added_ids.insert(format!("heroic_{app_name}")) {
+                            result.push(MenuApp {
+                                id: format!("heroic_{app_name}"),
+                                name: title.to_string(),
+                                icon,
+                                exec,
+                            });
+                        }
                     }
                 }
             }
         }
-    }
 
-    // 2. Scan Steam installed games from .acf files
-    let steam_apps_dir = PathBuf::from(&home).join(".local/share/Steam/steamapps");
-    if let Ok(entries) = fs::read_dir(&steam_apps_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.file_name().and_then(|s| s.to_str()).map_or(false, |s| s.starts_with("appmanifest_") && s.ends_with(".acf")) {
-                if let Ok(content) = fs::read_to_string(&path) {
-                    let mut appid = String::new();
-                    let mut name = String::new();
-                    for line in content.lines() {
-                        let trimmed = line.trim();
-                        if trimmed.starts_with("\"appid\"") {
-                            if let Some(val) = trimmed.split('"').nth(3) {
-                                appid = val.to_string();
-                            }
-                        } else if trimmed.starts_with("\"name\"") {
-                            if let Some(val) = trimmed.split('"').nth(3) {
-                                name = val.to_string();
+        // 2. Scan Steam installed games from .acf files
+        let steam_apps_dir = home_dir.join(".local/share/Steam/steamapps");
+        if let Ok(entries) = fs::read_dir(&steam_apps_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.file_name().and_then(|s| s.to_str()).map_or(false, |s| s.starts_with("appmanifest_") && s.ends_with(".acf")) {
+                    if let Ok(content) = fs::read_to_string(&path) {
+                        let mut appid = String::new();
+                        let mut name = String::new();
+                        for line in content.lines() {
+                            let trimmed = line.trim();
+                            if trimmed.starts_with("\"appid\"") {
+                                if let Some(val) = trimmed.split('"').nth(3) {
+                                    appid = val.to_string();
+                                }
+                            } else if trimmed.starts_with("\"name\"") {
+                                if let Some(val) = trimmed.split('"').nth(3) {
+                                    name = val.to_string();
+                                }
                             }
                         }
-                    }
-                    if !appid.is_empty() && !name.is_empty() {
-                        if !name.contains("Steamworks") && !name.contains("Proton") && !name.contains("Runtime") {
-                            let icon = format!("steam_icon_{appid}");
-                            let exec = vec!["steam".to_string(), format!("steam://rungameid/{appid}")];
-                            if added_ids.insert(format!("steam_{appid}")) {
-                                result.push(MenuApp {
-                                    id: format!("steam_{appid}"),
-                                    name,
-                                    icon,
-                                    exec,
-                                });
+                        if !appid.is_empty() && !name.is_empty() {
+                            if !name.contains("Steamworks") && !name.contains("Proton") && !name.contains("Runtime") {
+                                let icon = format!("steam_icon_{appid}");
+                                let exec = vec!["steam".to_string(), format!("steam://rungameid/{appid}")];
+                                if added_ids.insert(format!("steam_{appid}")) {
+                                    result.push(MenuApp {
+                                        id: format!("steam_{appid}"),
+                                        name,
+                                        icon,
+                                        exec,
+                                    });
+                                }
                             }
                         }
                     }

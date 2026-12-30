@@ -37,8 +37,7 @@ impl TasksCard {
     }
 
     fn tasks_path() -> Option<PathBuf> {
-        let home = std::env::var("HOME").ok()?;
-        Some(PathBuf::from(home).join(".config/plasma_systasks.json"))
+        Some(crate::paths::tasks_path())
     }
 
     pub fn reload_if_changed(&mut self, force: bool) -> bool {
@@ -66,6 +65,7 @@ impl TasksCard {
     }
 
     fn save_tasks(&mut self) {
+        let _ = crate::paths::ensure_data_dir();
         let Some(path) = Self::tasks_path() else {
             return;
         };

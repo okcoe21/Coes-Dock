@@ -1101,7 +1101,6 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
         return Some(direct);
     }
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/home/coes".to_string());
     let lower = app_class.to_lowercase();
     let candidates = [
         app_class.to_string(),
@@ -1113,14 +1112,20 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
         lower.split('.').last().unwrap_or(&lower).to_string(),
     ];
 
-    let icon_dirs = [
-        format!("{home}/.local/share/icons"),
-        format!("{home}/.local/share/icons/hicolor/256x256/apps"),
-        format!("{home}/.local/share/icons/hicolor/128x128/apps"),
-        format!("{home}/.local/share/icons/hicolor/64x64/apps"),
-        format!("{home}/.local/share/icons/hicolor/48x48/apps"),
-        format!("{home}/.local/share/icons/hicolor/32x32/apps"),
-        format!("{home}/.config/heroic/icons"),
+    let mut icon_dirs: Vec<String> = Vec::new();
+    if let Some(home_dir) = paths::home_dir() {
+        let home = home_dir.to_string_lossy();
+        icon_dirs.extend([
+            format!("{home}/.local/share/icons"),
+            format!("{home}/.local/share/icons/hicolor/256x256/apps"),
+            format!("{home}/.local/share/icons/hicolor/128x128/apps"),
+            format!("{home}/.local/share/icons/hicolor/64x64/apps"),
+            format!("{home}/.local/share/icons/hicolor/48x48/apps"),
+            format!("{home}/.local/share/icons/hicolor/32x32/apps"),
+            format!("{home}/.config/heroic/icons"),
+        ]);
+    }
+    icon_dirs.extend([
         "/usr/share/icons/hicolor/48x48/apps".to_string(),
         "/usr/share/icons/breeze/apps/48".to_string(),
         "/usr/share/icons/breeze-dark/apps/48".to_string(),
@@ -1130,7 +1135,7 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
         "/usr/share/icons/hicolor/128x128/apps".to_string(),
         "/usr/share/icons/hicolor/256x256/apps".to_string(),
         "/usr/share/pixmaps".to_string(),
-    ];
+    ]);
 
     for name in &candidates {
         for dir in &icon_dirs {
@@ -4547,12 +4552,19 @@ fn main() {
     // Spawn background worker to track running KWin windows with zero UI lag
     let (window_tx, window_rx) = channel::<Vec<RawWindow>>();
     std::thread::spawn(move || {
-        let script_path = "/home/coes/Projects/curved-sidebar/scripts/get_windows.js";
+        let Some(script_path) = paths::resolve_script_path("get_windows.js") else {
+            eprintln!("[TASKBAR] Could not locate scripts/get_windows.js; window tracking disabled");
+            return;
+        };
+        let Some(script_path_str) = script_path.to_str() else {
+            eprintln!("[TASKBAR] Non-UTF8 script path: {:?}", script_path);
+            return;
+        };
         let mut last_sig: Option<Vec<DockVisibleWindow>> = None;
         loop {
             KDOTOOL_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             match std::process::Command::new("kdotool")
-                .args(["kwinscript", "--file", script_path])
+                .args(["kwinscript", "--file", script_path_str])
                 .output()
             {
                 Ok(output) => {
@@ -4916,11 +4928,6 @@ mod tests {
             let px = pixmap.unwrap();
             assert_eq!(px.width(), 28);
             assert_eq!(px.height(), 28);
-        }
-        let heroic_test = "/home/coes/.config/heroic/icons/f8b6cc851ab34f5f9f07654426dc2429.jpg";
-        if std::path::Path::new(heroic_test).exists() {
-            let px = load_app_pixmap(heroic_test);
-            assert!(px.is_some(), "Heroic icon should load");
         }
     }
 

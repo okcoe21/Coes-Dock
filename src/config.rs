@@ -174,10 +174,10 @@ pub struct WeatherConfig {
 impl Default for WeatherConfig {
     fn default() -> Self {
         Self {
-            latitude: Some(19.0560),
-            longitude: Some(73.0178),
+            latitude: None,
+            longitude: None,
             units: "metric".to_string(),
-            location: Some("Juinagar, Navi Mumbai".to_string()),
+            location: None,
         }
     }
 }

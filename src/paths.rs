@@ -1,10 +1,16 @@
 use std::path::PathBuf;
 
+pub fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|p| !p.is_empty()) {
         PathBuf::from(xdg).join("curved-sidebar")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join(".config/curved-sidebar")
+    } else if let Some(home) = home_dir() {
+        home.join(".config/curved-sidebar")
     } else {
         PathBuf::from("/tmp/curved-sidebar/config")
     }
@@ -14,11 +20,16 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+#[allow(dead_code)]
+pub fn menu_apps_path() -> PathBuf {
+    config_dir().join("menu_apps.json")
+}
+
 pub fn data_dir() -> PathBuf {
-    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|p| !p.is_empty()) {
         PathBuf::from(xdg).join("curved-sidebar")
-    } else if let Some(home) = std::env::var_os("HOME") {
-        PathBuf::from(home).join(".local/share/curved-sidebar")
+    } else if let Some(home) = home_dir() {
+        home.join(".local/share/curved-sidebar")
     } else {
         PathBuf::from("/tmp/curved-sidebar/data")
     }
@@ -38,6 +49,34 @@ pub fn notifications_path() -> PathBuf {
 
 pub fn scores_path() -> PathBuf {
     data_dir().join("scores.json")
+}
+
+pub fn tasks_path() -> PathBuf {
+    data_dir().join("tasks.json")
+}
+
+/// Resolve a bundled helper script (e.g. `get_windows.js`) without hardcoded user paths.
+pub fn resolve_script_path(name: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("scripts").join(name));
+            // FHS layout: <prefix>/bin/curved-sidebar -> <prefix>/share/curved-sidebar/scripts/<name>
+            if let Some(prefix) = dir.parent() {
+                candidates.push(prefix.join("share/curved-sidebar/scripts").join(name));
+            }
+        }
+    }
+    candidates.push(data_dir().join("scripts").join(name));
+    candidates.push(PathBuf::from("/usr/share/curved-sidebar/scripts").join(name));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("scripts").join(name));
+    }
+    #[cfg(debug_assertions)]
+    {
+        candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts").join(name));
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }
 
 pub fn ensure_config_dir() -> std::io::Result<PathBuf> {

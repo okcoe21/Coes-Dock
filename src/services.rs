@@ -2642,9 +2642,9 @@ mod tests {
     #[test]
     fn test_parse_wpctl_sinks() {
         let sample_output = r#"
-PipeWire 'pipewire-0' [1.6.10, coes@Coes, cookie:2118979738]
+PipeWire 'pipewire-0' [1.6.10, user@host, cookie:2118979738]
  └─ Clients:
-        32. kwin_wayland                        [1.6.10, coes@Coes, pid:1830]
+        32. kwin_wayland                        [1.6.10, user@host, pid:1830]
 
 Audio
  ├─ Devices:

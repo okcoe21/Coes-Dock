@@ -41,17 +41,28 @@ done
 # Short delay to allow KWin layer-shell and desktop environment to settle
 sleep 1.0
 
-# 3. Path to the compiled release binary
-SIDEBAR_DIR="/home/coes/Projects/curved-sidebar"
-SIDEBAR_BIN="${SIDEBAR_DIR}/target/release/curved-sidebar"
+# 3. Resolve binary location (prefer PATH, fallback to repo release build)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SIDEBAR_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-if [[ ! -x "$SIDEBAR_BIN" ]]; then
-    echo "[curved-sidebar-autostart] Binary not found at ${SIDEBAR_BIN}, compiling release build..."
-    cargo build --release --manifest-path "${SIDEBAR_DIR}/Cargo.toml"
+if command -v curved-sidebar >/dev/null 2>&1; then
+    SIDEBAR_BIN="$(command -v curved-sidebar)"
+else
+    SIDEBAR_BIN="${SIDEBAR_DIR}/target/release/curved-sidebar"
+    if [[ ! -x "$SIDEBAR_BIN" ]]; then
+        if [[ -f "${SIDEBAR_DIR}/Cargo.toml" ]]; then
+            echo "[curved-sidebar-autostart] Binary not found at ${SIDEBAR_BIN}, compiling release build..."
+            cargo build --release --manifest-path "${SIDEBAR_DIR}/Cargo.toml"
+        else
+            echo "[curved-sidebar-autostart] Error: curved-sidebar binary not found." >&2
+            exit 1
+        fi
+    fi
 fi
 
-# 4. Prepare log directory
-LOG_DIR="${HOME}/.local/share/curved-sidebar"
+# 4. Prepare log directory (respects XDG_DATA_HOME)
+DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
+LOG_DIR="${DATA_HOME}/curved-sidebar"
 mkdir -p "$LOG_DIR"
 LOG_FILE="${LOG_DIR}/curved-sidebar.log"
 
