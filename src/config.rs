@@ -168,14 +168,16 @@ pub struct WeatherConfig {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub units: String,
+    pub location: Option<String>,
 }
 
 impl Default for WeatherConfig {
     fn default() -> Self {
         Self {
-            latitude: None,
-            longitude: None,
+            latitude: Some(19.0560),
+            longitude: Some(73.0178),
             units: "metric".to_string(),
+            location: Some("Juinagar, Navi Mumbai".to_string()),
         }
     }
 }
@@ -435,15 +437,22 @@ impl Default for AppState {
 
 impl AppState {
     pub fn load() -> Self {
-        let p = state_path();
-        if p.exists() {
-            if let Ok(content) = fs::read_to_string(&p) {
-                if let Ok(state) = serde_json::from_str(&content) {
-                    return state;
+        #[cfg(test)]
+        {
+            Self::default()
+        }
+        #[cfg(not(test))]
+        {
+            let p = state_path();
+            if p.exists() {
+                if let Ok(content) = fs::read_to_string(&p) {
+                    if let Ok(state) = serde_json::from_str(&content) {
+                        return state;
+                    }
                 }
             }
+            Self::default()
         }
-        Self::default()
     }
 
     pub fn save_atomic(&self) -> std::io::Result<()> {

@@ -181,21 +181,31 @@ impl Card for NotificationCard {
             let btn_w = f.measure_text(btn_text, 9.5, self.confirming_clear);
             let btn_rect = Rect::from_xywh(right_x - btn_w - 4.0, card_y + 5.0, btn_w + 8.0, 18.0).unwrap();
 
-            let is_btn_hover = ctx.hovered_action == Some(WidgetAction::ClearAllNotifications);
-            if is_btn_hover || self.confirming_clear {
+            let clear_act = WidgetAction::ClearAllNotifications;
+            let clear_hover = ctx.hover_opacities.get(&clear_act).copied().unwrap_or(0.0);
+            let clear_scale = ctx.button_press_states.get(&clear_act).map(|s| s.scale).unwrap_or(1.0);
+            let bcx = btn_rect.left() + btn_rect.width() / 2.0;
+            let bcy = btn_rect.top() + btn_rect.height() / 2.0;
+            let b_transform = if (clear_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(clear_scale, 0.0, 0.0, clear_scale, bcx * (1.0 - clear_scale), bcy * (1.0 - clear_scale))
+            } else {
+                Transform::identity()
+            };
+
+            if clear_hover > 0.01 || self.confirming_clear {
                 if let Some(pill) = build_rounded_rect(btn_rect.left(), btn_rect.top(), btn_rect.width(), btn_rect.height(), 4.0) {
                     let mut fill_p = Paint::default();
                     fill_p.anti_alias = true;
                     if self.confirming_clear {
                         fill_p.set_color_rgba8(255, 80, 80, (40.0 * c_alpha) as u8);
                     } else {
-                        fill_p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
+                        fill_p.set_color_rgba8(255, 255, 255, (20.0 * clear_hover * c_alpha) as u8);
                     }
-                    pixmap.fill_path(&pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&pill, &fill_p, FillRule::Winding, b_transform, None);
                 }
             }
 
-            f.draw_text_right(pixmap, btn_text, right_x, card_y + 17.0, 9.5, btn_color, self.confirming_clear);
+            f.draw_text_right(pixmap, btn_text, right_x, card_y + 17.0, 9.5 * clear_scale, btn_color, self.confirming_clear);
         }
 
         // Body
@@ -223,23 +233,34 @@ impl Card for NotificationCard {
                 pixmap.fill_path(&row_pill, &row_p, FillRule::Winding, Transform::identity(), None);
             }
 
-            // Dismiss [x] hit area (at least 18px -> 20x20)
+            // Dismiss [x] hit area (at least 18px -> 20x20) with hover glow and press bounce
             let dismiss_rect = Rect::from_xywh(right_x - 20.0, row_y + 2.0, 20.0, 20.0).unwrap();
-            let is_dismiss_hover = ctx.hovered_action == Some(WidgetAction::DismissNotification(item.id));
-            if is_dismiss_hover {
+            let dis_act = WidgetAction::DismissNotification(item.id);
+            let dis_hover = ctx.hover_opacities.get(&dis_act).copied().unwrap_or(0.0);
+            let dis_scale = ctx.button_press_states.get(&dis_act).map(|s| s.scale).unwrap_or(1.0);
+            let dcx = dismiss_rect.left() + dismiss_rect.width() / 2.0;
+            let dcy = dismiss_rect.top() + dismiss_rect.height() / 2.0;
+            let d_transform = if (dis_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(dis_scale, 0.0, 0.0, dis_scale, dcx * (1.0 - dis_scale), dcy * (1.0 - dis_scale))
+            } else {
+                Transform::identity()
+            };
+
+            if dis_hover > 0.01 {
                 if let Some(x_pill) = build_rounded_rect(dismiss_rect.left(), dismiss_rect.top(), dismiss_rect.width(), dismiss_rect.height(), 4.0) {
                     let mut fill_p = Paint::default();
                     fill_p.anti_alias = true;
-                    fill_p.set_color_rgba8(255, 255, 255, (30.0 * c_alpha) as u8);
-                    pixmap.fill_path(&x_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+                    fill_p.set_color_rgba8(255, 95, 85, (35.0 * dis_hover * c_alpha) as u8);
+                    pixmap.fill_path(&x_pill, &fill_p, FillRule::Winding, d_transform, None);
                 }
             }
-            let x_color = if is_dismiss_hover {
-                Color::from_rgba8(240, 240, 245, (230.0 * c_alpha) as u8)
-            } else {
-                Color::from_rgba8(150, 160, 175, (160.0 * c_alpha) as u8)
-            };
-            f.draw_text_center(pixmap, "[x]", dismiss_rect.left() + 10.0, dismiss_rect.top() + 14.0, 9.5, x_color, false);
+            let x_color = Color::from_rgba8(
+                (150.0 + 90.0 * dis_hover).min(255.0) as u8,
+                (160.0 + 80.0 * dis_hover).min(255.0) as u8,
+                (175.0 + 70.0 * dis_hover).min(255.0) as u8,
+                ((160.0 + 70.0 * dis_hover).min(255.0) * c_alpha) as u8,
+            );
+            f.draw_text_center(pixmap, "[x]", dismiss_rect.left() + 10.0, dismiss_rect.top() + 14.0, 9.5 * dis_scale, x_color, false);
 
             // Relative time string right-aligned before dismiss button
             let rel_time = format_relative_time(item.timestamp_secs, now_secs);

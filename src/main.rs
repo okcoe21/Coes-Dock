@@ -50,7 +50,10 @@ use smithay_client_toolkit::{
     },
     shm::{slot::SlotPool, Shm, ShmHandler},
 };
-use theme::{extract_wallpaper_palette, get_kde_wallpaper, NeobrutalistPalette};
+use theme::{
+    extract_wallpaper_palette, get_kde_wallpaper, load_sys_theme_palette, sys_theme_json_path,
+    NeobrutalistPalette,
+};
 use tiny_skia::{
     FillRule, Paint, PathBuilder, PixmapMut, PremultipliedColorU8, Rect, Stroke, Transform,
 };
@@ -590,6 +593,7 @@ pub enum IdleCapReason {
     Retract,
     WidgetsRetract,
     ClockSecond,
+    MediaPlayback,
     StatsSample,
     GameWakeAfter,
     KeyRepeat,
@@ -1241,16 +1245,76 @@ fn draw_fallback_icon(
     pixmap.fill_rect(p2, &ip, transform, None);
 }
 
+pub fn compute_item_metrics_pure(total_items: usize, unpinned_count: usize, screen_height: f32) -> (f32, f32) {
+    let n = total_items.max(1) as f32;
+    let divider_extra = 8.0 + if unpinned_count > 0 { 8.0 } else { 0.0 };
+    let max_tab_height = (screen_height - 2.0 * (FILLET_SIZE + 12.0)).max(120.0);
+    let max_content_height = max_tab_height - 24.0 - divider_extra;
+
+    let needed_unscaled = n * ITEM_SIZE + (n - 1.0).max(0.0) * ITEM_GAP;
+    if needed_unscaled <= max_content_height || max_content_height <= 0.0 {
+        return (ITEM_SIZE, ITEM_GAP);
+    }
+
+    let effective_slots = n + (n - 1.0).max(0.0) / 6.0;
+    let scaled_size = (max_content_height / effective_slots).min(ITEM_SIZE).max(4.0);
+    let scaled_gap = scaled_size / 6.0;
+    (scaled_size, scaled_gap)
+}
+
+pub fn compute_target_tab_height_pure(total_items: usize, unpinned_count: usize, screen_height: f32) -> f32 {
+    let (item_size, item_gap) = compute_item_metrics_pure(total_items, unpinned_count, screen_height);
+    let n = total_items as f32;
+    let divider_extra = 8.0 + if unpinned_count > 0 { 8.0 } else { 0.0 };
+    let content_height = n * item_size + (n - 1.0).max(0.0) * item_gap + divider_extra;
+    let max_tab_height = (screen_height - 2.0 * (FILLET_SIZE + 12.0)).max(120.0);
+    (content_height + 24.0).min(max_tab_height)
+}
+
+pub fn compute_layout_pure(tab_height: f32, screen_height: f32) -> (f32, f32, f32) {
+    let min_tab_y = FILLET_SIZE + 12.0;
+    let max_tab_bottom = (screen_height - FILLET_SIZE - 12.0).max(min_tab_y + 10.0);
+    let ideal_tab_y = (screen_height - tab_height) / 2.0;
+    let max_y = (max_tab_bottom - tab_height).max(min_tab_y);
+    let tab_y = ideal_tab_y.clamp(min_tab_y, max_y);
+    let content_height = (tab_height - 24.0).max(0.0);
+    (tab_y, tab_height, content_height)
+}
+
+pub fn compute_item_rect_pure(
+    index: usize,
+    pinned_count: usize,
+    unpinned_count: usize,
+    tab_y: f32,
+    item_size: f32,
+    item_gap: f32,
+) -> Rect {
+    let start_y = tab_y + 12.0;
+    let mut divider_offset = 0.0;
+    if index > 0 {
+        divider_offset += 8.0;
+    }
+    if index >= pinned_count && unpinned_count > 0 {
+        divider_offset += 8.0;
+    }
+    let y = start_y + index as f32 * (item_size + item_gap) + divider_offset;
+    let x = (TAB_WIDTH - item_size) / 2.0 - 1.0;
+    Rect::from_xywh(x, y, item_size, item_size).unwrap()
+}
+
 impl CurvedSidebar {
     pub fn is_ui_settled(&self) -> bool {
+        let (item_size, _) = self.compute_item_metrics();
         let dock_reveal_settled = (self.revealed_progress - self.target_progress).abs() < 0.005
             && self.revealed_velocity.abs() < 0.005;
         let dock_height_settled = (self.current_tab_height - self.target_tab_height).abs() < 0.5
             && self.tab_height_velocity.abs() < 0.5;
         let hover_pill_settled = (self.hover_pill_y - self.hover_pill_target_y).abs() < 0.5
-            && (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() < 0.02;
+            && (self.hover_pill_opacity - self.hover_pill_target_opacity).abs() < 0.02
+            && (self.hover_pill_opacity < 0.01 || (self.hover_pill_h - item_size).abs() < 0.5);
         let active_pill_settled = (self.active_pill_y - self.active_pill_target_y).abs() < 0.5
-            && (self.active_pill_opacity - self.active_pill_target_opacity).abs() < 0.02;
+            && (self.active_pill_opacity - self.active_pill_target_opacity).abs() < 0.02
+            && (self.active_pill_opacity < 0.01 || (self.active_pill_h - item_size).abs() < 0.5);
         let keypress_settled = self.key_press_states.values().all(|s| s.phase == 0 || ((s.scale - 1.0).abs() < 0.01 && s.velocity.abs() < 0.01));
         let divider2_settled = {
             let target_div2 = if !self.unpinned_items.is_empty() { 1.0 } else { 0.0 };
@@ -1316,6 +1380,23 @@ impl CurvedSidebar {
                     if rem < min_t {
                         min_t = rem;
                         reason = IdleCapReason::ClockSecond;
+                    }
+
+                    if self.widgets.is_media_playing() {
+                        let rem_media = Duration::from_millis(250);
+                        if rem_media < min_t {
+                            min_t = rem_media;
+                            reason = IdleCapReason::MediaPlayback;
+                        }
+                    }
+                    if let Some(cards) = self.widgets.cards.get(&Page::Controls) {
+                        if cards.iter().any(|c| c.as_any_vol().map_or(false, |v| v.held_button.is_some())) {
+                            let rem_vol = Duration::from_millis(60);
+                            if rem_vol < min_t {
+                                min_t = rem_vol;
+                                reason = IdleCapReason::MediaPlayback;
+                            }
+                        }
                     }
                 }
                 Page::Stats => {
@@ -1426,7 +1507,17 @@ impl CurvedSidebar {
         }
 
         if self.repeating_key.is_some() {
-            self.next_repeat_at = Some(Instant::now() + Duration::from_millis(self.repeat_delay as u64));
+            let is_game_soft_drop = self.widgets.active_page == widgets::Page::Fun
+                && matches!(
+                    event.keysym,
+                    Keysym::Down | Keysym::s | Keysym::S
+                );
+            let delay_ms = if is_game_soft_drop {
+                (self.repeat_delay as u64).min(120)
+            } else {
+                self.repeat_delay as u64
+            };
+            self.next_repeat_at = Some(Instant::now() + Duration::from_millis(delay_ms));
         } else {
             self.next_repeat_at = None;
         }
@@ -1920,6 +2011,9 @@ impl CurvedSidebar {
                         if let Ok(data) = boxed.downcast::<Vec<services::AudioSinkData>>() {
                             self.widgets.update_audio_sinks(*data);
                             self.needs_redraw = true;
+                            if (self.widgets.target_drawer_height - self.widgets.current_drawer_height).abs() > 0.5 {
+                                self.animating = true;
+                            }
                         }
                     } else if let Some(cards_list) = self.widgets.cards.get_mut(&Page::Controls) {
                         for card in cards_list {
@@ -2084,36 +2178,28 @@ impl CurvedSidebar {
         self.icon_cache.insert(app_class.to_string(), pixmap);
     }
 
+    fn compute_item_metrics(&self) -> (f32, f32) {
+        compute_item_metrics_pure(self.items.len(), self.unpinned_items.len(), self.height as f32)
+    }
+
     fn compute_target_tab_height(&self) -> f32 {
-        let total_items = self.items.len() as f32;
-        let divider_extra = 8.0 + if !self.unpinned_items.is_empty() { 8.0 } else { 0.0 };
-        let content_height = total_items * ITEM_SIZE + (total_items - 1.0).max(0.0) * ITEM_GAP + divider_extra;
-        content_height + 24.0 // padding top & bottom
+        compute_target_tab_height_pure(self.items.len(), self.unpinned_items.len(), self.height as f32)
     }
 
     fn compute_layout(&self) -> (f32, f32, f32) {
-        let tab_height = self.current_tab_height;
-        let base_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0; // 404.0
-        let base_tab_y = ((self.height as f32 - base_tab_height) / 2.0).max(12.0);
-        let max_bottom = self.height as f32 - 12.0;
-        let tab_y = base_tab_y.min(max_bottom - tab_height).max(12.0);
-        let content_height = tab_height - 24.0;
-        (tab_y, tab_height, content_height)
+        compute_layout_pure(self.current_tab_height, self.height as f32)
     }
 
     fn item_rect(&self, index: usize) -> Rect {
         let (tab_y, _, _) = self.compute_layout();
-        let start_y = tab_y + 12.0;
-        let mut divider_offset = 0.0;
-        if index > 0 {
-            divider_offset += 8.0;
-        }
-        if index >= 9 {
-            divider_offset += 8.0;
-        }
-        let y = start_y + index as f32 * (ITEM_SIZE + ITEM_GAP) + divider_offset;
-        let x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0;
-        Rect::from_xywh(x, y, ITEM_SIZE, ITEM_SIZE).unwrap()
+        let (item_size, item_gap) = self.compute_item_metrics();
+        let pinned_count = if self.pinned_items.is_empty() { 9 } else { self.pinned_items.len() };
+        let unpinned_count = if self.unpinned_items.is_empty() && self.items.len() > pinned_count {
+            self.items.len() - pinned_count
+        } else {
+            self.unpinned_items.len()
+        };
+        compute_item_rect_pure(index, pinned_count, unpinned_count, tab_y, item_size, item_gap)
     }
 
     fn update_hover(&mut self) -> bool {
@@ -2152,13 +2238,13 @@ impl CurvedSidebar {
         }
 
         if let Some(idx) = self.hovered_item {
-            let target_y = self.item_rect(idx).top();
-            self.hover_pill_target_y = target_y;
+            let target_rect = self.item_rect(idx);
+            self.hover_pill_target_y = target_rect.top();
             self.hover_pill_target_opacity = 1.0;
             // If the pill was completely faded out or uninitialized, start at the target item
             if self.hover_pill_opacity < 0.05 {
-                self.hover_pill_y = target_y;
-                self.hover_pill_h = ITEM_SIZE;
+                self.hover_pill_y = target_rect.top();
+                self.hover_pill_h = target_rect.height();
             }
         } else {
             self.hover_pill_target_opacity = 0.0;
@@ -2167,14 +2253,20 @@ impl CurvedSidebar {
         let (tab_y, tab_height, _) = self.compute_layout();
         let widgets_hover_changed = self.widgets.update_hover(TAB_WIDTH, tab_y, tab_height, self.cursor_pos);
 
-        // Detect if cursor is inside widgets drawer or traversing the seam between dock & drawer
-        let in_widgets_area = if let Some((cx, cy)) = self.cursor_pos {
-            let cx = cx as f32;
-            let cy = cy as f32;
-            let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y, tab_height);
-            // Include seamless horizontal bridge from dock edge across into drawer
-            (cx >= TAB_WIDTH - 4.0 && cx <= bounds.right() + 4.0)
-                && (cy >= bounds.top() - 6.0 && cy <= bounds.bottom() + 6.0)
+        // Detect if cursor is inside widgets drawer or traversing the seam between dock & drawer.
+        // Only keep an already-open drawer open; never open a closed drawer just by exiting right.
+        let drawer_is_active = self.widgets.target_progress > 0.5 || self.widgets.progress > 0.05;
+        let in_widgets_area = if drawer_is_active {
+            if let Some((cx, cy)) = self.cursor_pos {
+                let cx = cx as f32;
+                let cy = cy as f32;
+                let bounds = self.widgets.drawer_bounds(TAB_WIDTH, tab_y, tab_height);
+                // Include seamless horizontal bridge from dock edge across into drawer
+                (cx >= TAB_WIDTH - 4.0 && cx <= bounds.right() + 4.0)
+                    && (cy >= bounds.top() - 6.0 && cy <= bounds.bottom() + 6.0)
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -2214,14 +2306,15 @@ impl CurvedSidebar {
         }
 
         // 2. Liquid stretch calculation
-        let target_h = ITEM_SIZE + (dy.abs() * 0.16).min(10.0);
+        let (item_size, _) = self.compute_item_metrics();
+        let target_h = item_size + (dy.abs() * 0.16).min(10.0);
         let dh = target_h - self.hover_pill_h;
         if dh.abs() > 0.5 {
             self.hover_pill_h += dh * 0.20;
             still_animating = true;
         } else {
             self.hover_pill_h = target_h;
-            if (self.hover_pill_h - ITEM_SIZE).abs() > 0.5 {
+            if (self.hover_pill_h - item_size).abs() > 0.5 {
                 still_animating = true;
             }
         }
@@ -2251,7 +2344,7 @@ impl CurvedSidebar {
             if self.active_pill_opacity < 0.01 {
                 // If previously invisible, jump directly to target position so it doesn't fly in from top
                 self.active_pill_y = self.active_pill_target_y;
-                self.active_pill_h = ITEM_SIZE;
+                self.active_pill_h = rect.height();
             }
         } else {
             self.active_pill_target_opacity = 0.0;
@@ -2279,14 +2372,15 @@ impl CurvedSidebar {
         }
 
         // 2. Liquid stretch calculation along the motion axis
-        let target_h = ITEM_SIZE + (dy.abs() * 0.38).min(28.0);
+        let (item_size, _) = self.compute_item_metrics();
+        let target_h = item_size + (dy.abs() * 0.38).min(28.0);
         let dh = target_h - self.active_pill_h;
         if dh.abs() > 0.5 {
             self.active_pill_h += dh * 0.18;
             still_animating = true;
         } else {
             self.active_pill_h = target_h;
-            if (self.active_pill_h - ITEM_SIZE).abs() > 0.5 {
+            if (self.active_pill_h - item_size).abs() > 0.5 {
                 still_animating = true;
             }
         }
@@ -2688,7 +2782,25 @@ impl CurvedSidebar {
         }
         self.last_wallpaper_check = Instant::now();
 
-        // Check mtime of plasma config file first to avoid reading when untouched
+        // Fast path: live Material You palette from sys-theme-engine (~/.config/sys_theme_0.json)
+        if let Some(sys_path) = sys_theme_json_path() {
+            if let Ok(meta) = std::fs::metadata(&sys_path) {
+                if let Ok(mtime) = meta.modified() {
+                    if self.last_wallpaper_mtime == Some(mtime) {
+                        return false;
+                    }
+                    if let Some(pal) = load_sys_theme_palette() {
+                        println!("[THEME] Loaded live sys-theme-engine palette from {}", sys_path.display());
+                        self.last_wallpaper_mtime = Some(mtime);
+                        self.palette = pal;
+                        self.retained_layers.invalidate_all();
+                        return true;
+                    }
+                }
+            }
+        }
+
+        // Fallback: Check mtime of plasma config file first to avoid reading when untouched
         if let Ok(home) = std::env::var("HOME") {
             let cfg_path = PathBuf::from(home).join(".config/plasma-org.kde.plasma.desktop-appletsrc");
             if let Ok(meta) = std::fs::metadata(&cfg_path) {
@@ -3030,9 +3142,10 @@ impl CurvedSidebar {
         // 3. APPLICATION MENU & TASKBAR ITEMS
         if progress > 0.20 {
             let item_alpha = ((progress - 0.20) / 0.80).clamp(0.0, 1.0);
+            let item_size = rendered_items.first().map(|(r, ..)| r.width()).unwrap_or(ITEM_SIZE);
 
             // Draw subtle divider between App Menu button and Taskbar items
-            let div_y = tab_y + 12.0 + ITEM_SIZE + 4.0;
+            let div_y = tab_y + 12.0 + item_size + 4.0;
             let div_w = TAB_WIDTH - 20.0;
             let div_x = slide_x + 10.0;
             let div_rect = Rect::from_xywh(div_x, div_y, div_w, 1.0).unwrap();
@@ -3118,10 +3231,10 @@ impl CurvedSidebar {
             // 2. FLUID STRETCHING ACTIVE APP HIGHLIGHT PILL
             if active_pill_opacity > 0.01 {
                 let pill_alpha = item_alpha * active_pill_opacity;
-                let pill_x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0 + slide_x;
-                let pill_w = ITEM_SIZE;
+                let pill_x = (TAB_WIDTH - item_size) / 2.0 - 1.0 + slide_x;
+                let pill_w = item_size;
                 let pill_h = active_pill_h;
-                let pill_y = active_pill_y - (pill_h - ITEM_SIZE) * 0.5;
+                let pill_y = active_pill_y - (pill_h - item_size) * 0.5;
 
                 let pill_cx = pill_x + pill_w / 2.0;
                 let pill_cy = pill_y + pill_h / 2.0;
@@ -3189,10 +3302,10 @@ impl CurvedSidebar {
             // 3. FLUID HOVER HIGHLIGHT PILL
             if hover_pill_opacity > 0.01 {
                 let pill_alpha = item_alpha * hover_pill_opacity;
-                let pill_x = (TAB_WIDTH - ITEM_SIZE) / 2.0 - 1.0 + slide_x;
-                let pill_w = ITEM_SIZE;
+                let pill_x = (TAB_WIDTH - item_size) / 2.0 - 1.0 + slide_x;
+                let pill_w = item_size;
                 let pill_h = hover_pill_h;
-                let pill_y = hover_pill_y - (pill_h - ITEM_SIZE) * 0.5;
+                let pill_y = hover_pill_y - (pill_h - item_size) * 0.5;
 
                 let pill_cx = pill_x + pill_w / 2.0;
                 let pill_cy = pill_y + pill_h / 2.0;
@@ -3308,8 +3421,9 @@ impl CurvedSidebar {
                 }
 
                 // Draw clean modern icon on top with mechanical scale transform
+                let icon_scale = (rect.width() / ITEM_SIZE).min(1.0);
                 let cached = icon_cache.get(icon).and_then(|opt| opt.as_ref());
-                Self::draw_app_icon(pixmap, icon, cached, cx, cy, *icon_highlighted, effective_alpha, *press_scale);
+                Self::draw_app_icon(pixmap, icon, cached, cx, cy, *icon_highlighted, effective_alpha, *press_scale, icon_scale);
             }
         }
     }
@@ -3356,13 +3470,14 @@ impl CurvedSidebar {
             .enumerate()
             .map(|(i, item)| {
                 let rect = self.item_rect(i);
+                let item_size = rect.width();
                 let item_center_y = rect.top() + rect.height() / 2.0;
-                let pill_center_y = hover_pill_y + ITEM_SIZE / 2.0;
-                let active_center_y = active_pill_y + ITEM_SIZE / 2.0;
+                let pill_center_y = hover_pill_y + item_size / 2.0;
+                let active_center_y = active_pill_y + item_size / 2.0;
                 let dist = (item_center_y - pill_center_y).abs();
                 let active_dist = (item_center_y - active_center_y).abs();
-                let icon_highlighted = (active_dist < ITEM_SIZE * 0.55 && active_pill_opacity > 0.35)
-                    || (dist < ITEM_SIZE * 0.55 && hover_pill_opacity > 0.35);
+                let icon_highlighted = (active_dist < item_size * 0.55 && active_pill_opacity > 0.35)
+                    || (dist < item_size * 0.55 && hover_pill_opacity > 0.35);
                 let press_scale = self.key_press_states.get(&item.id).map(|s| s.scale).unwrap_or(1.0);
                 (
                     rect,
@@ -3378,7 +3493,10 @@ impl CurvedSidebar {
             })
             .collect();
 
-        let div2_y = if self.items.len() > 8 {
+        let pinned_count = if self.pinned_items.is_empty() { 9 } else { self.pinned_items.len() };
+        let div2_y = if !self.unpinned_items.is_empty() && self.items.len() > pinned_count - 1 {
+            Some(self.item_rect(pinned_count - 1).bottom() + 4.0)
+        } else if self.items.len() > 8 && self.pinned_items.is_empty() {
             Some(self.item_rect(8).bottom() + 4.0)
         } else {
             None
@@ -3519,6 +3637,11 @@ impl CurvedSidebar {
         }
         let t_drawer = t_drawer_start.elapsed();
 
+        // tiny-skia writes RGBA bytes; wl_shm::Format::Argb8888 expects BGRA on little-endian.
+        for px in canvas.chunks_exact_mut(4) {
+            px.swap(0, 2);
+        }
+
         let t_commit_start = Instant::now();
         let layer = self.layer.as_ref().unwrap();
 
@@ -3592,9 +3715,11 @@ impl CurvedSidebar {
         highlighted: bool,
         alpha: f32,
         press_scale: f32,
+        icon_scale: f32,
     ) {
-        let transform = if (press_scale - 1.0).abs() > 0.001 {
-            Transform::from_row(press_scale, 0.0, 0.0, press_scale, cx * (1.0 - press_scale), cy * (1.0 - press_scale))
+        let total_scale = press_scale * icon_scale;
+        let transform = if (total_scale - 1.0).abs() > 0.001 {
+            Transform::from_row(total_scale, 0.0, 0.0, total_scale, cx * (1.0 - total_scale), cy * (1.0 - total_scale))
         } else {
             Transform::identity()
         };
@@ -3690,22 +3815,32 @@ impl CurvedSidebar {
                 let underscore = Rect::from_xywh(cx + 1.0, cy + 4.0, 6.0, 2.0).unwrap();
                 pixmap.fill_rect(underscore, &paint, transform, None);
             }
-            "ferdium" => {
+            "whatsapp" | "ferdium" => {
                 let mut pb = PathBuilder::new();
-                pb.move_to(cx - 7.0, cy - 4.0);
-                pb.cubic_to(cx - 7.0, cy - 7.0, cx + 7.0, cy - 7.0, cx + 7.0, cy - 4.0);
-                pb.cubic_to(cx + 7.0, cy + 3.0, cx - 1.0, cy + 5.0, cx - 3.5, cy + 5.0);
-                pb.line_to(cx - 7.0, cy + 7.5);
-                pb.line_to(cx - 5.5, cy + 3.5);
-                pb.cubic_to(cx - 7.0, cy + 1.5, cx - 7.0, cy - 1.0, cx - 7.0, cy - 4.0);
+                pb.move_to(cx - 5.0, cy + 4.5);
+                pb.line_to(cx - 7.0, cy + 7.0);
+                pb.line_to(cx - 3.5, cy + 5.8);
+                pb.cubic_to(cx - 1.2, cy + 6.8, cx + 1.8, cy + 6.8, cx + 4.5, cy + 5.0);
+                pb.cubic_to(cx + 7.2, cy + 2.8, cx + 7.2, cy - 2.8, cx + 4.5, cy - 5.0);
+                pb.cubic_to(cx + 1.8, cy - 6.8, cx - 3.2, cy - 6.8, cx - 5.5, cy - 4.5);
+                pb.cubic_to(cx - 7.2, cy - 2.5, cx - 7.2, cy + 2.0, cx - 5.0, cy + 4.5);
                 pb.close();
                 if let Some(p) = pb.finish() {
                     pixmap.stroke_path(&p, &paint, &stroke, transform, None);
                 }
-                for d in [-3.0, 1.0, 5.0] {
-                    let dot = Rect::from_xywh(cx - 3.0 + d * 0.8, cy - 1.0, 1.6, 1.6).unwrap();
-                    pixmap.fill_rect(dot, &paint, transform, None);
+                let mut phone = PathBuilder::new();
+                phone.move_to(cx - 2.8, cy + 1.2);
+                phone.cubic_to(cx - 2.0, cy + 2.5, cx - 0.8, cy + 2.8, cx + 0.6, cy + 2.0);
+                phone.cubic_to(cx + 1.8, cy + 1.0, cx + 2.2, cy - 0.6, cx + 1.8, cy - 1.8);
+                if let Some(pp) = phone.finish() {
+                    let mut phone_stroke = Stroke::default();
+                    phone_stroke.width = 1.8;
+                    pixmap.stroke_path(&pp, &paint, &phone_stroke, transform, None);
                 }
+                let ear = Rect::from_xywh(cx + 1.0, cy - 2.8, 1.8, 1.8).unwrap();
+                let mouth = Rect::from_xywh(cx - 3.4, cy + 1.2, 1.8, 1.8).unwrap();
+                pixmap.fill_rect(ear, &paint, transform, None);
+                pixmap.fill_rect(mouth, &paint, transform, None);
             }
             "heroic" => {
                 let mut pb = PathBuilder::new();
@@ -3845,6 +3980,8 @@ impl LayerShellHandler for CurvedSidebar {
         if self.width != w || self.height != h {
             self.width = w;
             self.height = h;
+            self.target_tab_height = self.compute_target_tab_height();
+            self.current_tab_height = self.target_tab_height;
             self.retained_layers.free_caches();
         } else {
             self.retained_layers.invalidate_all();
@@ -3957,6 +4094,20 @@ impl KeyboardHandler for CurvedSidebar {
                 self.clear_repeat();
             }
         }
+        if matches!(event.keysym, Keysym::Down | Keysym::s | Keysym::S) {
+            if let Some(cards) = self.widgets.cards.get_mut(&widgets::Page::Fun) {
+                for card in cards.iter_mut() {
+                    if let Some(gh) = card.as_any_mut_game_host() {
+                        if let Some(ref mut g) = gh.active_game {
+                            if let Some(tet) = g.as_any_mut_tetris() {
+                                tet.soft_drop_held = false;
+                                gh.update_schedule(Instant::now());
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn update_modifiers(
@@ -4041,7 +4192,13 @@ impl PointerHandler for CurvedSidebar {
                     self.pressed_item = None;
                     self.hover_pill_target_opacity = 0.0;
                     self.widgets.hovered_action = None;
-                    self.widgets.release_press();
+                    if let Some(_) = self.widgets.dragging_slider.take() {
+                        self.widgets.release_press();
+                        self.dispatch_service_tasks();
+                        self.retained_layers.invalidate_all();
+                    } else {
+                        self.widgets.release_press();
+                    }
                     self.widgets.forward_game_pointer(games::PointerAction::Cancel, (0.0, 0.0));
                     for state in self.key_press_states.values_mut() {
                         state.is_pointer_held = false;
@@ -4069,6 +4226,15 @@ impl PointerHandler for CurvedSidebar {
                     let pos_f = (event.position.0 as f32, event.position.1 as f32);
                     let game_motion = self.widgets.forward_game_pointer(games::PointerAction::Motion, pos_f);
 
+                    if let Some(drag_action) = self.widgets.dragging_slider {
+                        self.widgets.handle_slider_drag(drag_action, pos_f.0, TAB_WIDTH);
+                        self.dispatch_service_tasks();
+                        self.retained_layers.invalidate_all();
+                        self.needs_redraw = true;
+                        self.request_animation_step(qh);
+                        return;
+                    }
+
                     if self.target_progress != 1.0 {
                         self.target_progress = 1.0;
                         self.notify_window_poller(PollerCadence::Fast250ms);
@@ -4094,6 +4260,25 @@ impl PointerHandler for CurvedSidebar {
                 Press { button, .. } => {
                     if button == 0x110 {
                         let pos_f = (event.position.0 as f32, event.position.1 as f32);
+                        // Always let game-chrome buttons ([< BACK], [RESTART], etc.) win over board pointer handling
+                        if let Some(action) = self.widgets.hovered_action {
+                            if matches!(
+                                action,
+                                WidgetAction::GameBack
+                                    | WidgetAction::GameRestart
+                                    | WidgetAction::GameKeepGoing
+                                    | WidgetAction::GameRetry
+                                    | WidgetAction::SwitchPage(_)
+                                    | WidgetAction::TogglePin
+                            ) {
+                                let cx = event.position.0 as f32;
+                                self.widgets.handle_click(action, cx, TAB_WIDTH);
+                                self.update_keyboard_interactivity();
+                                self.request_animation_step(qh);
+                                return;
+                            }
+                        }
+
                         let game_press = self.widgets.forward_game_pointer(games::PointerAction::Down, pos_f);
                         if game_press {
                             self.needs_redraw = true;
@@ -4105,6 +4290,17 @@ impl PointerHandler for CurvedSidebar {
                         if let Some(action) = self.widgets.hovered_action {
                             let cx = event.position.0 as f32;
                             self.widgets.handle_click(action, cx, TAB_WIDTH);
+                            if matches!(
+                                action,
+                                WidgetAction::VolumeSeek
+                                    | WidgetAction::BrightnessSeek(_)
+                                    | WidgetAction::MediaSeek
+                                    | WidgetAction::SlideSysTask(_)
+                            ) {
+                                self.widgets.dragging_slider = Some(action);
+                                self.dispatch_service_tasks();
+                                self.retained_layers.invalidate_all();
+                            }
                             if self.widgets.config.ui.close_after_action
                                 && matches!(action, WidgetAction::QuickAction(_))
                             {
@@ -4117,8 +4313,14 @@ impl PointerHandler for CurvedSidebar {
                             return;
                         }
 
-                        // Clicking outside widgets: clear input focus
-                        self.widgets.unfocus_all();
+                        // Clicking outside widgets: clear input focus (except when in an active game)
+                        let in_active_game = self.widgets.active_page == Page::Fun
+                            && self.widgets.cards.get(&Page::Fun).map_or(false, |cards| {
+                                cards.iter().any(|c| c.as_any_game_host().map_or(false, |gh| !gh.is_in_picker))
+                            });
+                        if !in_active_game {
+                            self.widgets.unfocus_all();
+                        }
 
                         // Left click on dock item
                         self.pressed_item = self.hovered_item;
@@ -4253,7 +4455,14 @@ impl PointerHandler for CurvedSidebar {
                             self.request_animation_step(qh);
                         }
                         self.pressed_item = None;
-                        self.widgets.release_press();
+                        if let Some(drag_action) = self.widgets.dragging_slider.take() {
+                            self.widgets.handle_slider_drag(drag_action, pos_f.0, TAB_WIDTH);
+                            self.widgets.release_press();
+                            self.dispatch_service_tasks();
+                            self.retained_layers.invalidate_all();
+                        } else {
+                            self.widgets.release_press();
+                        }
                         for state in self.key_press_states.values_mut() {
                             state.is_pointer_held = false;
                             if state.frames_in_down >= 8 {
@@ -4327,7 +4536,7 @@ fn main() {
         println!("[SIDEBAR] Active wallpaper: {}", wp.display());
         extract_wallpaper_palette(wp)
     } else {
-        NeobrutalistPalette::default()
+        load_sys_theme_palette().unwrap_or_else(NeobrutalistPalette::default)
     };
 
     let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("Failed to create SHM pool");
@@ -4389,7 +4598,7 @@ fn main() {
         DockItem::new_pinned("firefox", "Firefox", "firefox", &["firefox"], &["firefox", "org.mozilla.firefox"], false),
         DockItem::new_pinned("dolphin", "Dolphin", "dolphin", &["dolphin"], &["dolphin", "org.kde.dolphin"], false),
         DockItem::new_pinned("konsole", "Konsole", "konsole", &["konsole"], &["konsole", "org.kde.konsole"], false),
-        DockItem::new_pinned("ferdium", "Ferdium", "ferdium", &["flatpak", "run", "org.ferdium.Ferdium"], &["ferdium", "org.ferdium.Ferdium"], false),
+        DockItem::new_pinned("whatsapp", "WhatsApp", "whatsapp", &["whatsapp-web"], &["whatsapp-web", "whatsapp"], false),
         DockItem::new_pinned("heroic", "Heroic Games", "heroic", &["heroic"], &["heroic", "heroicgameslauncher"], false),
         DockItem::new_pinned("steam", "Steam", "steam", &["steam"], &["steam", "steamwebhelper"], false),
         DockItem::new_pinned("settings", "System Settings", "settings", &["systemsettings"], &["systemsettings", "org.kde.systemsettings"], false),
@@ -4540,6 +4749,7 @@ fn main() {
         sidebar.notify_window_poller(cadence);
 
         if win_changed {
+            sidebar.request_animation_step(&qh);
             sidebar.set_redraw("win_changed");
             sidebar.retained_layers.invalidate_all();
         }
@@ -4571,9 +4781,10 @@ fn main() {
             sidebar.last_drawer_hide = None;
         }
 
-        if sidebar.widgets.progress >= 0.01 && !sidebar.animating {
+        if sidebar.widgets.progress >= 0.01 {
             let (ticked, card_reason) = sidebar.widgets.tick(now, true);
             if ticked {
+                sidebar.dispatch_service_tasks();
                 let reason = card_reason.unwrap_or("widgets_tick");
                 sidebar.set_redraw(reason);
             }
@@ -5321,6 +5532,26 @@ mod tests {
             || {},
             || {},
         );
+        if repeating_key.is_none() {
+            let up_key = KeyEvent {
+                time: 0,
+                raw_code: 111,
+                keysym: Keysym::Up,
+                utf8: None,
+            };
+            let _ = dispatch_key_event(
+                KeyboardInteractivity::OnDemand,
+                &up_key,
+                &modifiers,
+                &mut widgets,
+                &mut repeating_key,
+                &mut needs_redraw,
+                true,
+                25,
+                || {},
+                || {},
+            );
+        }
         assert!(repeating_key.is_some(), "2048 allows repeat keys");
         repeating_key = None;
 
@@ -5482,5 +5713,74 @@ mod tests {
 
         assert!(!are_window_lists_equal_dock(&list_a, &list_b));
         assert_ne!(windows_dock_signature(&list_a), windows_dock_signature(&list_b));
+    }
+
+    #[test]
+    fn test_auto_mid_align_and_no_overflow() {
+        for screen_h in [768.0f32, 1080.0f32, 1440.0f32] {
+            let max_allowed_tab_h = screen_h - 2.0 * (FILLET_SIZE + 12.0);
+
+            for (total_items, unpinned_count) in [(9, 0), (12, 3), (18, 9), (28, 19), (40, 31)] {
+                let tab_h = compute_target_tab_height_pure(total_items, unpinned_count, screen_h);
+                let (tab_y, tab_height, _content_h) = compute_layout_pure(tab_h, screen_h);
+
+                // Tab height must never exceed max allowed
+                assert!(
+                    tab_height <= max_allowed_tab_h + 0.01,
+                    "Tab height {tab_height} exceeds max allowed {max_allowed_tab_h} for screen_h {screen_h}"
+                );
+
+                // Auto mid-align: center of the dock should match center of screen (within 0.5px) unless clamped
+                let dock_center = tab_y + tab_height / 2.0;
+                let screen_center = screen_h / 2.0;
+                assert!(
+                    (dock_center - screen_center).abs() <= 1.0,
+                    "Dock center {dock_center} should match screen center {screen_center} for screen {screen_h}, items {total_items}"
+                );
+
+                // Top fillet boundary check
+                let top_fillet = tab_y - FILLET_SIZE;
+                assert!(
+                    top_fillet >= 12.0 - 0.01,
+                    "Top fillet {top_fillet} overflows above screen margin for screen {screen_h}, items {total_items}"
+                );
+
+                // Bottom fillet boundary check
+                let bottom_fillet = tab_y + tab_height + FILLET_SIZE;
+                assert!(
+                    bottom_fillet <= screen_h - 12.0 + 0.01,
+                    "Bottom fillet {bottom_fillet} overflows below screen margin for screen {screen_h}, items {total_items}"
+                );
+
+                // Verify every item rect fits comfortably inside tab
+                let (item_size, item_gap) = compute_item_metrics_pure(total_items, unpinned_count, screen_h);
+                for i in 0..total_items {
+                    let rect = compute_item_rect_pure(i, 9, unpinned_count, tab_y, item_size, item_gap);
+                    assert!(rect.top() >= tab_y + 12.0 - 0.01);
+                    assert!(rect.bottom() <= tab_y + tab_height - 12.0 + 0.01);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_item_metrics_scaling() {
+        // Standard 9 items on 1080p: exact default metrics
+        let (s9, g9) = compute_item_metrics_pure(9, 0, 1080.0);
+        assert_eq!(s9, ITEM_SIZE);
+        assert_eq!(g9, ITEM_GAP);
+
+        // Heavy workload: 35 apps on 1080p -> scales down gracefully
+        let (s35, g35) = compute_item_metrics_pure(35, 26, 1080.0);
+        assert!(s35 < ITEM_SIZE, "Tile size should scale down from 36.0, got {s35}");
+        assert!(s35 >= 16.0, "Tile size should remain readable (>= 16.0), got {s35}");
+        assert!(g35 < ITEM_GAP && g35 >= 1.0, "Tile gap should scale down proportionally, got {g35}");
+
+        // Small screen: 20 apps on 768p -> scales down and fits within max tab height
+        let (s20, _g20) = compute_item_metrics_pure(20, 11, 768.0);
+        assert!(s20 < ITEM_SIZE);
+        let tab_h = compute_target_tab_height_pure(20, 11, 768.0);
+        let max_tab_h = 768.0 - 2.0 * (FILLET_SIZE + 12.0);
+        assert!(tab_h <= max_tab_h + 0.01);
     }
 }

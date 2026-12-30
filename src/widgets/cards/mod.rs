@@ -19,6 +19,8 @@ pub mod weather;
 pub mod next_event;
 pub mod notifications;
 pub mod clipboard;
+pub mod pomodoro;
+pub mod tasks;
 
 pub use clock::ClockCard;
 pub use quick_actions::QuickActionsCard;
@@ -43,4 +45,6 @@ pub use weather::WeatherCard;
 pub use next_event::NextEventCard;
 pub use notifications::NotificationCard;
 pub use clipboard::ClipboardCard;
+pub use pomodoro::PomodoroCard;
+pub use tasks::TasksCard;
 pub use crate::games::GameHostCard;

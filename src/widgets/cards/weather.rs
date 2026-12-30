@@ -11,6 +11,7 @@ pub struct WeatherCard {
     pub latitude: Option<f64>,
     pub longitude: Option<f64>,
     pub units: String,
+    pub location: Option<String>,
     pub data: Option<WeatherData>,
     pub last_refresh_instant: Option<Instant>,
     pub needs_fetch: bool,
@@ -29,11 +30,17 @@ impl WeatherCard {
             latitude,
             longitude,
             units,
+            location: None,
             data: cached,
             last_refresh_instant: None,
             needs_fetch: latitude.is_some() && longitude.is_some(),
             in_flight: false,
         }
+    }
+
+    pub fn with_location(mut self, location: Option<String>) -> Self {
+        self.location = location;
+        self
     }
 
     pub fn update_weather(&mut self, data: WeatherData) {
@@ -108,7 +115,23 @@ impl Card for WeatherCard {
         // Header
         if let Some(f) = ctx.font {
             let header_color = Color::from_rgba8(195, 205, 220, (215.0 * c_alpha) as u8);
+            let title_w = f.measure_text("WEATHER", 10.0, true);
             f.draw_text(pixmap, "WEATHER", left_x, card_y + 17.0, 10.0, header_color, true);
+
+            if let Some(ref loc) = self.location {
+                let loc_color = Color::from_rgba8(140, 160, 190, (200.0 * c_alpha) as u8);
+                // Truncate or simplify if width exceeds available header gap
+                let max_loc_w = (right_x - left_x - title_w - 75.0).max(0.0);
+                let loc_str = format!("- {}", loc);
+                let text_to_draw = if f.measure_text(&loc_str, 9.0, false) <= max_loc_w {
+                    loc_str
+                } else if let Some((first, _)) = loc.split_once(',') {
+                    format!("- {}", first.trim())
+                } else {
+                    loc_str
+                };
+                f.draw_text(pixmap, &text_to_draw, left_x + title_w + 6.0, card_y + 17.0, 9.0, loc_color, false);
+            }
         }
 
         if let Some(ref d) = self.data {

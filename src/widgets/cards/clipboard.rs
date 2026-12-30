@@ -238,21 +238,31 @@ impl Card for ClipboardCard {
             let btn_w = f.measure_text(btn_text, 9.5, self.confirming_clear);
             let btn_rect = Rect::from_xywh(right_x - btn_w - 4.0, card_y + 5.0, btn_w + 8.0, 18.0).unwrap();
 
-            let is_btn_hover = ctx.hovered_action == Some(WidgetAction::ClearClipboardHistory);
-            if is_btn_hover || self.confirming_clear {
+            let clear_act = WidgetAction::ClearClipboardHistory;
+            let clear_hover = ctx.hover_opacities.get(&clear_act).copied().unwrap_or(0.0);
+            let clear_scale = ctx.button_press_states.get(&clear_act).map(|s| s.scale).unwrap_or(1.0);
+            let bcx = btn_rect.left() + btn_rect.width() / 2.0;
+            let bcy = btn_rect.top() + btn_rect.height() / 2.0;
+            let b_transform = if (clear_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(clear_scale, 0.0, 0.0, clear_scale, bcx * (1.0 - clear_scale), bcy * (1.0 - clear_scale))
+            } else {
+                Transform::identity()
+            };
+
+            if clear_hover > 0.01 || self.confirming_clear {
                 if let Some(pill) = build_rounded_rect(btn_rect.left(), btn_rect.top(), btn_rect.width(), btn_rect.height(), 4.0) {
                     let mut fill_p = Paint::default();
                     fill_p.anti_alias = true;
                     if self.confirming_clear {
                         fill_p.set_color_rgba8(255, 80, 80, (40.0 * c_alpha) as u8);
                     } else {
-                        fill_p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
+                        fill_p.set_color_rgba8(255, 255, 255, (20.0 * clear_hover * c_alpha) as u8);
                     }
-                    pixmap.fill_path(&pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&pill, &fill_p, FillRule::Winding, b_transform, None);
                 }
             }
 
-            f.draw_text_right(pixmap, btn_text, right_x, card_y + 17.0, 9.5, btn_color, self.confirming_clear);
+            f.draw_text_right(pixmap, btn_text, right_x, card_y + 17.0, 9.5 * clear_scale, btn_color, self.confirming_clear);
         }
 
         // 2. Search Input Box
@@ -306,19 +316,29 @@ impl Card for ClipboardCard {
             let row_y = card_y + 56.0 + i as f32 * 28.0;
             let row_rect = Rect::from_xywh(left_x, row_y, card_w - 24.0, 26.0).unwrap();
 
-            let is_row_hover = ctx.hovered_action == Some(WidgetAction::CopyClipboardItem(filtered_pos));
-            let is_dismiss_hover = ctx.hovered_action == Some(WidgetAction::DismissClipboardItem(filtered_pos));
+            let copy_act = WidgetAction::CopyClipboardItem(filtered_pos);
+            let copy_hover = ctx.hover_opacities.get(&copy_act).copied().unwrap_or(0.0);
+            let copy_scale = ctx.button_press_states.get(&copy_act).map(|s| s.scale).unwrap_or(1.0);
 
-            // Row background pill
+            let rcx = row_rect.left() + row_rect.width() / 2.0;
+            let rcy = row_rect.top() + row_rect.height() / 2.0;
+            let r_transform = if (copy_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(copy_scale, 0.0, 0.0, copy_scale, rcx * (1.0 - copy_scale), rcy * (1.0 - copy_scale))
+            } else {
+                Transform::identity()
+            };
+
+            let dis_act = WidgetAction::DismissClipboardItem(filtered_pos);
+            let dis_hover = ctx.hover_opacities.get(&dis_act).copied().unwrap_or(0.0);
+            let dis_scale = ctx.button_press_states.get(&dis_act).map(|s| s.scale).unwrap_or(1.0);
+
+            // Row background pill with hover transition and press scale
             if let Some(row_pill) = build_rounded_rect(row_rect.left(), row_rect.top(), row_rect.width(), row_rect.height(), 4.0) {
                 let mut row_p = Paint::default();
                 row_p.anti_alias = true;
-                if is_row_hover && !is_dismiss_hover {
-                    row_p.set_color_rgba8(255, 255, 255, (18.0 * c_alpha) as u8);
-                } else {
-                    row_p.set_color_rgba8(255, 255, 255, (6.0 * c_alpha) as u8);
-                }
-                pixmap.fill_path(&row_pill, &row_p, FillRule::Winding, Transform::identity(), None);
+                let fill_a = 6.0 + 14.0 * copy_hover;
+                row_p.set_color_rgba8(255, 255, 255, (fill_a * c_alpha) as u8);
+                pixmap.fill_path(&row_pill, &row_p, FillRule::Winding, r_transform, None);
             }
 
             // Truncated text
@@ -330,25 +350,34 @@ impl Card for ClipboardCard {
             };
 
             let text_color = Color::from_rgba8(220, 230, 242, (225.0 * c_alpha) as u8);
-            f.draw_text(pixmap, &display_text, left_x + 6.0, row_y + 17.0, 10.0, text_color, false);
+            f.draw_text(pixmap, &display_text, left_x + 6.0, row_y + 17.0, 10.0 * copy_scale, text_color, false);
 
             // Dismiss [x] hit area (20x20)
             let dismiss_rect = Rect::from_xywh(right_x - 20.0, row_y + 3.0, 18.0, 20.0).unwrap();
-            if is_dismiss_hover {
+            let dcx = dismiss_rect.left() + dismiss_rect.width() / 2.0;
+            let dcy = dismiss_rect.top() + dismiss_rect.height() / 2.0;
+            let d_transform = if (dis_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(dis_scale, 0.0, 0.0, dis_scale, dcx * (1.0 - dis_scale), dcy * (1.0 - dis_scale))
+            } else {
+                Transform::identity()
+            };
+
+            if dis_hover > 0.01 {
                 if let Some(x_pill) = build_rounded_rect(dismiss_rect.left(), dismiss_rect.top(), dismiss_rect.width(), dismiss_rect.height(), 4.0) {
                     let mut x_p = Paint::default();
                     x_p.anti_alias = true;
-                    x_p.set_color_rgba8(255, 80, 80, (40.0 * c_alpha) as u8);
-                    pixmap.fill_path(&x_pill, &x_p, FillRule::Winding, Transform::identity(), None);
+                    x_p.set_color_rgba8(255, 80, 80, (40.0 * dis_hover * c_alpha) as u8);
+                    pixmap.fill_path(&x_pill, &x_p, FillRule::Winding, d_transform, None);
                 }
             }
 
-            let x_color = if is_dismiss_hover {
-                Color::from_rgba8(255, 95, 85, (230.0 * c_alpha) as u8)
-            } else {
-                Color::from_rgba8(130, 145, 165, (140.0 * c_alpha) as u8)
-            };
-            f.draw_text_right(pixmap, "x", right_x - 5.0, row_y + 17.0, 9.5, x_color, false);
+            let x_color = Color::from_rgba8(
+                (130.0 + 125.0 * dis_hover).min(255.0) as u8,
+                (145.0 - 50.0 * dis_hover).max(95.0) as u8,
+                (165.0 - 80.0 * dis_hover).max(85.0) as u8,
+                ((140.0 + 90.0 * dis_hover).min(255.0) * c_alpha) as u8,
+            );
+            f.draw_text_right(pixmap, "x", right_x - 5.0, row_y + 17.0, 9.5 * dis_scale, x_color, false);
         }
 
         // 4. Scroll Footer (if filtered.len() > 5)
@@ -363,12 +392,14 @@ impl Card for ClipboardCard {
 
             // Up [^] button
             let up_rect = Rect::from_xywh(right_x - 44.0, footer_y, 20.0, 18.0).unwrap();
-            let is_up_hover = ctx.hovered_action == Some(WidgetAction::ScrollClipboardUp);
-            if is_up_hover && offset > 0 {
+            let up_act = WidgetAction::ScrollClipboardUp;
+            let up_hover = ctx.hover_opacities.get(&up_act).copied().unwrap_or(0.0);
+            let up_scale = ctx.button_press_states.get(&up_act).map(|s| s.scale).unwrap_or(1.0);
+            if up_hover > 0.01 && offset > 0 {
                 if let Some(up_pill) = build_rounded_rect(up_rect.left(), up_rect.top(), up_rect.width(), up_rect.height(), 4.0) {
                     let mut up_p = Paint::default();
                     up_p.anti_alias = true;
-                    up_p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
+                    up_p.set_color_rgba8(255, 255, 255, (20.0 * up_hover * c_alpha) as u8);
                     pixmap.fill_path(&up_pill, &up_p, FillRule::Winding, Transform::identity(), None);
                 }
             }
@@ -377,16 +408,18 @@ impl Card for ClipboardCard {
             } else {
                 Color::from_rgba8(110, 120, 135, (100.0 * c_alpha) as u8)
             };
-            f.draw_text(pixmap, "[^]", right_x - 42.0, footer_y + 13.0, 9.5, up_color, false);
+            f.draw_text(pixmap, "[^]", right_x - 42.0, footer_y + 13.0, 9.5 * up_scale, up_color, false);
 
             // Down [v] button
             let down_rect = Rect::from_xywh(right_x - 20.0, footer_y, 20.0, 18.0).unwrap();
-            let is_down_hover = ctx.hovered_action == Some(WidgetAction::ScrollClipboardDown);
-            if is_down_hover && offset < max_off {
+            let dn_act = WidgetAction::ScrollClipboardDown;
+            let dn_hover = ctx.hover_opacities.get(&dn_act).copied().unwrap_or(0.0);
+            let dn_scale = ctx.button_press_states.get(&dn_act).map(|s| s.scale).unwrap_or(1.0);
+            if dn_hover > 0.01 && offset < max_off {
                 if let Some(dn_pill) = build_rounded_rect(down_rect.left(), down_rect.top(), down_rect.width(), down_rect.height(), 4.0) {
                     let mut dn_p = Paint::default();
                     dn_p.anti_alias = true;
-                    dn_p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
+                    dn_p.set_color_rgba8(255, 255, 255, (20.0 * dn_hover * c_alpha) as u8);
                     pixmap.fill_path(&dn_pill, &dn_p, FillRule::Winding, Transform::identity(), None);
                 }
             }
@@ -395,7 +428,7 @@ impl Card for ClipboardCard {
             } else {
                 Color::from_rgba8(110, 120, 135, (100.0 * c_alpha) as u8)
             };
-            f.draw_text(pixmap, "[v]", right_x - 18.0, footer_y + 13.0, 9.5, down_color, false);
+            f.draw_text(pixmap, "[v]", right_x - 18.0, footer_y + 13.0, 9.5 * dn_scale, down_color, false);
         }
     }
 

@@ -185,15 +185,22 @@ impl Card for BrightnessCard {
             }
 
             let bar_y = row_y + 18.0;
-            SliderBar::render_progress_bar(
+            let b_act = WidgetAction::BrightnessSeek(i);
+            let b_hover = ctx.hover_opacities.get(&b_act).copied().unwrap_or(0.0);
+            let b_scale = ctx.button_press_states.get(&b_act).map(|s| s.scale).unwrap_or(1.0);
+            SliderBar::render_slider(
                 pixmap,
                 left_x,
                 bar_y,
                 bar_w,
-                8.0,
+                7.0,
                 disp.animated_val,
+                6.0,
+                None,
                 ctx.palette,
                 alpha,
+                b_hover,
+                b_scale,
                 ctx.mask,
             );
         }
@@ -210,8 +217,8 @@ impl Card for BrightnessCard {
         for (i, _) in self.displays.iter().enumerate() {
             let row_y = card_y + 24.0 + (i as f32 * 34.0);
             let bar_y = row_y + 18.0;
-            // Generous touch target (+/- 4px vertical)
-            let slider_r = Rect::from_xywh(left_x, bar_y - 4.0, bar_w, 16.0).unwrap();
+            // Generous touch target (+/- 5px vertical)
+            let slider_r = Rect::from_xywh(left_x, bar_y - 5.0, bar_w, 18.0).unwrap();
             if rect_contains(&slider_r, cx, cy) {
                 return Some(WidgetAction::BrightnessSeek(i));
             }
@@ -238,7 +245,9 @@ impl Card for BrightnessCard {
         }
     }
 
-    fn release_press(&mut self) {}
+    fn release_press(&mut self) {
+        self.last_write_at = None;
+    }
 
     fn as_any_mut_brightness(&mut self) -> Option<&mut BrightnessCard> {
         Some(self)

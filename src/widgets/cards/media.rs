@@ -59,6 +59,10 @@ pub struct MediaCard {
     pub needs_fetch: bool,
     pub pending_action: Option<MediaAction>,
     pub ignore_seek_until: Option<Instant>,
+    pub last_seek_at: Option<Instant>,
+    pub position_updated_at: Option<Instant>,
+    pub is_dragging: bool,
+    pub last_live_tick: Option<Instant>,
 }
 
 impl MediaCard {
@@ -70,6 +74,34 @@ impl MediaCard {
             needs_fetch: true,
             pending_action: None,
             ignore_seek_until: None,
+            last_seek_at: None,
+            position_updated_at: None,
+            is_dragging: false,
+            last_live_tick: None,
+        }
+    }
+
+    pub fn live_position_secs(&self, now: Instant) -> f32 {
+        if self.is_dragging {
+            if self.media.length_secs > 0.0 {
+                (self.animated_media_prog * self.media.length_secs).clamp(0.0, self.media.length_secs)
+            } else {
+                self.media.position_secs
+            }
+        } else if self.media.status.eq_ignore_ascii_case("playing") {
+            if let Some(updated_at) = self.position_updated_at {
+                let elapsed = now.saturating_duration_since(updated_at).as_secs_f32();
+                let extrapolated = self.media.position_secs + elapsed;
+                if self.media.length_secs > 0.0 {
+                    extrapolated.min(self.media.length_secs)
+                } else {
+                    extrapolated
+                }
+            } else {
+                self.media.position_secs
+            }
+        } else {
+            self.media.position_secs
         }
     }
 
@@ -86,6 +118,10 @@ impl MediaCard {
         if !ignore_seek {
             self.media.status = data.status;
             self.media.position_secs = data.position_secs;
+            self.position_updated_at = Some(now);
+            if !self.is_dragging && self.media.length_secs > 0.0 {
+                self.animated_media_prog = (self.media.position_secs / self.media.length_secs).clamp(0.0, 1.0);
+            }
         }
     }
 }
@@ -109,24 +145,48 @@ impl Card for MediaCard {
         if !visible {
             return false;
         }
+        let mut needs_redraw = false;
+
         if !self.in_flight && now.duration_since(self.media.last_check).as_millis() >= 750 {
             self.needs_fetch = true;
             self.media.last_check = now;
-            true
-        } else {
-            false
+            needs_redraw = true;
         }
+
+        if self.media.status.eq_ignore_ascii_case("playing") {
+            let should_tick = match self.last_live_tick {
+                None => true,
+                Some(last) => now.saturating_duration_since(last) >= Duration::from_millis(200),
+            };
+            if should_tick {
+                self.last_live_tick = Some(now);
+                if !self.is_dragging && self.media.length_secs > 0.0 {
+                    let live_pos = self.live_position_secs(now);
+                    self.animated_media_prog = (live_pos / self.media.length_secs).clamp(0.0, 1.0);
+                }
+                needs_redraw = true;
+            }
+        }
+
+        needs_redraw
     }
 
     fn step_animation(&mut self) -> bool {
+        let is_playing = self.media.status.eq_ignore_ascii_case("playing");
+        let now = Instant::now();
         let target_media = if self.media.length_secs > 0.0 {
-            (self.media.position_secs / self.media.length_secs).clamp(0.0, 1.0)
+            let pos = if is_playing && !self.is_dragging {
+                self.live_position_secs(now)
+            } else {
+                self.media.position_secs
+            };
+            (pos / self.media.length_secs).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let media_diff = target_media - self.animated_media_prog;
-        if media_diff.abs() > 0.004 {
-            self.animated_media_prog += media_diff * 0.16;
+        if media_diff.abs() > 0.002 {
+            self.animated_media_prog += media_diff * 0.25;
             true
         } else {
             self.animated_media_prog = target_media;
@@ -218,14 +278,42 @@ impl Card for MediaCard {
 
         // Track Progress Scrub Bar
         let track_bar_y = media_y + 57.0;
-        SliderBar::render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, self.animated_media_prog, ctx.palette, c2_alpha, ctx.mask);
+        let now = Instant::now();
+        let live_secs = self.live_position_secs(now);
+        let display_prog = if is_playing && !self.is_dragging && self.media.length_secs > 0.0 {
+            (live_secs / self.media.length_secs).clamp(0.0, 1.0)
+        } else {
+            self.animated_media_prog
+        };
+
+        if is_idle {
+            SliderBar::render_progress_bar(pixmap, left_x, track_bar_y, bar_w, 4.0, display_prog, ctx.palette, c2_alpha, ctx.mask);
+        } else {
+            let seek_hover = ctx.hover_opacities.get(&WidgetAction::MediaSeek).copied().unwrap_or(0.0);
+            let seek_scale = ctx.button_press_states.get(&WidgetAction::MediaSeek).map(|s| s.scale).unwrap_or(1.0);
+            SliderBar::render_slider(
+                pixmap,
+                left_x,
+                track_bar_y,
+                bar_w,
+                4.5,
+                display_prog,
+                5.5,
+                None,
+                ctx.palette,
+                c2_alpha,
+                seek_hover,
+                seek_scale,
+                ctx.mask,
+            );
+        }
 
         if let Some(f) = ctx.font {
             let time_sub_color = Color::from_rgba8(200, 212, 228, (215.0 * c2_alpha) as u8);
             let elapsed_str = if is_idle && self.media.position_secs <= 0.0 {
                 "00:00".to_string()
             } else {
-                format_duration(self.media.position_secs)
+                format_duration(live_secs)
             };
             f.draw_text(pixmap, &elapsed_str, left_x, media_y + 72.0, 9.5, time_sub_color, false);
 
@@ -282,7 +370,7 @@ impl Card for MediaCard {
         let left_x = card_x + 12.0;
         let bar_w = card_w - 24.0;
 
-        let media_bar_r = Rect::from_xywh(left_x, media_y + 53.0, bar_w, 14.0).unwrap();
+        let media_bar_r = Rect::from_xywh(left_x, media_y + 51.0, bar_w, 16.0).unwrap();
         let cx_btn = card_x + card_w / 2.0;
         let btn_cy = media_y + 96.0;
         let prev_r = Rect::from_xywh(cx_btn - 56.0, btn_cy - 13.0, 34.0, 26.0).unwrap();
@@ -308,13 +396,16 @@ impl Card for MediaCard {
                 self.pending_action = Some(MediaAction::Previous);
             }
             WidgetAction::MediaPlayPause => {
-                // Optimistic toggle
-                if self.media.status == "Playing" {
+                let now = Instant::now();
+                if self.media.status.eq_ignore_ascii_case("playing") {
+                    self.media.position_secs = self.live_position_secs(now);
                     self.media.status = "Paused".to_string();
+                    self.position_updated_at = None;
                 } else {
                     self.media.status = "Playing".to_string();
+                    self.position_updated_at = Some(now);
                 }
-                self.ignore_seek_until = Some(Instant::now() + Duration::from_millis(400));
+                self.ignore_seek_until = Some(now + Duration::from_millis(400));
                 self.pending_action = Some(MediaAction::PlayPause);
             }
             WidgetAction::MediaNext => {
@@ -327,17 +418,78 @@ impl Card for MediaCard {
                 if self.media.length_secs > 0.0 {
                     let target_sec = (pct * self.media.length_secs).max(0.0);
                     self.media.position_secs = target_sec;
+                    self.animated_media_prog = pct;
                     self.ignore_seek_until = Some(Instant::now() + Duration::from_millis(400));
-                    self.pending_action = Some(MediaAction::Seek(target_sec));
+                    self.position_updated_at = Some(Instant::now());
+                    self.is_dragging = true;
+
+                    let now = Instant::now();
+                    let should_send = match self.last_seek_at {
+                        None => true,
+                        Some(last) => now.duration_since(last) >= Duration::from_millis(50),
+                    };
+                    if should_send {
+                        self.last_seek_at = Some(now);
+                        self.pending_action = Some(MediaAction::Seek(target_sec));
+                    }
                 }
             }
             _ => {}
         }
     }
 
-    fn release_press(&mut self) {}
+    fn release_press(&mut self) {
+        if self.is_dragging {
+            self.is_dragging = false;
+            self.position_updated_at = Some(Instant::now());
+            if self.media.length_secs > 0.0 {
+                self.pending_action = Some(MediaAction::Seek(self.media.position_secs));
+                self.last_seek_at = None;
+            }
+        }
+    }
 
     fn as_any_mut_media(&mut self) -> Option<&mut MediaCard> {
         Some(self)
+    }
+
+    fn as_any_media(&self) -> Option<&MediaCard> {
+        Some(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_media_card_live_progression_and_ticks() {
+        let mut card = MediaCard::new();
+        card.media.length_secs = 200.0;
+        card.media.position_secs = 20.0;
+        card.media.status = "Playing".to_string();
+
+        let t0 = Instant::now();
+        card.position_updated_at = Some(t0);
+
+        // Advance 2.5 seconds
+        let t1 = t0 + Duration::from_millis(2500);
+        let pos = card.live_position_secs(t1);
+        assert!((pos - 22.5).abs() < 0.05);
+
+        // Clamping to length_secs
+        let t_past = t0 + Duration::from_secs(300);
+        assert_eq!(card.live_position_secs(t_past), 200.0);
+
+        // When paused, position does not extrapolate
+        card.media.status = "Paused".to_string();
+        assert_eq!(card.live_position_secs(t1), 20.0);
+
+        // Tick returns true for live playback redraw cadence
+        card.media.status = "Playing".to_string();
+        card.media.last_check = t0;
+        card.last_live_tick = Some(t0);
+        assert!(!card.tick(t0 + Duration::from_millis(100), true));
+        assert!(card.tick(t0 + Duration::from_millis(250), true));
     }
 }

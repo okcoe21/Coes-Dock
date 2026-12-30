@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tiny_skia::{Color, PixmapMut, Rect};
 
 use crate::services::AudioSinkData;
@@ -10,6 +10,11 @@ pub struct OutputSwitcherCard {
     pub in_flight: bool,
     pub needs_fetch: bool,
     pub pending_sink: Option<u32>,
+    pub last_check: Instant,
+    pub pill_rel_y: f32,
+    pub pill_target_rel_y: f32,
+    pub pill_h: f32,
+    pub pill_initialized: bool,
 }
 
 impl OutputSwitcherCard {
@@ -19,12 +24,26 @@ impl OutputSwitcherCard {
             in_flight: false,
             needs_fetch: true,
             pending_sink: None,
+            last_check: Instant::now() - Duration::from_secs(10),
+            pill_rel_y: 0.0,
+            pill_target_rel_y: 0.0,
+            pill_h: 24.0,
+            pill_initialized: false,
         }
     }
 
     pub fn update_sinks(&mut self, sinks: Vec<AudioSinkData>) {
         self.in_flight = false;
-        self.sinks = sinks.into_iter().take(4).collect();
+        self.sinks = sinks.into_iter().take(6).collect();
+        if let Some(idx) = self.sinks.iter().position(|s| s.is_default) {
+            let target = idx as f32 * 28.0;
+            self.pill_target_rel_y = target;
+            if !self.pill_initialized {
+                self.pill_rel_y = target;
+                self.pill_h = 24.0;
+                self.pill_initialized = true;
+            }
+        }
     }
 }
 
@@ -51,12 +70,44 @@ impl Card for OutputSwitcherCard {
         !self.sinks.is_empty()
     }
 
-    fn tick(&mut self, _now: Instant, _visible: bool) -> bool {
-        false
+    fn tick(&mut self, now: Instant, visible: bool) -> bool {
+        if !visible {
+            return false;
+        }
+        if !self.in_flight && now.duration_since(self.last_check).as_millis() >= 1500 {
+            self.needs_fetch = true;
+            self.last_check = now;
+            true
+        } else {
+            false
+        }
     }
 
     fn step_animation(&mut self) -> bool {
-        false
+        if !self.pill_initialized {
+            return false;
+        }
+        let mut anim = false;
+        let dy = self.pill_target_rel_y - self.pill_rel_y;
+        if dy.abs() > 0.2 {
+            self.pill_rel_y += dy * 0.22;
+            anim = true;
+        } else {
+            self.pill_rel_y = self.pill_target_rel_y;
+        }
+
+        let target_h = 24.0 + (dy.abs() * 0.18).min(10.0);
+        let dh = target_h - self.pill_h;
+        if dh.abs() > 0.2 {
+            self.pill_h += dh * 0.22;
+            anim = true;
+        } else {
+            self.pill_h = target_h;
+            if (self.pill_h - 24.0).abs() > 0.2 {
+                anim = true;
+            }
+        }
+        anim
     }
 
     fn render(&self, pixmap: &mut PixmapMut, rect: &Rect, ctx: &RenderCtx) {
@@ -94,6 +145,28 @@ impl Card for OutputSwitcherCard {
         let row_h = 24.0;
         let row_gap = 4.0;
 
+        // Draw gliding & liquid-stretching active sink pill behind rows
+        if self.pill_initialized && self.sinks.iter().any(|s| s.is_default) {
+            let pill_cy = card_y + 24.0 + self.pill_rel_y + row_h / 2.0;
+            let pill_y = pill_cy - self.pill_h / 2.0;
+            if let Some(path) = build_rounded_rect(left_x, pill_y, bar_w, self.pill_h, 5.0) {
+                let mut fill_paint = tiny_skia::Paint::default();
+                fill_paint.anti_alias = true;
+                let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                fill_paint.set_color_rgba8(ar, ag, ab, (42.0 * alpha) as u8);
+                pixmap.fill_path(&path, &fill_paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), ctx.mask);
+
+                let mut stroke = tiny_skia::Stroke::default();
+                stroke.width = 1.1;
+                let mut border_paint = tiny_skia::Paint::default();
+                border_paint.anti_alias = true;
+                border_paint.set_color_rgba8(ar, ag, ab, (210.0 * alpha) as u8);
+                pixmap.stroke_path(&path, &border_paint, &stroke, tiny_skia::Transform::identity(), ctx.mask);
+            }
+        }
+
         for (i, sink) in self.sinks.iter().enumerate() {
             let ry = card_y + 24.0 + (i as f32 * (row_h + row_gap));
             let row_r = Rect::from_xywh(left_x, ry, bar_w, row_h).unwrap();
@@ -101,26 +174,7 @@ impl Card for OutputSwitcherCard {
             let action = WidgetAction::SetAudioSink(sink.id);
             let scale = ctx.button_press_states.get(&action).map(|s| s.scale).unwrap_or(1.0);
 
-            if sink.is_default {
-                // Highlight active sink
-                let radius = 5.0;
-                if let Some(path) = build_rounded_rect(row_r.left(), row_r.top(), row_r.width(), row_r.height(), radius) {
-                    let mut fill_paint = tiny_skia::Paint::default();
-                    fill_paint.anti_alias = true;
-                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
-                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
-                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                    fill_paint.set_color_rgba8(ar, ag, ab, (40.0 * alpha) as u8);
-                    pixmap.fill_path(&path, &fill_paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), ctx.mask);
-
-                    let mut stroke = tiny_skia::Stroke::default();
-                    stroke.width = 1.0;
-                    let mut border_paint = tiny_skia::Paint::default();
-                    border_paint.anti_alias = true;
-                    border_paint.set_color_rgba8(ar, ag, ab, (200.0 * alpha) as u8);
-                    pixmap.stroke_path(&path, &border_paint, &stroke, tiny_skia::Transform::identity(), ctx.mask);
-                }
-            } else {
+            if !sink.is_default {
                 render_button_frame(
                     pixmap,
                     &row_r,
@@ -135,8 +189,10 @@ impl Card for OutputSwitcherCard {
             }
 
             if let Some(f) = ctx.font {
-                let name = if sink.name.len() > 24 {
-                    format!("{}...", &sink.name[..22])
+                let max_chars = 22;
+                let name = if sink.name.chars().count() > max_chars {
+                    let t: String = sink.name.chars().take(max_chars - 3).collect();
+                    format!("{t}...")
                 } else {
                     sink.name.clone()
                 };
@@ -183,8 +239,12 @@ impl Card for OutputSwitcherCard {
 
     fn on_event(&mut self, action: WidgetAction, _cursor_x: f32, _rect: &Rect) {
         if let WidgetAction::SetAudioSink(id) = action {
-            for sink in &mut self.sinks {
+            for (i, sink) in self.sinks.iter_mut().enumerate() {
                 sink.is_default = sink.id == id;
+                if sink.is_default {
+                    self.pill_target_rel_y = i as f32 * 28.0;
+                    self.pill_initialized = true;
+                }
             }
             self.pending_sink = Some(id);
         }

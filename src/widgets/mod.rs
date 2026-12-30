@@ -23,8 +23,9 @@ pub use layout::Layout;
 pub use draw::{build_rounded_rect, rect_contains, FontEngine, CARD_RADIUS};
 pub use cards::{
     BatteryCard, BrightnessCard, ClipboardCard, ClockCard, CpuCard, DiskCard, GameHostCard, GpuCard, MediaCard, MemoryCard,
-    NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PowerProfileCard,
-    QuickActionsCard, TemperatureCard, TogglesCard, VolumeCard, WeatherCard,
+    NetworkStatsCard, NextEventCard, NotificationCard, OutputSwitcherCard, PomodoroCard,
+    PowerProfileCard, QuickActionsCard, TasksCard, TemperatureCard, TogglesCard, VolumeCard,
+    WeatherCard,
 };
 #[allow(unused_imports)]
 pub use text_input::TextInput;
@@ -55,6 +56,9 @@ pub struct WidgetsDrawer {
     pub current_drawer_height: f32,
     pub target_drawer_height: f32,
     pub page_fade: f32,
+    pub nav_pill_rel_x: f32,
+    pub nav_pill_target_rel_x: f32,
+    pub nav_pill_w: f32,
 
     pub cards: HashMap<Page, Vec<Box<dyn Card>>>,
     pub cached_rects: Vec<Rect>,
@@ -66,6 +70,7 @@ pub struct WidgetsDrawer {
     pub cached_mask: Option<tiny_skia::Mask>,
     pub cached_mask_vp: Option<Rect>,
     pub cached_mask_dim: (u32, u32),
+    pub dragging_slider: Option<WidgetAction>,
 }
 
 impl WidgetsDrawer {
@@ -108,11 +113,16 @@ impl WidgetsDrawer {
         cards.insert(
             Page::Tools,
             vec![
-                Box::new(WeatherCard::new(
-                    config.weather.latitude,
-                    config.weather.longitude,
-                    config.weather.units.clone(),
-                )),
+                Box::new(PomodoroCard::new()),
+                Box::new(TasksCard::new()),
+                Box::new(
+                    WeatherCard::new(
+                        config.weather.latitude,
+                        config.weather.longitude,
+                        config.weather.units.clone(),
+                    )
+                    .with_location(config.weather.location.clone()),
+                ),
                 Box::new(NextEventCard::new(
                     config.calendar.ics_path.clone(),
                     config.calendar.source.clone(),
@@ -162,6 +172,19 @@ impl WidgetsDrawer {
             current_drawer_height: initial_height,
             target_drawer_height: initial_height,
             page_fade: 1.0,
+            nav_pill_rel_x: match active_page {
+                Page::Controls => 0.0,
+                Page::Stats => 52.0,
+                Page::Tools => 104.0,
+                Page::Fun => 156.0,
+            },
+            nav_pill_target_rel_x: match active_page {
+                Page::Controls => 0.0,
+                Page::Stats => 52.0,
+                Page::Tools => 104.0,
+                Page::Fun => 156.0,
+            },
+            nav_pill_w: 46.0,
             cards,
             cached_rects: Vec::new(),
             config,
@@ -172,10 +195,12 @@ impl WidgetsDrawer {
             cached_mask: None,
             cached_mask_vp: None,
             cached_mask_dim: (0, 0),
+            dragging_slider: None,
         }
     }
 
     pub fn release_press(&mut self) {
+        self.dragging_slider = None;
         for state in self.button_press_states.values_mut() {
             state.is_pointer_held = false;
             if state.frames_in_down >= 4 {
@@ -228,6 +253,12 @@ impl WidgetsDrawer {
         self.scrollbar_fade_at = None;
         self.hovered_action = None;
         self.target_drawer_height = self.compute_page_height(new_page);
+        self.nav_pill_target_rel_x = match new_page {
+            Page::Controls => 0.0,
+            Page::Stats => 52.0,
+            Page::Tools => 104.0,
+            Page::Fun => 156.0,
+        };
 
         // Reset entrance progress for cards on the new page
         if let Some(cards) = self.cards.get(&new_page) {
@@ -533,6 +564,19 @@ impl WidgetsDrawer {
         self.target_drawer_height = self.compute_page_height(self.active_page);
     }
 
+    pub fn is_media_playing(&self) -> bool {
+        if self.active_page == Page::Controls {
+            if let Some(cards) = self.cards.get(&Page::Controls) {
+                for card in cards {
+                    if let Some(media) = card.as_any_media() {
+                        return media.media.status.eq_ignore_ascii_case("playing");
+                    }
+                }
+            }
+        }
+        false
+    }
+
     pub fn game_schedule(&self) -> crate::games::Schedule {
         if self.active_page == Page::Fun {
             if let Some(cards) = self.cards.get(&Page::Fun) {
@@ -782,7 +826,7 @@ impl WidgetsDrawer {
         // 2. Drawer dynamic height easing
         let h_diff = self.target_drawer_height - self.current_drawer_height;
         if h_diff.abs() > 0.5 {
-            self.current_drawer_height += h_diff * 0.28;
+            self.current_drawer_height += h_diff * 0.22;
             still_animating = true;
         } else {
             self.current_drawer_height = self.target_drawer_height;
@@ -812,10 +856,30 @@ impl WidgetsDrawer {
 
         // 5. Page crossfade transition
         if (self.page_fade - 1.0).abs() > 0.02 {
-            self.page_fade += (1.0 - self.page_fade) * 0.35;
+            self.page_fade += (1.0 - self.page_fade) * 0.25;
             still_animating = true;
         } else {
             self.page_fade = 1.0;
+        }
+
+        // 5b. Bottom navigation crawling & liquid-stretching active tab pill
+        let nav_diff = self.nav_pill_target_rel_x - self.nav_pill_rel_x;
+        if nav_diff.abs() > 0.2 {
+            self.nav_pill_rel_x += nav_diff * 0.22;
+            still_animating = true;
+        } else {
+            self.nav_pill_rel_x = self.nav_pill_target_rel_x;
+        }
+        let target_nav_w = 46.0 + (nav_diff.abs() * 0.20).min(16.0);
+        let nw_diff = target_nav_w - self.nav_pill_w;
+        if nw_diff.abs() > 0.3 {
+            self.nav_pill_w += nw_diff * 0.22;
+            still_animating = true;
+        } else {
+            self.nav_pill_w = target_nav_w;
+            if (self.nav_pill_w - 46.0).abs() > 0.3 {
+                still_animating = true;
+            }
         }
 
         // 6. Staggered card cascading entrance springs for active page
@@ -892,35 +956,26 @@ impl WidgetsDrawer {
             self.button_press_states.remove(&action);
         }
 
-        // 8. Smooth button hover fade transitions
-        let all_actions = [
-            WidgetAction::QuickScreenshot,
-            WidgetAction::QuickSearch,
-            WidgetAction::QuickTerminal,
-            WidgetAction::QuickLock,
-            WidgetAction::MediaPrev,
-            WidgetAction::MediaPlayPause,
-            WidgetAction::MediaNext,
-            WidgetAction::VolumeDec,
-            WidgetAction::VolumeMute,
-            WidgetAction::MicMute,
-            WidgetAction::VolumeInc,
-            WidgetAction::SwitchPage(Page::Controls),
-            WidgetAction::SwitchPage(Page::Stats),
-            WidgetAction::SwitchPage(Page::Tools),
-            WidgetAction::SwitchPage(Page::Fun),
-            WidgetAction::TogglePin,
-        ];
-        for act in all_actions {
+        // 8. Smooth button hover fade transitions across all active/hovered actions
+        if let Some(act) = self.hovered_action {
+            self.hover_opacities.entry(act).or_insert(0.0);
+        }
+        let mut to_remove_hover = Vec::new();
+        for (&act, cur) in self.hover_opacities.iter_mut() {
             let target_hover = if self.hovered_action == Some(act) { 1.0 } else { 0.0 };
-            let cur = self.hover_opacities.entry(act).or_insert(0.0);
             let h_diff = target_hover - *cur;
             if h_diff.abs() > 0.02 {
-                *cur += h_diff * 0.30;
+                *cur += h_diff * 0.32;
                 still_animating = true;
             } else {
                 *cur = target_hover;
+                if target_hover == 0.0 {
+                    to_remove_hover.push(act);
+                }
             }
+        }
+        for act in to_remove_hover {
+            self.hover_opacities.remove(&act);
         }
 
         // 9. Card-internal animation steps (active page only)
@@ -1000,6 +1055,16 @@ impl WidgetsDrawer {
     }
 
     pub fn handle_click(&mut self, action: WidgetAction, cursor_x: f32, tab_x: f32) {
+        if matches!(
+            action,
+            WidgetAction::VolumeSeek
+                | WidgetAction::BrightnessSeek(_)
+                | WidgetAction::MediaSeek
+                | WidgetAction::SlideSysTask(_)
+        ) {
+            self.dragging_slider = Some(action);
+        }
+
         self.button_press_states.insert(
             action,
             ButtonPressState {
@@ -1107,6 +1172,22 @@ impl WidgetsDrawer {
                 self.unfocus_all();
                 self.target_drawer_height = self.compute_page_height(self.active_page);
             }
+            WidgetAction::GameRestart | WidgetAction::GameRetry | WidgetAction::GameKeepGoing => {
+                if let Some(cards) = self.cards.get_mut(&self.active_page) {
+                    if self.cached_rects.len() != cards.len() {
+                        let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                        let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                        self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+                    }
+
+                    for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                        if rect.height() <= 0.0 || !card.is_visible() {
+                            continue;
+                        }
+                        card.on_event(action, cursor_x, rect);
+                    }
+                }
+            }
             _ => {
                 self.unfocus_all();
                 if let Some(cards) = self.cards.get_mut(&self.active_page) {
@@ -1123,6 +1204,23 @@ impl WidgetsDrawer {
                         card.on_event(action, cursor_x, rect);
                     }
                 }
+            }
+        }
+    }
+
+    pub fn handle_slider_drag(&mut self, action: WidgetAction, cursor_x: f32, tab_x: f32) {
+        if let Some(cards) = self.cards.get_mut(&self.active_page) {
+            if self.cached_rects.len() != cards.len() {
+                let fallback_bounds = Rect::from_xywh(tab_x + 8.0, 10.0, DRAWER_WIDTH, self.current_drawer_height).unwrap();
+                let vp_rect = Layout::compute_viewport_rect(&fallback_bounds);
+                self.cached_rects = Layout::compute_card_rects(&vp_rect, cards, self.scroll_offset);
+            }
+
+            for (card, rect) in cards.iter_mut().zip(&self.cached_rects) {
+                if rect.height() <= 0.0 || !card.is_visible() {
+                    continue;
+                }
+                card.on_event(action, cursor_x, rect);
             }
         }
     }
@@ -1243,6 +1341,10 @@ impl WidgetsDrawer {
     }
 
     pub fn is_settled(&self) -> bool {
+        if self.dragging_slider.is_some() {
+            return false;
+        }
+
         let reveal_settled = (self.progress - self.target_progress).abs() < 0.005
             && self.velocity.abs() < 0.005;
         if !reveal_settled {
@@ -1257,6 +1359,8 @@ impl WidgetsDrawer {
         let height_settled = (self.current_drawer_height - self.target_drawer_height).abs() < 0.5;
         let scroll_settled = (self.scroll_offset - self.target_scroll_offset).abs() < 0.2;
         let page_crossfade_settled = (self.page_fade - 1.0).abs() < 0.02;
+        let nav_pill_settled = (self.nav_pill_rel_x - self.nav_pill_target_rel_x).abs() < 0.2
+            && (self.nav_pill_w - 46.0).abs() < 0.3;
         let scrollbar_settled = self.scrollbar_fade_at.is_none()
             && (self.scrollbar_opacity <= 0.01 || (self.scrollbar_opacity - 1.0).abs() < 0.01);
         let buttons_settled = self.button_press_states.is_empty();
@@ -1282,6 +1386,7 @@ impl WidgetsDrawer {
         height_settled
             && scroll_settled
             && page_crossfade_settled
+            && nav_pill_settled
             && scrollbar_settled
             && buttons_settled
             && hover_settled
@@ -1359,42 +1464,48 @@ impl WidgetsDrawer {
         let ag = (palette.accent_primary.green() * 255.0) as u8;
         let ab = (palette.accent_primary.blue() * 255.0) as u8;
 
+        // Crawling & liquid-stretching active tab indicator pill across page navigation tabs
+        let active_pill_w = self.nav_pill_w;
+        let active_pill_x = ts_x + self.nav_pill_rel_x + tab_w / 2.0 - active_pill_w / 2.0;
+        let active_pill_h = ts_h - 6.0;
+        let active_pill_y = ts_y + 3.0;
+        if let Some(active_pill) = build_rounded_rect(active_pill_x, active_pill_y, active_pill_w, active_pill_h, 6.0) {
+            let mut fill_p = Paint::default();
+            fill_p.anti_alias = true;
+            fill_p.set_color_rgba8(ar, ag, ab, (40.0 * alpha) as u8);
+            pixmap.fill_path(&active_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+
+            let mut stroke_p = Paint::default();
+            stroke_p.anti_alias = true;
+            stroke_p.set_color_rgba8(ar, ag, ab, (200.0 * alpha) as u8);
+            let mut s = Stroke::default();
+            s.width = 1.2;
+            pixmap.stroke_path(&active_pill, &stroke_p, &s, Transform::identity(), None);
+        }
+
         for (i, (page, act)) in tabs.iter().enumerate() {
             let tab_r = Rect::from_xywh(ts_x + i as f32 * tab_w, ts_y, tab_w, ts_h).unwrap();
             let is_active = self.active_page == *page;
-            let is_hover = self.hovered_action == Some(*act);
+            let hover_amt = self.hover_opacities.get(act).copied().unwrap_or(0.0);
+            let scale = self.button_press_states.get(act).map(|s| s.scale).unwrap_or(1.0);
 
-            if is_active {
-                if let Some(active_pill) = build_rounded_rect(tab_r.left() + 3.0, tab_r.top() + 3.0, tab_r.width() - 6.0, tab_r.height() - 6.0, 6.0) {
-                    let mut fill_p = Paint::default();
-                    fill_p.anti_alias = true;
-                    fill_p.set_color_rgba8(ar, ag, ab, (40.0 * alpha) as u8);
-                    pixmap.fill_path(&active_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
-
-                    let mut stroke_p = Paint::default();
-                    stroke_p.anti_alias = true;
-                    stroke_p.set_color_rgba8(ar, ag, ab, (200.0 * alpha) as u8);
-                    let mut s = Stroke::default();
-                    s.width = 1.2;
-                    pixmap.stroke_path(&active_pill, &stroke_p, &s, Transform::identity(), None);
-                }
-            } else if is_hover {
+            if !is_active && hover_amt > 0.01 {
                 if let Some(hover_pill) = build_rounded_rect(tab_r.left() + 3.0, tab_r.top() + 3.0, tab_r.width() - 6.0, tab_r.height() - 6.0, 6.0) {
                     let mut fill_p = Paint::default();
                     fill_p.anti_alias = true;
-                    fill_p.set_color_rgba8(255, 255, 255, (20.0 * alpha) as u8);
+                    fill_p.set_color_rgba8(255, 255, 255, (20.0 * hover_amt * alpha) as u8);
                     pixmap.fill_path(&hover_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
                 }
             }
 
-            let cx = tab_r.left() + tab_r.width() / 2.0;
+            let cx = tab_r.left() + tab_w / 2.0;
             let cy = tab_r.top() + tab_r.height() / 2.0;
 
             match page {
-                Page::Controls => draw::draw_controls_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
-                Page::Stats => draw::draw_stats_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
+                Page::Controls => draw::draw_controls_tab_icon(pixmap, cx, cy, is_active, scale, alpha, palette),
+                Page::Stats => draw::draw_stats_tab_icon(pixmap, cx, cy, is_active, scale, alpha, palette),
                 Page::Tools => {
-                    draw::draw_tools_tab_icon(pixmap, cx, cy, is_active, alpha, palette);
+                    draw::draw_tools_tab_icon(pixmap, cx, cy, is_active, scale, alpha, palette);
                     if self.unread_notifications > 0 {
                         let count_str = if self.unread_notifications > 9 {
                             "9+".to_string()
@@ -1424,41 +1535,56 @@ impl WidgetsDrawer {
                         }
                     }
                 }
-                Page::Fun => draw::draw_fun_tab_icon(pixmap, cx, cy, is_active, alpha, palette),
+                Page::Fun => draw::draw_fun_tab_icon(pixmap, cx, cy, is_active, scale, alpha, palette),
             }
         }
 
         // Pin Button (right end of tab strip)
         let pin_r = Rect::from_xywh(ts_x + tab_w * 4.0 + 6.0, ts_y, 36.0, ts_h).unwrap();
         let pin_act = WidgetAction::TogglePin;
-        let is_pin_hover = self.hovered_action == Some(pin_act);
+        let pin_hover = self.hover_opacities.get(&pin_act).copied().unwrap_or(0.0);
+        let pin_scale = self.button_press_states.get(&pin_act).map(|s| s.scale).unwrap_or(1.0);
+
+        let pin_cx = pin_r.left() + pin_r.width() / 2.0;
+        let pin_cy = pin_r.top() + pin_r.height() / 2.0;
+        let pin_transform = if (pin_scale - 1.0).abs() > 0.002 {
+            Transform::from_row(
+                pin_scale,
+                0.0,
+                0.0,
+                pin_scale,
+                pin_cx * (1.0 - pin_scale),
+                pin_cy * (1.0 - pin_scale),
+            )
+        } else {
+            Transform::identity()
+        };
 
         if self.is_pinned {
             if let Some(pin_pill) = build_rounded_rect(pin_r.left() + 2.0, pin_r.top() + 3.0, pin_r.width() - 4.0, pin_r.height() - 6.0, 6.0) {
                 let mut fill_p = Paint::default();
                 fill_p.anti_alias = true;
-                fill_p.set_color_rgba8(ar, ag, ab, (50.0 * alpha) as u8);
-                pixmap.fill_path(&pin_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+                let fill_a = 50.0 + 20.0 * pin_hover;
+                fill_p.set_color_rgba8(ar, ag, ab, (fill_a * alpha) as u8);
+                pixmap.fill_path(&pin_pill, &fill_p, FillRule::Winding, pin_transform, None);
 
                 let mut stroke_p = Paint::default();
                 stroke_p.anti_alias = true;
-                stroke_p.set_color_rgba8(ar, ag, ab, (220.0 * alpha) as u8);
+                let stroke_a = (220.0 + 35.0 * pin_hover).min(255.0);
+                stroke_p.set_color_rgba8(ar, ag, ab, (stroke_a * alpha) as u8);
                 let mut s = Stroke::default();
-                s.width = 1.3;
-                pixmap.stroke_path(&pin_pill, &stroke_p, &s, Transform::identity(), None);
+                s.width = 1.3 + 0.3 * pin_hover;
+                pixmap.stroke_path(&pin_pill, &stroke_p, &s, pin_transform, None);
             }
-        } else if is_pin_hover {
+        } else if pin_hover > 0.01 {
             if let Some(hover_pill) = build_rounded_rect(pin_r.left() + 2.0, pin_r.top() + 3.0, pin_r.width() - 4.0, pin_r.height() - 6.0, 6.0) {
                 let mut fill_p = Paint::default();
                 fill_p.anti_alias = true;
-                fill_p.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
-                pixmap.fill_path(&hover_pill, &fill_p, FillRule::Winding, Transform::identity(), None);
+                fill_p.set_color_rgba8(255, 255, 255, (22.0 * pin_hover * alpha) as u8);
+                pixmap.fill_path(&hover_pill, &fill_p, FillRule::Winding, pin_transform, None);
             }
         }
 
-        let pin_cx = pin_r.left() + pin_r.width() / 2.0;
-        let pin_cy = pin_r.top() + pin_r.height() / 2.0;
-        let pin_scale = self.button_press_states.get(&pin_act).map(|s| s.scale).unwrap_or(1.0);
         draw::draw_pin_icon(pixmap, pin_cx, pin_cy, self.is_pinned, pin_scale, alpha, palette);
     }
 
@@ -1677,9 +1803,9 @@ pub mod tests {
         assert!(h_stats >= layout::MIN_DRAWER_HEIGHT);
         assert_eq!(h_stats, 470.0);
 
-        // Tools and Fun do not shrink below MIN_DRAWER_HEIGHT
-        assert_eq!(drawer.compute_page_height(Page::Tools), layout::MIN_DRAWER_HEIGHT);
-        assert_eq!(drawer.compute_page_height(Page::Fun), layout::MIN_DRAWER_HEIGHT);
+        // Tools and Fun grow as needed and never shrink below MIN_DRAWER_HEIGHT
+        assert!(drawer.compute_page_height(Page::Tools) >= layout::MIN_DRAWER_HEIGHT);
+        assert_eq!(drawer.compute_page_height(Page::Fun), 508.0);
     }
 
     #[test]
@@ -2149,7 +2275,7 @@ pub mod tests {
         let card_rect = Rect::from_xywh(0.0, 0.0, 270.0, 78.0).unwrap();
         // Trigger a seek to 0.75
         vol_card.on_event(WidgetAction::VolumeSeek, 12.0 + (270.0 - 24.0) * 0.75, &card_rect);
-        assert!((vol_card.volume.volume - 0.75).abs() < 0.01);
+        assert!((vol_card.volume.volume - 1.125).abs() < 0.01);
         assert!(vol_card.ignore_volume_until.is_some());
 
         // Stale fetch arrives immediately (e.g. 0.4 volume from background query before user change)
@@ -2158,8 +2284,8 @@ pub mod tests {
             muted: false,
             mic_muted: false,
         });
-        // Must still be 0.75, not overwritten by stale 0.4!
-        assert!((vol_card.volume.volume - 0.75).abs() < 0.01);
+        // Must still be 1.125, not overwritten by stale 0.4!
+        assert!((vol_card.volume.volume - 1.125).abs() < 0.01);
 
         // Advance time past the 400ms ignore window
         vol_card.ignore_volume_until = Some(Instant::now() - Duration::from_millis(1));
@@ -2285,6 +2411,112 @@ pub mod tests {
             },
         ]);
         assert_eq!(card.displays[0].current, 7500); // preserved!
+    }
+
+    #[test]
+    fn test_volume_slider_drag_and_unmute() {
+        let mut card = VolumeCard::new();
+        card.volume.volume = 0.0;
+        card.volume.muted = true;
+        card.animated_vol = 0.0;
+
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
+        let bar_x = 12.0;
+        let bar_w = 270.0 - 24.0;
+
+        // Drag volume slider to 65%
+        let drag_x = bar_x + bar_w * 0.65;
+        card.on_event(WidgetAction::VolumeSeek, drag_x, &rect);
+
+        assert!((card.volume.volume - 0.65 * cards::volume::MAX_VOLUME).abs() < 0.01);
+        assert!((card.animated_vol - 0.65).abs() < 0.01);
+        assert!(!card.volume.muted, "Dragging volume must un-mute when > 0");
+        assert_eq!(card.pending_action, Some(cards::volume::VolumeAction::SetVolume(card.volume.volume)));
+
+        // Drag back to 0.0 must auto-mute
+        card.on_event(WidgetAction::VolumeSeek, bar_x, &rect);
+        assert!((card.volume.volume - 0.0).abs() < 0.01);
+        assert!(card.volume.muted, "Dragging volume to 0 must auto-mute");
+
+        // Release press flushes pending action
+        card.pending_action = None;
+        card.release_press();
+        assert!(matches!(card.pending_action, Some(cards::volume::VolumeAction::SetVolume(_))));
+
+        // Stepping volume up from 0 must un-mute
+        card.on_event(WidgetAction::VolumeInc, 0.0, &rect);
+        assert!((card.volume.volume - 0.05).abs() < 0.01);
+        assert!(!card.volume.muted, "Stepping volume up from 0 must un-mute");
+
+        // Stepping volume down to 0 must auto-mute
+        card.on_event(WidgetAction::VolumeDec, 0.0, &rect);
+        assert!((card.volume.volume - 0.0).abs() < 0.01);
+        assert!(card.volume.muted, "Stepping volume down to 0 must auto-mute");
+    }
+
+    #[test]
+    fn test_media_slider_drag_and_seek() {
+        let mut card = MediaCard::new();
+        card.media.length_secs = 200.0;
+        card.media.position_secs = 20.0;
+        card.animated_media_prog = 0.10;
+
+        let rect = Rect::from_xywh(0.0, 0.0, 270.0, card.height()).unwrap();
+        let bar_x = 12.0;
+        let bar_w = 270.0 - 24.0;
+
+        // Drag to 50% (100.0s)
+        let drag_x = bar_x + bar_w * 0.50;
+        card.on_event(WidgetAction::MediaSeek, drag_x, &rect);
+
+        assert!((card.media.position_secs - 100.0).abs() < 0.5);
+        assert!((card.animated_media_prog - 0.50).abs() < 0.01);
+        assert_eq!(card.pending_action, Some(cards::media::MediaAction::Seek(100.0)));
+
+        // Release press guarantees final seek is queued
+        card.pending_action = None;
+        card.release_press();
+        assert!(matches!(card.pending_action, Some(cards::media::MediaAction::Seek(_))));
+    }
+
+    #[test]
+    fn test_drawer_slider_drag_lifecycle() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Controls);
+
+        assert_eq!(drawer.dragging_slider, None);
+
+        // Click on Volume slider
+        drawer.handle_click(WidgetAction::VolumeSeek, 100.0, 52.0);
+        assert_eq!(drawer.dragging_slider, Some(WidgetAction::VolumeSeek));
+        assert!(!drawer.is_settled(), "Drawer must not be settled while dragging a slider");
+
+        // Drag slider
+        drawer.handle_slider_drag(WidgetAction::VolumeSeek, 150.0, 52.0);
+
+        // Release drag
+        drawer.release_press();
+        assert_eq!(drawer.dragging_slider, None);
+    }
+
+    #[test]
+    fn test_drawer_is_media_playing_query() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.switch_page(Page::Controls);
+        assert!(!drawer.is_media_playing());
+
+        drawer.update_media(crate::services::MediaStateData {
+            status: "Playing".to_string(),
+            title: "Song".to_string(),
+            artist: "Artist".to_string(),
+            player_name: "Spotify".to_string(),
+            position_secs: 10.0,
+            length_secs: 100.0,
+        });
+        assert!(drawer.is_media_playing());
+
+        drawer.switch_page(Page::Stats);
+        assert!(!drawer.is_media_playing());
     }
 
     #[test]
@@ -2998,5 +3230,49 @@ pub mod tests {
                 "Direct vs cached render must be pixel identical at progress {prog}"
             );
         }
+    }
+
+    #[test]
+    fn test_interactive_blocks_hover_and_nav_pill_animations() {
+        let mut drawer = WidgetsDrawer::new();
+        drawer.progress = 1.0;
+        drawer.target_progress = 1.0;
+        drawer.active_page = Page::Controls;
+        drawer.nav_pill_rel_x = 0.0;
+        drawer.nav_pill_target_rel_x = 0.0;
+
+        // 1. Hover animation on arbitrary actions (e.g. ToggleWifi, AudioSink, VolumeSeek)
+        drawer.hovered_action = Some(WidgetAction::ToggleWifi);
+        let anim = drawer.step_animation();
+        assert!(anim, "Hovering ToggleWifi should trigger animation");
+        let op = drawer.hover_opacities.get(&WidgetAction::ToggleWifi).copied().unwrap_or(0.0);
+        assert!(op > 0.1, "ToggleWifi hover opacity should increase towards 1.0 (got {op})");
+
+        // Unhovering should ease opacity down towards 0.0
+        drawer.hovered_action = None;
+        for _ in 0..30 {
+            drawer.step_animation();
+        }
+        assert!(!drawer.hover_opacities.contains_key(&WidgetAction::ToggleWifi), "Unhovered action should be cleaned up once settled");
+
+        // 2. Navigation bar active pill crawling animation
+        drawer.switch_page(Page::Stats);
+        assert_eq!(drawer.nav_pill_target_rel_x, 52.0);
+        assert!(drawer.nav_pill_rel_x < 52.0, "nav_pill_rel_x should lag behind target for smooth crawl");
+
+        // Step animation until settled
+        for _ in 0..40 {
+            drawer.step_animation();
+        }
+        assert!((drawer.nav_pill_rel_x - 52.0).abs() < 0.01, "nav_pill_rel_x should reach target 52.0 (got {})", drawer.nav_pill_rel_x);
+
+        // 3. Button press tactile bounce
+        drawer.handle_click(WidgetAction::ToggleWifi, 100.0, 52.0);
+        assert!(drawer.button_press_states.contains_key(&WidgetAction::ToggleWifi), "Button press state should be recorded");
+        drawer.release_press();
+        for _ in 0..50 {
+            drawer.step_animation();
+        }
+        assert!(!drawer.button_press_states.contains_key(&WidgetAction::ToggleWifi), "Press state should settle and be cleaned up after bounce");
     }
 }

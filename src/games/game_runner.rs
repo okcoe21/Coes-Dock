@@ -72,6 +72,13 @@ pub enum RunnerState {
     GameOver,
 }
 
+struct CachedBoardMask {
+    pix_width: u32,
+    pix_height: u32,
+    board_rect: (f32, f32, f32, f32),
+    mask: tiny_skia::Mask,
+}
+
 pub struct GameRunner {
     pub state: RunnerState,
     pub player_y: f32,
@@ -86,6 +93,7 @@ pub struct GameRunner {
     pub score: u32,
     pub best: u32,
     pub is_paused: bool,
+    board_mask: std::sync::Mutex<Option<CachedBoardMask>>,
 }
 
 impl GameRunner {
@@ -104,6 +112,7 @@ impl GameRunner {
             score: 0,
             best: best_score.unwrap_or(0),
             is_paused: false,
+            board_mask: std::sync::Mutex::new(None),
         }
     }
 
@@ -329,40 +338,75 @@ impl Game for GameRunner {
     ) {
         let left = rect.left();
         let top = rect.top();
+        let board_w = rect.width();
+        let board_h = rect.height();
 
-        // 1. Board / Sky background
-        if let Some(board_p) = build_rounded_rect(left, top, rect.width(), rect.height(), 8.0) {
-            let mut bg_paint = Paint::default();
-            bg_paint.anti_alias = true;
-            bg_paint.set_color_rgba8(20, 24, 34, (255.0 * alpha) as u8);
-            pixmap.fill_path(&board_p, &bg_paint, FillRule::Winding, Transform::identity(), None);
+        let pix_w = pixmap.width();
+        let pix_h = pixmap.height();
 
-            let mut border_paint = Paint::default();
-            border_paint.anti_alias = true;
-            border_paint.set_color_rgba8(255, 255, 255, (30.0 * alpha) as u8);
-            let mut stroke = Stroke::default();
-            stroke.width = 1.0;
-            pixmap.stroke_path(&board_p, &border_paint, &stroke, Transform::identity(), None);
+        let board_p = match build_rounded_rect(left, top, board_w, board_h, 8.0) {
+            Some(p) => p,
+            None => return,
+        };
+
+        // Cache or update board mask for clipping contents to board canvas
+        let mut mask_lock = self.board_mask.lock().unwrap_or_else(|e| e.into_inner());
+        let is_match = match mask_lock.as_ref() {
+            Some(cached) => {
+                cached.pix_width == pix_w
+                    && cached.pix_height == pix_h
+                    && (cached.board_rect.0 - left).abs() < 0.01
+                    && (cached.board_rect.1 - top).abs() < 0.01
+                    && (cached.board_rect.2 - board_w).abs() < 0.01
+                    && (cached.board_rect.3 - board_h).abs() < 0.01
+            }
+            None => false,
+        };
+
+        if !is_match {
+            let mut new_mask = match mask_lock.take() {
+                Some(mut cached) if cached.pix_width == pix_w && cached.pix_height == pix_h => {
+                    cached.mask.clear();
+                    cached.mask
+                }
+                _ => match tiny_skia::Mask::new(pix_w, pix_h) {
+                    Some(m) => m,
+                    None => return,
+                },
+            };
+            new_mask.fill_path(&board_p, FillRule::Winding, true, Transform::identity());
+            *mask_lock = Some(CachedBoardMask {
+                pix_width: pix_w,
+                pix_height: pix_h,
+                board_rect: (left, top, board_w, board_h),
+                mask: new_mask,
+            });
         }
+        let mask = &mask_lock.as_ref().unwrap().mask;
 
-        // 2. Ground strip
+        // 1. Board / Sky background fill
+        let mut bg_paint = Paint::default();
+        bg_paint.anti_alias = true;
+        bg_paint.set_color_rgba8(20, 24, 34, (255.0 * alpha) as u8);
+        pixmap.fill_path(&board_p, &bg_paint, FillRule::Winding, Transform::identity(), None);
+
+        // 2. Ground strip (clipped to board mask)
         let ground_screen_y = top + GROUND_Y;
-        let ground_w = rect.width() - 8.0;
-        let ground_x = left + 4.0;
-        if let Some(gp) = build_rounded_rect(ground_x, ground_screen_y, ground_w, 2.0, 1.0) {
+        if let Some(gp) = Rect::from_xywh(left, ground_screen_y, board_w, 2.0) {
             let mut gp_paint = Paint::default();
             gp_paint.anti_alias = true;
             gp_paint.set_color_rgba8(140, 160, 190, (200.0 * alpha) as u8);
-            pixmap.fill_path(&gp, &gp_paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_rect(gp, &gp_paint, Transform::identity(), Some(mask));
         }
 
-        // 3. Obstacles
+        // 3. Obstacles (strictly clipped to board mask)
         for obs in &self.obstacles {
             let (w, h) = obs.obs_type.dimensions();
             let ox = left + obs.x;
             let oy = top + GROUND_Y - h;
 
-            if ox + w < left || ox > left + rect.width() {
+            // Skip obstacles entirely outside visible board area
+            if ox + w <= left || ox >= left + board_w {
                 continue;
             }
 
@@ -371,18 +415,18 @@ impl Game for GameRunner {
                 op_paint.anti_alias = true;
                 // Bright warning coral
                 op_paint.set_color_rgba8(255, 75, 85, (240.0 * alpha) as u8);
-                pixmap.fill_path(&op, &op_paint, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&op, &op_paint, FillRule::Winding, Transform::identity(), Some(mask));
 
                 let mut stroke = Stroke::default();
                 stroke.width = 1.0;
                 let mut sp = Paint::default();
                 sp.anti_alias = true;
                 sp.set_color_rgba8(255, 255, 255, (100.0 * alpha) as u8);
-                pixmap.stroke_path(&op, &sp, &stroke, Transform::identity(), None);
+                pixmap.stroke_path(&op, &sp, &stroke, Transform::identity(), Some(mask));
             }
         }
 
-        // 4. Player avatar
+        // 4. Player avatar (clipped to board mask)
         let px = left + PLAYER_X;
         let py = top + self.player_y;
         if let Some(pp) = build_rounded_rect(px, py, PLAYER_W, PLAYER_H, 4.0) {
@@ -392,16 +436,24 @@ impl Game for GameRunner {
             let ag = (palette.accent_primary.green() * 255.0) as u8;
             let ab = (palette.accent_primary.blue() * 255.0) as u8;
             pp_paint.set_color_rgba8(ar, ag, ab, (255.0 * alpha) as u8);
-            pixmap.fill_path(&pp, &pp_paint, FillRule::Winding, Transform::identity(), None);
+            pixmap.fill_path(&pp, &pp_paint, FillRule::Winding, Transform::identity(), Some(mask));
 
             // Eye highlight
             if let Some(eye_p) = build_rounded_rect(px + PLAYER_W - 4.5, py + 3.5, 2.5, 2.5, 1.0) {
                 let mut ep = Paint::default();
                 ep.anti_alias = true;
                 ep.set_color_rgba8(20, 24, 34, (240.0 * alpha) as u8);
-                pixmap.fill_path(&eye_p, &ep, FillRule::Winding, Transform::identity(), None);
+                pixmap.fill_path(&eye_p, &ep, FillRule::Winding, Transform::identity(), Some(mask));
             }
         }
+
+        // 5. Board border stroke (crisply rendered on top of game contents)
+        let mut border_paint = Paint::default();
+        border_paint.anti_alias = true;
+        border_paint.set_color_rgba8(255, 255, 255, (30.0 * alpha) as u8);
+        let mut stroke = Stroke::default();
+        stroke.width = 1.0;
+        pixmap.stroke_path(&board_p, &border_paint, &stroke, Transform::identity(), None);
 
         // 5. Overlay text & prompts
         let Some(f) = font else { return };
@@ -512,8 +564,7 @@ impl Game for GameRunner {
     }
 
     fn on_pointer(&mut self, action: PointerAction, pos: (f32, f32), rect: &Rect) -> bool {
-        let runner_strip = Rect::from_xywh(rect.left(), rect.top(), 246.0, 120.0).unwrap();
-        if action == PointerAction::Down && rect_contains(&runner_strip, pos.0, pos.1) {
+        if action == PointerAction::Down && rect_contains(rect, pos.0, pos.1) {
             self.handle_action()
         } else {
             false
@@ -644,5 +695,110 @@ mod tests {
         game.resume();
         assert_eq!(game.state, RunnerState::Running);
         assert_eq!(game.accumulator, Duration::ZERO);
+    }
+
+    #[test]
+    fn test_runner_pointer_clicks_across_full_board() {
+        let mut game = GameRunner::new(None);
+        let board = Rect::from_xywh(10.0, 20.0, 246.0, 246.0).unwrap();
+
+        // 1. Click at ground level (y = 170 + 20 = 190, was previously ignored by 120px strip)
+        assert_eq!(game.state, RunnerState::Ready);
+        let handled = game.on_pointer(PointerAction::Down, (50.0, 190.0), &board);
+        assert!(handled, "Click at ground level must start game");
+        assert_eq!(game.state, RunnerState::Running);
+
+        // 2. Click at player level (y = 152 + 20 = 172) while running should jump
+        assert!(!game.jump_queued);
+        let jump_handled = game.on_pointer(PointerAction::Down, (35.0, 172.0), &board);
+        assert!(jump_handled, "Click at player level must queue jump");
+        assert!(game.jump_queued);
+
+        // 3. Click outside board should return false
+        assert!(!game.on_pointer(PointerAction::Down, (50.0, 300.0), &board));
+    }
+
+    #[test]
+    fn test_runner_obstacles_clipped_to_board_boundaries() {
+        let mut game = GameRunner::new(None);
+        game.state = RunnerState::Running;
+
+        // Board rect: x in [20, 266], y in [20, 266]
+        let board_left = 20.0;
+        let board_top = 20.0;
+        let board = Rect::from_xywh(board_left, board_top, 246.0, 246.0).unwrap();
+
+        // 1. Right-side obstacle: partially entering from the right
+        // obs.x = 236.0, Double obstacle width = 26.0.
+        // Screen coords: ox = 20 + 236 = 256.0, ox + w = 282.0 (16px outside board.right() = 266.0).
+        let obs_right = Obstacle {
+            x: 236.0,
+            obs_type: ObstacleType::Double,
+        };
+
+        // 2. Left-side obstacle: partially exiting to the left
+        // obs.x = -15.0, Double obstacle width = 26.0.
+        // Screen coords: ox = 20 - 15 = 5.0 (15px outside board.left() = 20.0), ox + w = 31.0.
+        let obs_left = Obstacle {
+            x: -15.0,
+            obs_type: ObstacleType::Double,
+        };
+
+        game.obstacles.push_back(obs_left);
+        game.obstacles.push_back(obs_right);
+
+        // 300x300 pixmap giving margins outside the board
+        let mut pixmap = tiny_skia::Pixmap::new(300, 300).unwrap();
+        pixmap.fill(Color::TRANSPARENT);
+        let palette = NeobrutalistPalette::default();
+
+        let mut pm = pixmap.as_mut();
+        game.render(&mut pm, &board, None, &palette, 1.0, true);
+
+        // Verify zero pixels rendered outside board bounds on the left (x < 20)
+        let pixels = pixmap.data();
+        let stride = 300 * 4;
+
+        // Ground/obstacle y range: GROUND_Y is 170.0, h=14.0, so y in 156..172 (screen y in 176..192)
+        // Note: 1.0px card border stroke is centered at x=20.0 and x=266.0 (anti-aliased in x=19 and x=266).
+        // Outside the card border stroke (x < 19 and x >= 268), pixels must remain completely transparent.
+        for y in 170..195 {
+            for x in 0..19 {
+                let idx = y * stride + x * 4;
+                let alpha = pixels[idx + 3];
+                assert_eq!(
+                    alpha, 0,
+                    "Obstacle on left must not render outside board bounds at ({x}, {y}), got alpha {alpha}"
+                );
+            }
+        }
+
+        // Verify zero pixels rendered outside board bounds on the right (x >= 268)
+        for y in 170..195 {
+            for x in 268..300 {
+                let idx = y * stride + x * 4;
+                let alpha = pixels[idx + 3];
+                assert_eq!(
+                    alpha, 0,
+                    "Obstacle on right must not render outside board bounds at ({x}, {y}), got alpha {alpha}"
+                );
+            }
+        }
+
+        // Verify obstacle IS rendered inside the board
+        let mut inside_rendered = false;
+        for y in 170..190 {
+            for x in 250..265 {
+                let idx = y * stride + x * 4;
+                if pixels[idx + 3] > 0 {
+                    inside_rendered = true;
+                    break;
+                }
+            }
+            if inside_rendered {
+                break;
+            }
+        }
+        assert!(inside_rendered, "Obstacle must be visible inside board boundaries");
     }
 }

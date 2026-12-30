@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tiny_skia::{Color, PixmapMut, Rect};
 
 use crate::services::TogglesStateData;
@@ -15,6 +15,7 @@ pub struct TogglesCard {
     pub in_flight: bool,
     pub needs_fetch: bool,
     pub pending_toggle: Option<WidgetAction>,
+    pub ignore_nightlight_until: Option<Instant>,
 }
 
 impl TogglesCard {
@@ -34,6 +35,7 @@ impl TogglesCard {
             in_flight: false,
             needs_fetch: true,
             pending_toggle: None,
+            ignore_nightlight_until: None,
         }
     }
 
@@ -55,7 +57,13 @@ impl TogglesCard {
         self.available = data.available;
         self.wifi = data.wifi;
         self.bluetooth = data.bluetooth;
-        self.nightlight = data.nightlight;
+        let ignore_nl = self
+            .ignore_nightlight_until
+            .map(|until| Instant::now() < until)
+            .unwrap_or(false);
+        if !ignore_nl {
+            self.nightlight = data.nightlight;
+        }
         self.airplane = data.airplane;
     }
 
@@ -125,9 +133,25 @@ impl Card for TogglesCard {
                 let btn_r = Rect::from_xywh(bx, btn_y, btn_w, btn_h).unwrap();
 
                 let scale = ctx.button_press_states.get(&action).map(|s| s.scale).unwrap_or(1.0);
+                let hover_amt = ctx.hover_opacities.get(&action).copied().unwrap_or(0.0);
+
+                let cx = btn_r.left() + btn_w / 2.0;
+                let cy = btn_y + btn_h / 2.0;
+                let transform = if (scale - 1.0).abs() > 0.002 {
+                    tiny_skia::Transform::from_row(
+                        scale,
+                        0.0,
+                        0.0,
+                        scale,
+                        cx * (1.0 - scale),
+                        cy * (1.0 - scale),
+                    )
+                } else {
+                    tiny_skia::Transform::identity()
+                };
 
                 if is_active {
-                    // Active accent pill background
+                    // Active accent pill background with tactile hover glow and press scale
                     let radius = 6.0;
                     if let Some(path) = build_rounded_rect(btn_r.left(), btn_r.top(), btn_r.width(), btn_r.height(), radius) {
                         let mut fill_paint = tiny_skia::Paint::default();
@@ -135,8 +159,18 @@ impl Card for TogglesCard {
                         let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
                         let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
                         let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                        fill_paint.set_color_rgba8(ar, ag, ab, (245.0 * alpha) as u8);
-                        pixmap.fill_path(&path, &fill_paint, tiny_skia::FillRule::Winding, tiny_skia::Transform::identity(), ctx.mask);
+                        let fill_alpha = 245.0 + 10.0 * hover_amt;
+                        fill_paint.set_color_rgba8(ar, ag, ab, (fill_alpha.min(255.0) * alpha) as u8);
+                        pixmap.fill_path(&path, &fill_paint, tiny_skia::FillRule::Winding, transform, ctx.mask);
+
+                        if hover_amt > 0.02 {
+                            let mut border_paint = tiny_skia::Paint::default();
+                            border_paint.anti_alias = true;
+                            border_paint.set_color_rgba8(255, 255, 255, (200.0 * hover_amt * alpha) as u8);
+                            let mut stroke = tiny_skia::Stroke::default();
+                            stroke.width = 1.0 + 0.4 * hover_amt;
+                            pixmap.stroke_path(&path, &border_paint, &stroke, transform, ctx.mask);
+                        }
                     }
                 } else {
                     render_button_frame(
@@ -159,10 +193,8 @@ impl Card for TogglesCard {
                         Color::from_rgba8(190, 200, 215, (220.0 * alpha) as u8)
                     };
 
-                    let cx = btn_r.left() + btn_w / 2.0;
-                    let cy = btn_y + 16.0;
-                    let draw_cx = cx * scale + (1.0 - scale) * cx;
-                    f.draw_text_center(pixmap, label, draw_cx, cy, 9.0 * scale, text_color, true);
+                    let text_cy = btn_y + 16.0;
+                    f.draw_text_center(pixmap, label, cx, text_cy, 9.0 * scale, text_color, true);
                 }
             }
         }
@@ -210,6 +242,7 @@ impl Card for TogglesCard {
             }
             WidgetAction::ToggleNightLight => {
                 self.nightlight = !self.nightlight;
+                self.ignore_nightlight_until = Some(Instant::now() + Duration::from_millis(800));
                 self.pending_toggle = Some(action);
             }
             WidgetAction::ToggleAirplane => {

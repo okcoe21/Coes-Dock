@@ -71,9 +71,11 @@ impl SystemMonitorCard {
         self.sys_stats.last_total = data.last_total;
         self.sys_stats.last_idle = data.last_idle;
         self.sys_stats.cpu_pct = data.cpu_pct;
+        self.animated_cpu = (data.cpu_pct / 100.0).clamp(0.0, 1.0);
         self.sys_stats.ram_used_gb = data.ram_used_gb;
         self.sys_stats.ram_total_gb = data.ram_total_gb;
         self.sys_stats.ram_pct = data.ram_pct;
+        self.animated_ram = (data.ram_pct / 100.0).clamp(0.0, 1.0);
     }
 }
 

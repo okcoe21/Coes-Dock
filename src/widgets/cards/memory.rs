@@ -55,10 +55,14 @@ impl MemoryCard {
         self.ram_used_bytes = ram_used_bytes;
         self.ram_total_bytes = ram_total_bytes;
         self.ram_pct = ram_pct;
+        self.animated_ram = (ram_pct / 100.0).clamp(0.0, 1.0);
         self.swap_used_bytes = swap_used_bytes;
         self.swap_total_bytes = swap_total_bytes;
         self.swap_available = swap_available;
         self.swap_pct = swap_pct;
+        if swap_available && swap_total_bytes > 0 {
+            self.animated_swap = (swap_pct / 100.0).clamp(0.0, 1.0);
+        }
 
         if push_sparkline {
             self.sparkline_buffer.push(ram_pct);

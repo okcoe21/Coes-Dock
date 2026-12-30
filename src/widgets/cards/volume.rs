@@ -8,6 +8,8 @@ use crate::widgets::draw::{
     render_card_background, SliderBar,
 };
 
+pub const MAX_VOLUME: f32 = 1.5;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct VolumeState {
     pub volume: f32,
@@ -50,6 +52,8 @@ pub struct VolumeCard {
     pub pending_action: Option<VolumeAction>,
     pub ignore_volume_until: Option<Instant>,
     pub ignore_mute_until: Option<Instant>,
+    pub is_dragging: bool,
+    pub held_button: Option<(WidgetAction, Instant)>,
 }
 
 impl VolumeCard {
@@ -64,6 +68,8 @@ impl VolumeCard {
             pending_action: None,
             ignore_volume_until: None,
             ignore_mute_until: None,
+            is_dragging: false,
+            held_button: None,
         }
     }
 
@@ -77,7 +83,7 @@ impl VolumeCard {
             self.volume.volume = data.volume;
         }
         if !ignore_mute {
-            self.volume.muted = data.muted;
+            self.volume.muted = data.muted || self.volume.volume < 0.005;
             self.volume.mic_muted = data.mic_muted;
         }
     }
@@ -100,19 +106,47 @@ impl Card for VolumeCard {
 
     fn tick(&mut self, now: Instant, visible: bool) -> bool {
         if !visible {
+            self.held_button = None;
             return false;
+        }
+        let mut changed = false;
+        if let Some((act, ref mut next_at)) = self.held_button {
+            if now >= *next_at {
+                *next_at = now + Duration::from_millis(75);
+                let delta = match act {
+                    WidgetAction::VolumeInc => 0.05,
+                    WidgetAction::VolumeDec => -0.05,
+                    _ => 0.0,
+                };
+                if delta != 0.0 {
+                    let new_vol = (self.volume.volume + delta).clamp(0.0, MAX_VOLUME);
+                    self.volume.volume = new_vol;
+                    if new_vol < 0.005 {
+                        self.volume.muted = true;
+                    } else if self.volume.muted && delta > 0.0 {
+                        self.volume.muted = false;
+                    }
+                    self.ignore_volume_until = Some(now + Duration::from_millis(400));
+                    self.ignore_mute_until = Some(now + Duration::from_millis(400));
+                    self.pending_action = Some(VolumeAction::SetVolume(new_vol));
+                    changed = true;
+                }
+            }
         }
         if !self.in_flight && now.duration_since(self.volume.last_check).as_millis() >= 800 {
             self.needs_fetch = true;
             self.volume.last_check = now;
-            true
-        } else {
-            false
+            changed = true;
         }
+        changed
     }
 
     fn step_animation(&mut self) -> bool {
-        let target_vol = if self.volume.muted { 0.0 } else { self.volume.volume.clamp(0.0, 1.0) };
+        let target_vol = if self.volume.muted {
+            0.0
+        } else {
+            (self.volume.volume / MAX_VOLUME).clamp(0.0, 1.0)
+        };
         let vol_diff = target_vol - self.animated_vol;
         let vol_changed = if vol_diff.abs() > 0.004 {
             self.animated_vol += vol_diff * 0.20;
@@ -165,6 +199,8 @@ impl Card for VolumeCard {
 
         // Interactive Volume Slider Bar
         let vol_bar_y = vol_y + 24.0;
+        let vol_hover = ctx.hover_opacities.get(&WidgetAction::VolumeSeek).copied().unwrap_or(0.0);
+        let vol_scale = ctx.button_press_states.get(&WidgetAction::VolumeSeek).map(|s| s.scale).unwrap_or(1.0);
         SliderBar::render_volume_bar(
             pixmap,
             left_x,
@@ -176,6 +212,8 @@ impl Card for VolumeCard {
             self.volume.muted,
             ctx.palette,
             c4_alpha,
+            vol_hover,
+            vol_scale,
             ctx.mask,
         );
 
@@ -268,7 +306,7 @@ impl Card for VolumeCard {
         let left_x = card_x + 12.0;
         let bar_w = card_w - 24.0;
 
-        let vol_bar_r = Rect::from_xywh(left_x, vol_y + 22.0, bar_w, 14.0).unwrap();
+        let vol_bar_r = Rect::from_xywh(left_x, vol_y + 20.0, bar_w, 18.0).unwrap();
 
         let btn_gap = 6.0;
         let v_btn_w = (card_w - 24.0 - 3.0 * btn_gap) / 4.0;
@@ -298,16 +336,26 @@ impl Card for VolumeCard {
     fn on_event(&mut self, action: WidgetAction, cursor_x: f32, rect: &Rect) {
         match action {
             WidgetAction::VolumeDec => {
-                let new_vol = (self.volume.volume - 0.05).clamp(0.0, 1.0);
+                let new_vol = (self.volume.volume - 0.05).clamp(0.0, MAX_VOLUME);
                 self.volume.volume = new_vol;
+                if new_vol < 0.005 {
+                    self.volume.muted = true;
+                }
                 self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
+                self.ignore_mute_until = Some(Instant::now() + Duration::from_millis(400));
                 self.pending_action = Some(VolumeAction::SetVolume(new_vol));
+                self.held_button = Some((WidgetAction::VolumeDec, Instant::now() + Duration::from_millis(350)));
             }
             WidgetAction::VolumeInc => {
-                let new_vol = (self.volume.volume + 0.05).clamp(0.0, 1.0);
+                let new_vol = (self.volume.volume + 0.05).clamp(0.0, MAX_VOLUME);
                 self.volume.volume = new_vol;
+                if self.volume.muted && new_vol >= 0.005 {
+                    self.volume.muted = false;
+                }
                 self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
+                self.ignore_mute_until = Some(Instant::now() + Duration::from_millis(400));
                 self.pending_action = Some(VolumeAction::SetVolume(new_vol));
+                self.held_button = Some((WidgetAction::VolumeInc, Instant::now() + Duration::from_millis(350)));
             }
             WidgetAction::VolumeMute => {
                 self.volume.muted = !self.volume.muted;
@@ -323,15 +371,33 @@ impl Card for VolumeCard {
                 let bar_x = rect.left() + 12.0;
                 let bar_w = rect.width() - 24.0;
                 let pct = ((cursor_x - bar_x) / bar_w).clamp(0.0, 1.0);
-                self.volume.volume = pct;
+                let vol = pct * MAX_VOLUME;
+                self.volume.volume = vol;
+                self.animated_vol = pct;
+                self.is_dragging = true;
+                if vol < 0.005 {
+                    self.volume.muted = true;
+                } else if self.volume.muted {
+                    self.volume.muted = false;
+                }
                 self.ignore_volume_until = Some(Instant::now() + Duration::from_millis(400));
-                self.pending_action = Some(VolumeAction::SetVolume(pct));
+                self.ignore_mute_until = Some(Instant::now() + Duration::from_millis(400));
+                self.pending_action = Some(VolumeAction::SetVolume(vol));
             }
             _ => {}
         }
     }
 
-    fn release_press(&mut self) {}
+    fn release_press(&mut self) {
+        self.held_button = None;
+        if self.is_dragging {
+            self.is_dragging = false;
+            if self.volume.volume < 0.005 {
+                self.volume.muted = true;
+            }
+            self.pending_action = Some(VolumeAction::SetVolume(self.volume.volume));
+        }
+    }
 
     fn as_any_mut_vol(&mut self) -> Option<&mut VolumeCard> {
         Some(self)

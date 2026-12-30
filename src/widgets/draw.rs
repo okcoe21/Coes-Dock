@@ -188,6 +188,8 @@ impl SliderBar {
         muted: bool,
         palette: &NeobrutalistPalette,
         alpha: f32,
+        hover_amt: f32,
+        press_scale: f32,
         mask: Option<&Mask>,
     ) {
         let radius = h / 2.0;
@@ -198,16 +200,28 @@ impl SliderBar {
             if muted {
                 track_paint.set_color_rgba8(48, 22, 24, (200.0 * alpha) as u8);
             } else {
-                track_paint.set_color_rgba8(255, 255, 255, (22.0 * alpha) as u8);
+                let track_alpha = 22.0 + 16.0 * hover_amt;
+                track_paint.set_color_rgba8(255, 255, 255, (track_alpha * alpha) as u8);
             }
             pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), mask);
 
             if muted {
                 let mut track_border = Paint::default();
                 track_border.anti_alias = true;
-                track_border.set_color_rgba8(235, 85, 85, (180.0 * alpha) as u8);
+                let border_a = (180.0 + 40.0 * hover_amt).min(255.0);
+                track_border.set_color_rgba8(235, 85, 85, (border_a * alpha) as u8);
                 let mut stroke = Stroke::default();
-                stroke.width = 1.2;
+                stroke.width = 1.2 + 0.3 * hover_amt;
+                pixmap.stroke_path(&tp, &track_border, &stroke, Transform::identity(), mask);
+            } else if hover_amt > 0.02 {
+                let mut track_border = Paint::default();
+                track_border.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                track_border.set_color_rgba8(ar, ag, ab, (140.0 * hover_amt * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.0;
                 pixmap.stroke_path(&tp, &track_border, &stroke, Transform::identity(), mask);
             }
         }
@@ -229,9 +243,204 @@ impl SliderBar {
                 let ar = (palette.accent_primary.red() * 255.0) as u8;
                 let ag = (palette.accent_primary.green() * 255.0) as u8;
                 let ab = (palette.accent_primary.blue() * 255.0) as u8;
-                fill_paint.set_color_rgba8(ar, ag, ab, (235.0 * alpha) as u8);
+                let fill_alpha = (235.0 + 20.0 * hover_amt).min(255.0);
+                fill_paint.set_color_rgba8(ar, ag, ab, (fill_alpha * alpha) as u8);
                 pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), mask);
             }
+        }
+
+        // Thumb Knob (draggable handle with tactile hover/press animations)
+        let base_thumb_r = 6.0;
+        let effective_thumb_r = base_thumb_r * (1.0 + 0.22 * hover_amt) * press_scale;
+        let active_pct = if muted { ghost_vol } else { vol_pct }.clamp(0.0, 1.0);
+        let thumb_x = (x + w * active_pct).clamp(x + effective_thumb_r, x + w - effective_thumb_r);
+        let thumb_cy = y + h / 2.0;
+
+        // Hover halo glow around thumb
+        if hover_amt > 0.05 {
+            let halo_r = effective_thumb_r + 4.5 * hover_amt;
+            if let Some(hp) = build_rounded_rect(
+                thumb_x - halo_r,
+                thumb_cy - halo_r,
+                halo_r * 2.0,
+                halo_r * 2.0,
+                halo_r,
+            ) {
+                let mut halo_paint = Paint::default();
+                halo_paint.anti_alias = true;
+                let (hr, hg, hb) = if muted {
+                    (235, 85, 85)
+                } else {
+                    (
+                        (palette.accent_primary.red() * 255.0) as u8,
+                        (palette.accent_primary.green() * 255.0) as u8,
+                        (palette.accent_primary.blue() * 255.0) as u8,
+                    )
+                };
+                halo_paint.set_color_rgba8(hr, hg, hb, (55.0 * hover_amt * alpha) as u8);
+                pixmap.fill_path(&hp, &halo_paint, FillRule::Winding, Transform::identity(), mask);
+            }
+        }
+
+        // Thumb drop shadow
+        let shadow_offset = 1.0 + 0.6 * hover_amt;
+        if let Some(sp) = build_rounded_rect(
+            thumb_x - effective_thumb_r,
+            thumb_cy - effective_thumb_r + shadow_offset,
+            effective_thumb_r * 2.0,
+            effective_thumb_r * 2.0,
+            effective_thumb_r,
+        ) {
+            let mut shadow_paint = Paint::default();
+            shadow_paint.anti_alias = true;
+            let shadow_alpha = 70.0 + 25.0 * hover_amt;
+            shadow_paint.set_color_rgba8(0, 0, 0, (shadow_alpha * alpha) as u8);
+            pixmap.fill_path(&sp, &shadow_paint, FillRule::Winding, Transform::identity(), mask);
+        }
+
+        // Thumb circular body
+        if let Some(tp) = build_rounded_rect(
+            thumb_x - effective_thumb_r,
+            thumb_cy - effective_thumb_r,
+            effective_thumb_r * 2.0,
+            effective_thumb_r * 2.0,
+            effective_thumb_r,
+        ) {
+            let mut thumb_paint = Paint::default();
+            thumb_paint.anti_alias = true;
+            if muted {
+                thumb_paint.set_color_rgba8(240, 105, 105, (230.0 * alpha) as u8);
+            } else {
+                thumb_paint.set_color_rgba8(255, 255, 255, (250.0 * alpha) as u8);
+            }
+            pixmap.fill_path(&tp, &thumb_paint, FillRule::Winding, Transform::identity(), mask);
+
+            let mut border_paint = Paint::default();
+            border_paint.anti_alias = true;
+            border_paint.set_color_rgba8(25, 25, 30, (190.0 * alpha) as u8);
+            let mut stroke = Stroke::default();
+            stroke.width = 1.0 + 0.2 * hover_amt;
+            pixmap.stroke_path(&tp, &border_paint, &stroke, Transform::identity(), mask);
+        }
+    }
+
+    pub fn render_slider(
+        pixmap: &mut PixmapMut,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        pct: f32,
+        thumb_r: f32,
+        accent_color: Option<Color>,
+        palette: &NeobrutalistPalette,
+        alpha: f32,
+        hover_amt: f32,
+        press_scale: f32,
+        mask: Option<&Mask>,
+    ) {
+        let radius = h / 2.0;
+
+        if let Some(tp) = build_rounded_rect(x, y, w, h, radius) {
+            let mut track_paint = Paint::default();
+            track_paint.anti_alias = true;
+            let track_alpha = 24.0 + 16.0 * hover_amt;
+            track_paint.set_color_rgba8(255, 255, 255, (track_alpha * alpha) as u8);
+            pixmap.fill_path(&tp, &track_paint, FillRule::Winding, Transform::identity(), mask);
+
+            if hover_amt > 0.02 {
+                let mut track_border = Paint::default();
+                track_border.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                track_border.set_color_rgba8(ar, ag, ab, (140.0 * hover_amt * alpha) as u8);
+                let mut stroke = Stroke::default();
+                stroke.width = 1.0;
+                pixmap.stroke_path(&tp, &track_border, &stroke, Transform::identity(), mask);
+            }
+        }
+
+        let clamped_pct = pct.clamp(0.0, 1.0);
+        let fill_w = (w * clamped_pct).max(radius * 2.0);
+        if let Some(fp) = build_rounded_rect(x, y, fill_w, h, radius) {
+            let mut fill_paint = Paint::default();
+            fill_paint.anti_alias = true;
+            let fill_col = accent_color.unwrap_or_else(|| {
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                Color::from_rgba8(ar, ag, ab, (235.0 * alpha) as u8)
+            });
+            let fa = ((fill_col.alpha() * 255.0 + 20.0 * hover_amt).min(255.0) * alpha) as u8;
+            fill_paint.set_color_rgba8(
+                (fill_col.red() * 255.0) as u8,
+                (fill_col.green() * 255.0) as u8,
+                (fill_col.blue() * 255.0) as u8,
+                fa,
+            );
+            pixmap.fill_path(&fp, &fill_paint, FillRule::Winding, Transform::identity(), mask);
+        }
+
+        let effective_thumb_r = thumb_r * (1.0 + 0.22 * hover_amt) * press_scale;
+        let thumb_x = (x + w * clamped_pct).clamp(x + effective_thumb_r, x + w - effective_thumb_r);
+        let thumb_cy = y + h / 2.0;
+
+        // Hover halo glow around thumb
+        if hover_amt > 0.05 {
+            let halo_r = effective_thumb_r + 4.5 * hover_amt;
+            if let Some(hp) = build_rounded_rect(
+                thumb_x - halo_r,
+                thumb_cy - halo_r,
+                halo_r * 2.0,
+                halo_r * 2.0,
+                halo_r,
+            ) {
+                let mut halo_paint = Paint::default();
+                halo_paint.anti_alias = true;
+                let ar = (palette.accent_primary.red() * 255.0) as u8;
+                let ag = (palette.accent_primary.green() * 255.0) as u8;
+                let ab = (palette.accent_primary.blue() * 255.0) as u8;
+                halo_paint.set_color_rgba8(ar, ag, ab, (55.0 * hover_amt * alpha) as u8);
+                pixmap.fill_path(&hp, &halo_paint, FillRule::Winding, Transform::identity(), mask);
+            }
+        }
+
+        // Thumb drop shadow
+        let shadow_offset = 1.0 + 0.6 * hover_amt;
+        if let Some(sp) = build_rounded_rect(
+            thumb_x - effective_thumb_r,
+            thumb_cy - effective_thumb_r + shadow_offset,
+            effective_thumb_r * 2.0,
+            effective_thumb_r * 2.0,
+            effective_thumb_r,
+        ) {
+            let mut shadow_paint = Paint::default();
+            shadow_paint.anti_alias = true;
+            let shadow_alpha = 70.0 + 25.0 * hover_amt;
+            shadow_paint.set_color_rgba8(0, 0, 0, (shadow_alpha * alpha) as u8);
+            pixmap.fill_path(&sp, &shadow_paint, FillRule::Winding, Transform::identity(), mask);
+        }
+
+        // Thumb circular body
+        if let Some(tp) = build_rounded_rect(
+            thumb_x - effective_thumb_r,
+            thumb_cy - effective_thumb_r,
+            effective_thumb_r * 2.0,
+            effective_thumb_r * 2.0,
+            effective_thumb_r,
+        ) {
+            let mut thumb_paint = Paint::default();
+            thumb_paint.anti_alias = true;
+            thumb_paint.set_color_rgba8(255, 255, 255, (250.0 * alpha) as u8);
+            pixmap.fill_path(&tp, &thumb_paint, FillRule::Winding, Transform::identity(), mask);
+
+            let mut border_paint = Paint::default();
+            border_paint.anti_alias = true;
+            border_paint.set_color_rgba8(25, 25, 30, (190.0 * alpha) as u8);
+            let mut stroke = Stroke::default();
+            stroke.width = 1.0 + 0.2 * hover_amt;
+            pixmap.stroke_path(&tp, &border_paint, &stroke, Transform::identity(), mask);
         }
     }
 
@@ -849,9 +1058,16 @@ pub fn draw_controls_tab_icon(
     cx: f32,
     cy: f32,
     active: bool,
+    scale: f32,
     alpha: f32,
     palette: &NeobrutalistPalette,
 ) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
     let mut paint = Paint::default();
     paint.anti_alias = true;
     let (r, g, b, a) = if active {
@@ -874,11 +1090,11 @@ pub fn draw_controls_tab_icon(
     pb1.move_to(cx - 7.0, cy - 3.5);
     pb1.line_to(cx + 7.0, cy - 3.5);
     if let Some(p) = pb1.finish() {
-        pixmap.stroke_path(&p, &paint, &s, Transform::identity(), None);
+        pixmap.stroke_path(&p, &paint, &s, transform, None);
     }
     // Knob 1 (on left)
     if let Some(kb) = build_rounded_rect(cx - 5.5, cy - 5.5, 3.5, 4.0, 1.0) {
-        pixmap.fill_path(&kb, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&kb, &paint, FillRule::Winding, transform, None);
     }
 
     // Track 2 (bottom)
@@ -886,11 +1102,11 @@ pub fn draw_controls_tab_icon(
     pb2.move_to(cx - 7.0, cy + 3.5);
     pb2.line_to(cx + 7.0, cy + 3.5);
     if let Some(p) = pb2.finish() {
-        pixmap.stroke_path(&p, &paint, &s, Transform::identity(), None);
+        pixmap.stroke_path(&p, &paint, &s, transform, None);
     }
     // Knob 2 (on right)
     if let Some(kb) = build_rounded_rect(cx + 2.0, cy + 1.5, 3.5, 4.0, 1.0) {
-        pixmap.fill_path(&kb, &paint, FillRule::Winding, Transform::identity(), None);
+        pixmap.fill_path(&kb, &paint, FillRule::Winding, transform, None);
     }
 }
 
@@ -899,9 +1115,16 @@ pub fn draw_stats_tab_icon(
     cx: f32,
     cy: f32,
     active: bool,
+    scale: f32,
     alpha: f32,
     palette: &NeobrutalistPalette,
 ) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
     let mut paint = Paint::default();
     paint.anti_alias = true;
     let (r, g, b, a) = if active {
@@ -921,9 +1144,9 @@ pub fn draw_stats_tab_icon(
     let b2 = Rect::from_xywh(cx - 1.4, cy + 5.0 - 12.0, 2.8, 12.0).unwrap();
     let b3 = Rect::from_xywh(cx + 3.7, cy + 5.0 - 8.5, 2.8, 8.5).unwrap();
 
-    pixmap.fill_rect(b1, &paint, Transform::identity(), None);
-    pixmap.fill_rect(b2, &paint, Transform::identity(), None);
-    pixmap.fill_rect(b3, &paint, Transform::identity(), None);
+    pixmap.fill_rect(b1, &paint, transform, None);
+    pixmap.fill_rect(b2, &paint, transform, None);
+    pixmap.fill_rect(b3, &paint, transform, None);
 }
 
 pub fn draw_tools_tab_icon(
@@ -931,9 +1154,16 @@ pub fn draw_tools_tab_icon(
     cx: f32,
     cy: f32,
     active: bool,
+    scale: f32,
     alpha: f32,
     palette: &NeobrutalistPalette,
 ) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
     let mut paint = Paint::default();
     paint.anti_alias = true;
     let (r, g, b, a) = if active {
@@ -956,7 +1186,7 @@ pub fn draw_tools_tab_icon(
     pb.line_to(cx - 2.0, cy);
     pb.line_to(cx - 6.0, cy + 4.5);
     if let Some(p) = pb.finish() {
-        pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&p, &paint, &stroke, transform, None);
     }
 
     // Underscore _
@@ -964,7 +1194,7 @@ pub fn draw_tools_tab_icon(
     pb2.move_to(cx, cy + 4.5);
     pb2.line_to(cx + 6.0, cy + 4.5);
     if let Some(p) = pb2.finish() {
-        pixmap.stroke_path(&p, &paint, &stroke, Transform::identity(), None);
+        pixmap.stroke_path(&p, &paint, &stroke, transform, None);
     }
 }
 
@@ -973,9 +1203,16 @@ pub fn draw_fun_tab_icon(
     cx: f32,
     cy: f32,
     active: bool,
+    scale: f32,
     alpha: f32,
     palette: &NeobrutalistPalette,
 ) {
+    let transform = if (scale - 1.0).abs() > 0.002 {
+        Transform::from_row(scale, 0.0, 0.0, scale, cx * (1.0 - scale), cy * (1.0 - scale))
+    } else {
+        Transform::identity()
+    };
+
     let mut paint = Paint::default();
     paint.anti_alias = true;
     let (r, g, b, a) = if active {
@@ -994,7 +1231,7 @@ pub fn draw_fun_tab_icon(
     if let Some(body) = build_rounded_rect(cx - 7.5, cy - 4.5, 15.0, 9.0, 3.5) {
         let mut s = Stroke::default();
         s.width = 1.2;
-        pixmap.stroke_path(&body, &paint, &s, Transform::identity(), None);
+        pixmap.stroke_path(&body, &paint, &s, transform, None);
     }
 
     // D-pad horizontal & vertical lines on left
@@ -1006,14 +1243,14 @@ pub fn draw_fun_tab_icon(
     pb_cross.move_to(cx - 3.75, cy - 1.25);
     pb_cross.line_to(cx - 3.75, cy + 1.25);
     if let Some(p) = pb_cross.finish() {
-        pixmap.stroke_path(&p, &paint, &s_inner, Transform::identity(), None);
+        pixmap.stroke_path(&p, &paint, &s_inner, transform, None);
     }
 
     // Action buttons on right
     let dot1 = Rect::from_xywh(cx + 2.0, cy - 1.5, 1.5, 1.5).unwrap();
     let dot2 = Rect::from_xywh(cx + 4.2, cy + 0.5, 1.5, 1.5).unwrap();
-    pixmap.fill_rect(dot1, &paint, Transform::identity(), None);
-    pixmap.fill_rect(dot2, &paint, Transform::identity(), None);
+    pixmap.fill_rect(dot1, &paint, transform, None);
+    pixmap.fill_rect(dot2, &paint, transform, None);
 }
 
 pub fn draw_pin_icon(

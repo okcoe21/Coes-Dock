@@ -87,6 +87,11 @@ pub enum WidgetAction {
     ScrollClipboardUp,
     ScrollClipboardDown,
     FocusClipboardSearch,
+    PomodoroToggle,
+    PomodoroReset,
+    PomodoroMode,
+    ToggleSysTask(usize),
+    SlideSysTask(usize),
     LaunchGame(&'static str),
     GameBack,
     GameRestart,
@@ -165,6 +170,9 @@ pub trait Card: Send {
         None
     }
     fn as_any_mut_media(&mut self) -> Option<&mut super::cards::media::MediaCard> {
+        None
+    }
+    fn as_any_media(&self) -> Option<&super::cards::media::MediaCard> {
         None
     }
     fn as_any_mut_sys(&mut self) -> Option<&mut super::cards::system_monitor::SystemMonitorCard> {

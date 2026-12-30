@@ -3,7 +3,7 @@ use tiny_skia::{Color, PixmapMut, Rect};
 
 use crate::services::PowerProfileStateData;
 use crate::widgets::card::{Card, PowerProfile, RenderCtx, WidgetAction};
-use crate::widgets::draw::{rect_contains, render_button_frame, render_card_background};
+use crate::widgets::draw::{build_rounded_rect, rect_contains, render_button_frame, render_card_background};
 
 pub struct PowerProfileCard {
     pub available: bool,
@@ -123,35 +123,74 @@ impl Card for PowerProfileCard {
             let btn_r = Rect::from_xywh(bx, btn_y, btn_w, btn_h).unwrap();
             let is_active = self.active == *prof;
             let act = WidgetAction::SetPowerProfile(*prof);
+            let hover_amt = ctx.hover_opacities.get(&act).copied().unwrap_or(0.0);
+            let scale = ctx
+                .button_press_states
+                .get(&act)
+                .map(|s| s.scale)
+                .unwrap_or(1.0);
 
-            render_button_frame(
-                pixmap,
-                &btn_r,
-                Some(act),
-                ctx.palette,
-                alpha,
-                is_active,
-                ctx.hover_opacities,
-                ctx.button_press_states,
-                ctx.mask,
-            );
+            let cx = btn_r.left() + btn_w / 2.0;
+            let cy = btn_y + btn_h / 2.0;
+            let transform = if (scale - 1.0).abs() > 0.002 {
+                tiny_skia::Transform::from_row(
+                    scale,
+                    0.0,
+                    0.0,
+                    scale,
+                    cx * (1.0 - scale),
+                    cy * (1.0 - scale),
+                )
+            } else {
+                tiny_skia::Transform::identity()
+            };
+
+            if is_active {
+                // Active profile accent pill with hover glow and tactile bounce
+                if let Some(path) = build_rounded_rect(btn_r.left(), btn_r.top(), btn_r.width(), btn_r.height(), 6.0) {
+                    let mut fill_paint = tiny_skia::Paint::default();
+                    fill_paint.anti_alias = true;
+                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                    let fill_a = 40.0 + 25.0 * hover_amt;
+                    fill_paint.set_color_rgba8(ar, ag, ab, (fill_a * alpha) as u8);
+                    pixmap.fill_path(&path, &fill_paint, tiny_skia::FillRule::Winding, transform, ctx.mask);
+
+                    let mut stroke = tiny_skia::Stroke::default();
+                    stroke.width = 1.2 + 0.3 * hover_amt;
+                    let mut border_paint = tiny_skia::Paint::default();
+                    border_paint.anti_alias = true;
+                    let border_a = (200.0 + 40.0 * hover_amt).min(255.0);
+                    border_paint.set_color_rgba8(ar, ag, ab, (border_a * alpha) as u8);
+                    pixmap.stroke_path(&path, &border_paint, &stroke, transform, ctx.mask);
+                }
+            } else {
+                render_button_frame(
+                    pixmap,
+                    &btn_r,
+                    Some(act),
+                    ctx.palette,
+                    alpha,
+                    false,
+                    ctx.hover_opacities,
+                    ctx.button_press_states,
+                    ctx.mask,
+                );
+            }
 
             if let Some(f) = ctx.font {
-                let scale = ctx
-                    .button_press_states
-                    .get(&act)
-                    .map(|s| s.scale)
-                    .unwrap_or(1.0);
-
                 let text_color = if is_active {
-                    Color::from_rgba8(255, 255, 255, (245.0 * alpha) as u8)
+                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                    Color::from_rgba8(ar, ag, ab, (245.0 * alpha) as u8)
                 } else {
                     Color::from_rgba8(210, 220, 235, (200.0 * alpha) as u8)
                 };
 
-                let cx = btn_r.left() + btn_w / 2.0;
-                let cy = btn_y + 17.0;
-                f.draw_text_center(pixmap, label, cx, cy, 9.0 * scale, text_color, true);
+                let text_cy = btn_y + 17.0;
+                f.draw_text_center(pixmap, label, cx, text_cy, 9.0 * scale, text_color, true);
             }
         }
     }

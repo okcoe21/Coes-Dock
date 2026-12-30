@@ -564,6 +564,9 @@ impl Services {
                             data.volume = vol.clamp(0.0, 1.5);
                         }
                     }
+                    if data.volume < 0.005 {
+                        data.muted = true;
+                    }
                 }
             }
 
@@ -605,10 +608,17 @@ impl Services {
 
     pub fn set_volume(&self, vol: f32) {
         self.spawn("volume_set", move || {
-            let vol_str = format!("{:.2}", vol.clamp(0.0, 1.0));
+            let clamped = vol.clamp(0.0, 1.5);
+            let vol_str = format!("{:.2}", clamped);
             let _ = execute_command_timeout(
                 "wpctl",
-                &["set-volume", "@DEFAULT_AUDIO_SINK@", &vol_str],
+                &["set-volume", "-l", "1.5", "@DEFAULT_AUDIO_SINK@", &vol_str],
+                Duration::from_secs(2),
+            );
+            let mute_flag = if clamped < 0.005 { "1" } else { "0" };
+            let _ = execute_command_timeout(
+                "wpctl",
+                &["set-mute", "@DEFAULT_AUDIO_SINK@", mute_flag],
                 Duration::from_secs(2),
             );
             Box::new(())
@@ -1492,22 +1502,32 @@ pub fn read_toggles_state() -> TogglesStateData {
         false
     };
 
-    // 3. Night Light (KWin D-Bus or kwinrc)
-    let nightlight = if let Ok(out) = execute_command_timeout(
+    // 3. Night Light (KWin D-Bus on org.kde.KWin or kwinrc)
+    let nightlight = match execute_command_timeout(
         "busctl",
-        &["--user", "get-property", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "running"],
+        &[
+            "--user",
+            "get-property",
+            "org.kde.KWin",
+            "/org/kde/KWin/NightLight",
+            "org.kde.KWin.NightLight",
+            "enabled",
+        ],
         Duration::from_secs(2),
     ) {
-        let s = String::from_utf8_lossy(&out.stdout);
-        s.trim() == "b true"
-    } else if let Ok(out) = execute_command_timeout(
-        "kreadconfig6",
-        &["--file", "kwinrc", "--group", "NightColor", "--key", "Active"],
-        Duration::from_secs(2),
-    ) {
-        String::from_utf8_lossy(&out.stdout).trim() == "true"
-    } else {
-        false
+        Ok(out) if out.status.success() => {
+            String::from_utf8_lossy(&out.stdout).trim() == "b true"
+        }
+        _ => match execute_command_timeout(
+            "kreadconfig6",
+            &["--file", "kwinrc", "--group", "NightColor", "--key", "Active"],
+            Duration::from_secs(2),
+        ) {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).trim() == "true"
+            }
+            _ => false,
+        },
     };
 
     // 4. Airplane mode (rfkill list all)
@@ -1550,12 +1570,11 @@ pub fn set_bluetooth(enabled: bool) {
 
 pub fn set_night_light(enabled: bool) {
     let active_str = if enabled { "true" } else { "false" };
-    let _ = execute_command_timeout("kwriteconfig6", &["--file", "kwinrc", "--group", "NightColor", "--key", "Active", active_str], Duration::from_secs(2));
-    if enabled {
-        let _ = execute_command_timeout("busctl", &["--user", "call", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "preview", "u", "4500"], Duration::from_secs(2));
-    } else {
-        let _ = execute_command_timeout("busctl", &["--user", "call", "org.kde.KWin.NightLight", "/org/kde/KWin/NightLight", "org.kde.KWin.NightLight", "stopPreview"], Duration::from_secs(2));
-    }
+    let _ = execute_command_timeout(
+        "kwriteconfig6",
+        &["--file", "kwinrc", "--group", "NightColor", "--key", "Active", active_str],
+        Duration::from_secs(2),
+    );
     let _ = execute_command_timeout("qdbus6", &["org.kde.KWin", "/KWin", "reconfigure"], Duration::from_secs(2));
 }
 
@@ -1611,13 +1630,22 @@ pub fn parse_wpctl_sinks(stdout: &str) -> Vec<AudioSinkData> {
                     if let Some((clean_name, _)) = desc.rsplit_once('[') {
                         desc = clean_name.trim();
                     }
+                    let desc_lower = desc.to_ascii_lowercase();
+                    // Filter out HDMI and DisplayPort sinks ("remove all the HDMI bs cause they not speaker")
+                    if desc_lower.contains("hdmi")
+                        || desc_lower.contains("displayport")
+                        || desc_lower.contains("display port")
+                    {
+                        continue;
+                    }
+
                     let name = simplify_sink_name(desc);
                     sinks.push(AudioSinkData {
                         id,
                         name,
                         is_default,
                     });
-                    if sinks.len() >= 4 {
+                    if sinks.len() >= 6 {
                         break;
                     }
                 }
@@ -2621,26 +2649,28 @@ PipeWire 'pipewire-0' [1.6.10, coes@Coes, cookie:2118979738]
 Audio
  ├─ Devices:
  │      43. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) [alsa]
+ │     104. Dubstep Pop 1200/1210               [bluez5]
  │  
  ├─ Sinks:
  │      52. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 3 Output (Stereo) [vol: 1.00]
  │      53. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 2 Output (Stereo) [vol: 1.00]
  │      54. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) HDMI / DisplayPort 1 Output (Stereo) [vol: 1.00]
  │  *   55. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) Speaker [vol: 0.00]
+ │     117. Dubstep Pop 1200/1210               [vol: 0.00 MUTED]
  │  
  ├─ Sources:
  │      56. 500 Series Chipset Family On-Package High Definition Audio (HD Audio) Stereo Microphone [vol: 1.00]
         "#;
 
         let sinks = parse_wpctl_sinks(sample_output);
-        assert_eq!(sinks.len(), 4);
-        assert_eq!(sinks[0].id, 52);
-        assert_eq!(sinks[0].name, "HDMI / DisplayPort 3 Output (Stereo)");
-        assert!(!sinks[0].is_default);
+        assert_eq!(sinks.len(), 2, "HDMI sinks must be excluded, keeping real Speaker and Bluetooth device");
+        assert_eq!(sinks[0].id, 55);
+        assert_eq!(sinks[0].name, "Speaker");
+        assert!(sinks[0].is_default);
 
-        assert_eq!(sinks[3].id, 55);
-        assert_eq!(sinks[3].name, "Speaker");
-        assert!(sinks[3].is_default);
+        assert_eq!(sinks[1].id, 117);
+        assert_eq!(sinks[1].name, "Dubstep Pop 1200/1210");
+        assert!(!sinks[1].is_default);
     }
 
     #[test]

@@ -1,16 +1,24 @@
 pub mod board;
 pub mod game_2048;
+pub mod game_flappy;
 pub mod game_memory;
+pub mod game_minesweeper;
 pub mod game_reaction;
 pub mod game_runner;
 pub mod game_snake;
+pub mod game_tetris;
+pub mod game_tictactoe;
 pub mod scores;
 
 pub use game_2048::Game2048;
+pub use game_flappy::GameFlappy;
 pub use game_memory::GameMemory;
+pub use game_minesweeper::GameMinesweeper;
 pub use game_reaction::GameReaction;
 pub use game_runner::GameRunner;
 pub use game_snake::GameSnake;
+pub use game_tetris::GameTetris;
+pub use game_tictactoe::GameTicTacToe;
 pub use scores::Scores;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,6 +106,30 @@ pub trait Game: Send {
         None
     }
     fn as_any_mut_runner(&mut self) -> Option<&mut GameRunner> {
+        None
+    }
+    fn as_any_tictactoe(&self) -> Option<&GameTicTacToe> {
+        None
+    }
+    fn as_any_mut_tictactoe(&mut self) -> Option<&mut GameTicTacToe> {
+        None
+    }
+    fn as_any_flappy(&self) -> Option<&GameFlappy> {
+        None
+    }
+    fn as_any_mut_flappy(&mut self) -> Option<&mut GameFlappy> {
+        None
+    }
+    fn as_any_tetris(&self) -> Option<&GameTetris> {
+        None
+    }
+    fn as_any_mut_tetris(&mut self) -> Option<&mut GameTetris> {
+        None
+    }
+    fn as_any_minesweeper(&self) -> Option<&GameMinesweeper> {
+        None
+    }
+    fn as_any_mut_minesweeper(&mut self) -> Option<&mut GameMinesweeper> {
         None
     }
 }
@@ -253,6 +285,9 @@ impl GameHostCard {
             let prev_memory_sec = game.as_any_memory().map_or(0, |m| m.elapsed_secs());
             let prev_reaction_changed = game.as_any_reaction().map_or(false, |r| r.state_changed);
             let prev_runner_over = game.as_any_runner().map_or(false, |r| r.state == game_runner::RunnerState::GameOver);
+            let prev_tictactoe_status = game.as_any_tictactoe().map(|t| t.status);
+            let prev_flappy_over = game.as_any_flappy().map_or(false, |f| f.state == game_flappy::FlappyState::GameOver);
+            let prev_tetris_state = game.as_any_tetris().map(|t| (t.active_x, t.active_y, t.active_rot, t.game_over, t.lines));
             let prev_score = game.score();
 
             let s = game.update(dt);
@@ -291,6 +326,14 @@ impl GameHostCard {
                 prev_reaction_changed || react.state_changed || score != prev_score
             } else if let Some(run) = game.as_any_runner() {
                 matches!(s, Schedule::Animating) || run.state == game_runner::RunnerState::GameOver || prev_runner_over || score != prev_score
+            } else if let Some(ttt) = game.as_any_tictactoe() {
+                matches!(s, Schedule::Animating) || Some(ttt.status) != prev_tictactoe_status || score != prev_score || ttt.current_turn == game_tictactoe::Player::O
+            } else if let Some(flap) = game.as_any_flappy() {
+                matches!(s, Schedule::Animating) || flap.state == game_flappy::FlappyState::GameOver || prev_flappy_over || score != prev_score
+            } else if let Some(tet) = game.as_any_tetris() {
+                matches!(s, Schedule::Animating)
+                    || Some((tet.active_x, tet.active_y, tet.active_rot, tet.game_over, tet.lines)) != prev_tetris_state
+                    || score != prev_score
             } else {
                 matches!(s, Schedule::Animating) || score != prev_score
             };
@@ -376,11 +419,11 @@ impl GameHostCard {
 }
 
 pub fn compute_tile_rects(left_x: f32, card_y: f32, tile_w: f32) -> Vec<Rect> {
-    let tile_h = 48.0;
-    let tile_gap = 6.0;
-    (0..5)
+    let tile_h = 41.0;
+    let tile_gap = 5.0;
+    (0..9)
         .map(|i| {
-            let tile_y = card_y + 26.0 + i as f32 * (tile_h + tile_gap);
+            let tile_y = card_y + 25.0 + i as f32 * (tile_h + tile_gap);
             Rect::from_xywh(left_x, tile_y, tile_w, tile_h).unwrap()
         })
         .collect()
@@ -399,8 +442,8 @@ impl Card for GameHostCard {
 
     fn height(&self) -> f32 {
         if self.is_in_picker {
-            // Header (26) + 5 compact tiles (48 * 5 = 240) + 4 gaps (24) + bottom padding (10)
-            300.0
+            // Header (25) + 9 compact tiles (41 * 9 = 369) + 8 gaps (40) + bottom padding (8)
+            442.0
         } else {
             // Header (36) + Gap (6) + Board (246) + Gap (6) + Footer (30) + bottom padding (18)
             342.0
@@ -511,57 +554,96 @@ impl Card for GameHostCard {
                     badge_bg: (230, 126, 34),
                     badge_fg: (255, 255, 255),
                 },
+                GameTileSpec {
+                    name: "TicTacToe",
+                    title: "Tic-Tac-Toe",
+                    subtitle: "X vs O Unbeatable AI",
+                    badge_text: "X&O",
+                    badge_bg: (231, 76, 60),
+                    badge_fg: (255, 255, 255),
+                },
+                GameTileSpec {
+                    name: "FlappyBird",
+                    title: "Flappy Bird",
+                    subtitle: "Tap to flap & dodge pipes",
+                    badge_text: "FLAP",
+                    badge_bg: (243, 156, 18),
+                    badge_fg: (25, 28, 38),
+                },
+                GameTileSpec {
+                    name: "Tetris",
+                    title: "Tetris",
+                    subtitle: "Stack blocks & clear lines",
+                    badge_text: "TET",
+                    badge_bg: (56, 189, 248),
+                    badge_fg: (25, 28, 38),
+                },
+                GameTileSpec {
+                    name: "Minesweeper",
+                    title: "Minesweeper",
+                    subtitle: "Flag mines & clear the grid",
+                    badge_text: "MIN",
+                    badge_bg: (239, 68, 68),
+                    badge_fg: (255, 255, 255),
+                },
             ];
 
             for (i, spec) in games.iter().enumerate() {
                 let tile_rect = &tile_rects[i];
-                let is_hover = ctx.hovered_action == Some(WidgetAction::LaunchGame(spec.name));
+                let act = WidgetAction::LaunchGame(spec.name);
+                let hover_amt = ctx.hover_opacities.get(&act).copied().unwrap_or(0.0);
+                let scale = ctx.button_press_states.get(&act).map(|s| s.scale).unwrap_or(1.0);
                 let is_retained = self.retained_games.contains_key(spec.name)
                     || self.active_game.as_ref().map_or(false, |g| g.name() == spec.name);
 
-                // Tile card background
+                let tcx = tile_rect.left() + tile_rect.width() / 2.0;
+                let tcy = tile_rect.top() + tile_rect.height() / 2.0;
+                let transform = if (scale - 1.0).abs() > 0.002 {
+                    Transform::from_row(scale, 0.0, 0.0, scale, tcx * (1.0 - scale), tcy * (1.0 - scale))
+                } else {
+                    Transform::identity()
+                };
+
+                // Tile card background with hover illumination and click scale
                 if let Some(tile_p) = build_rounded_rect(tile_rect.left(), tile_rect.top(), tile_rect.width(), tile_rect.height(), 7.0) {
                     let mut p = Paint::default();
                     p.anti_alias = true;
-                    if is_hover {
-                        p.set_color_rgba8(255, 255, 255, (20.0 * c_alpha) as u8);
-                    } else {
-                        p.set_color_rgba8(255, 255, 255, (8.0 * c_alpha) as u8);
-                    }
-                    pixmap.fill_path(&tile_p, &p, FillRule::Winding, Transform::identity(), None);
+                    let fill_a = 8.0 + 16.0 * hover_amt;
+                    p.set_color_rgba8(255, 255, 255, (fill_a * c_alpha) as u8);
+                    pixmap.fill_path(&tile_p, &p, FillRule::Winding, transform, None);
 
                     let mut stroke = Stroke::default();
-                    stroke.width = 1.0;
+                    stroke.width = 1.0 + 0.3 * hover_amt;
                     let mut sp = Paint::default();
                     sp.anti_alias = true;
-                    if is_hover {
-                        let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
-                        let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
-                        let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                        sp.set_color_rgba8(ar, ag, ab, (200.0 * c_alpha) as u8);
-                    } else {
-                        sp.set_color_rgba8(255, 255, 255, (30.0 * c_alpha) as u8);
-                    }
-                    pixmap.stroke_path(&tile_p, &sp, &stroke, Transform::identity(), None);
+                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                    let border_r = (255.0 * (1.0 - hover_amt) + ar as f32 * hover_amt) as u8;
+                    let border_g = (255.0 * (1.0 - hover_amt) + ag as f32 * hover_amt) as u8;
+                    let border_b = (255.0 * (1.0 - hover_amt) + ab as f32 * hover_amt) as u8;
+                    let border_a = 30.0 + 170.0 * hover_amt;
+                    sp.set_color_rgba8(border_r, border_g, border_b, (border_a * c_alpha) as u8);
+                    pixmap.stroke_path(&tile_p, &sp, &stroke, transform, None);
                 }
 
                 // Badge (left side)
-                let badge_size = 32.0;
-                let bx = tile_rect.left() + 8.0;
+                let badge_size = 28.0;
+                let bx = tile_rect.left() + 7.0;
                 let by = tile_rect.top() + (tile_rect.height() - badge_size) / 2.0;
-                if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 5.0) {
+                if let Some(bp) = build_rounded_rect(bx, by, badge_size, badge_size, 4.0) {
                     let mut p = Paint::default();
                     p.anti_alias = true;
                     p.set_color_rgba8(spec.badge_bg.0, spec.badge_bg.1, spec.badge_bg.2, (240.0 * c_alpha) as u8);
-                    pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
+                    pixmap.fill_path(&bp, &p, FillRule::Winding, transform, None);
 
-                    let font_size = if spec.badge_text.len() > 3 { 8.5 } else { 10.0 };
+                    let font_size = if spec.badge_text.len() > 3 { 8.0 } else { 9.5 };
                     let bw = f.measure_text(spec.badge_text, font_size, true);
                     f.draw_text(
                         pixmap,
                         spec.badge_text,
                         bx + (badge_size - bw) / 2.0,
-                        by + badge_size / 2.0 + 3.5,
+                        by + badge_size / 2.0 + 3.0,
                         font_size,
                         Color::from_rgba8(spec.badge_fg.0, spec.badge_fg.1, spec.badge_fg.2, (255.0 * c_alpha) as u8),
                         true,
@@ -569,13 +651,13 @@ impl Card for GameHostCard {
                 }
 
                 // Title and subtitle
-                let tx = bx + badge_size + 9.0;
+                let tx = bx + badge_size + 8.0;
                 f.draw_text(
                     pixmap,
                     spec.title,
                     tx,
-                    tile_rect.top() + 18.0,
-                    11.5,
+                    tile_rect.top() + 16.0,
+                    10.5,
                     Color::from_rgba8(240, 245, 255, (245.0 * c_alpha) as u8),
                     true,
                 );
@@ -583,8 +665,8 @@ impl Card for GameHostCard {
                     pixmap,
                     spec.subtitle,
                     tx,
-                    tile_rect.top() + 33.0,
-                    9.0,
+                    tile_rect.top() + 30.0,
+                    8.5,
                     Color::from_rgba8(160, 175, 195, (190.0 * c_alpha) as u8),
                     false,
                 );
@@ -596,10 +678,12 @@ impl Card for GameHostCard {
                             "Memory" => format!("BEST: {best} moves"),
                             "Reaction" => format!("BEST: {best} ms"),
                             "Runner" => format!("TOP: {best} m"),
+                            "TicTacToe" => format!("WINS: {best}"),
+                            "FlappyBird" => format!("TOP: {best}"),
                             _ => format!("TOP: {best}"),
                         };
                         let badge_color = Color::from_rgba8(150, 165, 185, (180.0 * c_alpha) as u8);
-                        f.draw_text_right(pixmap, &best_str, right_x - 8.0, tile_rect.top() + 18.0, 8.5, badge_color, true);
+                        f.draw_text_right(pixmap, &best_str, right_x - 8.0, tile_rect.top() + 16.0, 8.0, badge_color, true);
                     }
                 }
 
@@ -609,15 +693,15 @@ impl Card for GameHostCard {
                 } else {
                     "[PLAY >]"
                 };
-                let btn_color = if is_hover {
-                    let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
-                    let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
-                    let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
-                    Color::from_rgba8(ar, ag, ab, (240.0 * c_alpha) as u8)
-                } else {
-                    Color::from_rgba8(180, 195, 215, (200.0 * c_alpha) as u8)
-                };
-                f.draw_text_right(pixmap, btn_label, right_x - 8.0, tile_rect.top() + 34.0, 9.5, btn_color, true);
+                let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
+                let ag = (ctx.palette.accent_primary.green() * 255.0) as u8;
+                let ab = (ctx.palette.accent_primary.blue() * 255.0) as u8;
+                let btn_r = (180.0 * (1.0 - hover_amt) + ar as f32 * hover_amt) as u8;
+                let btn_g = (195.0 * (1.0 - hover_amt) + ag as f32 * hover_amt) as u8;
+                let btn_b = (215.0 * (1.0 - hover_amt) + ab as f32 * hover_amt) as u8;
+                let btn_a = (200.0 + 40.0 * hover_amt).min(255.0);
+                let btn_color = Color::from_rgba8(btn_r, btn_g, btn_b, (btn_a * c_alpha) as u8);
+                f.draw_text_right(pixmap, btn_label, right_x - 8.0, tile_rect.top() + 30.0, 8.5 * scale, btn_color, true);
             }
         } else {
             // --- ACTIVE GAME VIEW ---
@@ -625,6 +709,10 @@ impl Card for GameHostCard {
             let is_snake = self.active_game.as_ref().map_or(false, |g| g.name() == "Snake");
             let is_reaction = self.active_game.as_ref().map_or(false, |g| g.name() == "Reaction");
             let is_runner = self.active_game.as_ref().map_or(false, |g| g.name() == "Runner");
+            let is_tictactoe = self.active_game.as_ref().map_or(false, |g| g.name() == "TicTacToe");
+            let is_flappy = self.active_game.as_ref().map_or(false, |g| g.name() == "FlappyBird");
+            let is_tetris = self.active_game.as_ref().map_or(false, |g| g.name() == "Tetris");
+            let is_minesweeper = self.active_game.as_ref().map_or(false, |g| g.name() == "Minesweeper");
 
             let (score, best) = if let Some(ref game) = self.active_game {
                 (game.score(), game.best())
@@ -632,25 +720,48 @@ impl Card for GameHostCard {
                 (0, 0)
             };
 
+            // Center the 246px game board within the card/drawer container
+            let board_x = card_x + (card_w - board::BOARD_SIZE) / 2.0;
+            let active_left_x = board_x;
+            let active_right_x = board_x + board::BOARD_SIZE;
+
             // 1. Header: [< BACK] on left, Score & Best badges on right
-            let is_back_hover = ctx.hovered_action == Some(WidgetAction::GameBack);
-            let back_rect = compute_back_button_rect(left_x, card_y);
+            let back_act = WidgetAction::GameBack;
+            let back_hover = ctx.hover_opacities.get(&back_act).copied().unwrap_or(0.0);
+            let back_scale = ctx.button_press_states.get(&back_act).map(|s| s.scale).unwrap_or(1.0);
+            let back_rect = compute_back_button_rect(active_left_x, card_y);
+
+            let bcx = back_rect.left() + back_rect.width() / 2.0;
+            let bcy = back_rect.top() + back_rect.height() / 2.0;
+            let back_transform = if (back_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(back_scale, 0.0, 0.0, back_scale, bcx * (1.0 - back_scale), bcy * (1.0 - back_scale))
+            } else {
+                Transform::identity()
+            };
+
             if let Some(bp) = build_rounded_rect(back_rect.left(), back_rect.top(), back_rect.width(), back_rect.height(), 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
-                if is_back_hover {
-                    p.set_color_rgba8(255, 255, 255, (24.0 * c_alpha) as u8);
-                } else {
-                    p.set_color_rgba8(255, 255, 255, (10.0 * c_alpha) as u8);
+                let fill_a = 10.0 + 20.0 * back_hover;
+                p.set_color_rgba8(255, 255, 255, (fill_a * c_alpha) as u8);
+                pixmap.fill_path(&bp, &p, FillRule::Winding, back_transform, None);
+
+                if back_hover > 0.02 {
+                    let mut sp = Paint::default();
+                    sp.anti_alias = true;
+                    sp.set_color_rgba8(255, 255, 255, (120.0 * back_hover * c_alpha) as u8);
+                    let mut s = Stroke::default();
+                    s.width = 1.0;
+                    pixmap.stroke_path(&bp, &sp, &s, back_transform, None);
                 }
-                pixmap.fill_path(&bp, &p, FillRule::Winding, Transform::identity(), None);
             }
-            let back_color = if is_back_hover {
-                Color::from_rgba8(255, 255, 255, (250.0 * c_alpha) as u8)
-            } else {
-                Color::from_rgba8(180, 195, 215, (200.0 * c_alpha) as u8)
-            };
-            f.draw_text(pixmap, "[< BACK]", left_x + 8.0, card_y + 22.0, 9.5, back_color, true);
+            let back_color = Color::from_rgba8(
+                (180.0 + 75.0 * back_hover).min(255.0) as u8,
+                (195.0 + 60.0 * back_hover).min(255.0) as u8,
+                (215.0 + 40.0 * back_hover).min(255.0) as u8,
+                ((200.0 + 50.0 * back_hover).min(255.0) * c_alpha) as u8,
+            );
+            f.draw_text(pixmap, "[< BACK]", active_left_x + 8.0, card_y + 22.0, 9.5 * back_scale, back_color, true);
 
             // Timer for Memory Match
             if is_memory {
@@ -661,7 +772,7 @@ impl Card for GameHostCard {
                         let mins = (total_secs / 60).min(99);
                         let secs = total_secs % 60;
                         let time_str = format!("TIME {:02}:{:02}", mins, secs);
-                        f.draw_text(pixmap, &time_str, left_x + 80.0, card_y + 22.0, 9.5, Color::from_rgba8(160, 185, 215, (220.0 * c_alpha) as u8), true);
+                        f.draw_text(pixmap, &time_str, active_left_x + 80.0, card_y + 22.0, 9.5, Color::from_rgba8(160, 185, 215, (220.0 * c_alpha) as u8), true);
                     }
                 }
             }
@@ -685,8 +796,10 @@ impl Card for GameHostCard {
                 format!("BEST {best}")
             };
             let best_w = f.measure_text(&best_str, 9.5, true);
-            let best_x = right_x - best_w - 6.0;
-            if let Some(best_p) = build_rounded_rect(best_x - 6.0, card_y + 6.0, best_w + 12.0, 24.0, 4.0) {
+            let best_pill_w = best_w + 12.0;
+            let best_pill_x = active_right_x - best_pill_w;
+            let best_x = best_pill_x + 6.0;
+            if let Some(best_p) = build_rounded_rect(best_pill_x, card_y + 6.0, best_pill_w, 24.0, 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
                 let ar = (ctx.palette.accent_primary.red() * 255.0) as u8;
@@ -695,7 +808,7 @@ impl Card for GameHostCard {
                 p.set_color_rgba8(ar, ag, ab, (40.0 * c_alpha) as u8);
                 pixmap.fill_path(&best_p, &p, FillRule::Winding, Transform::identity(), None);
             }
-            f.draw_text_right(pixmap, &best_str, right_x, card_y + 22.0, 9.5, Color::from_rgba8(240, 245, 255, (240.0 * c_alpha) as u8), true);
+            f.draw_text(pixmap, &best_str, best_x, card_y + 22.0, 9.5, Color::from_rgba8(240, 245, 255, (240.0 * c_alpha) as u8), true);
 
             // Score / Moves Badge
             let score_str = if is_memory {
@@ -708,12 +821,16 @@ impl Card for GameHostCard {
                 }
             } else if is_runner {
                 format!("{score} m")
+            } else if is_tictactoe {
+                format!("WINS {score}")
             } else {
                 format!("SCORE {score}")
             };
             let score_w = f.measure_text(&score_str, 9.5, true);
-            let score_x = best_x - score_w - 18.0;
-            if let Some(sc_p) = build_rounded_rect(score_x - 6.0, card_y + 6.0, score_w + 12.0, 24.0, 4.0) {
+            let score_pill_w = score_w + 12.0;
+            let score_pill_x = best_pill_x - score_pill_w - 6.0;
+            let score_x = score_pill_x + 6.0;
+            if let Some(sc_p) = build_rounded_rect(score_pill_x, card_y + 6.0, score_pill_w, 24.0, 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
                 p.set_color_rgba8(255, 255, 255, (16.0 * c_alpha) as u8);
@@ -722,7 +839,7 @@ impl Card for GameHostCard {
             f.draw_text(pixmap, &score_str, score_x, card_y + 22.0, 9.5, Color::from_rgba8(210, 225, 245, (220.0 * c_alpha) as u8), true);
 
             // 2. Game Board Canvas: 246 x 246 px
-            let board_rect = compute_board_rect(left_x, card_y);
+            let board_rect = compute_board_rect(board_x, card_y);
 
             if let Some(ref game) = self.active_game {
                 let t_start = Instant::now();
@@ -731,24 +848,42 @@ impl Card for GameHostCard {
             }
 
             // 3. Footer: [RESTART] button and controls reminder
-            let restart_rect = compute_restart_button_rect(left_x, card_y);
-            let is_restart_hover = ctx.hovered_action == Some(WidgetAction::GameRestart);
+            let restart_rect = compute_restart_button_rect(active_left_x, card_y);
+            let restart_act = WidgetAction::GameRestart;
+            let restart_hover = ctx.hover_opacities.get(&restart_act).copied().unwrap_or(0.0);
+            let restart_scale = ctx.button_press_states.get(&restart_act).map(|s| s.scale).unwrap_or(1.0);
+
+            let rcx = restart_rect.left() + restart_rect.width() / 2.0;
+            let rcy = restart_rect.top() + restart_rect.height() / 2.0;
+            let restart_transform = if (restart_scale - 1.0).abs() > 0.002 {
+                Transform::from_row(restart_scale, 0.0, 0.0, restart_scale, rcx * (1.0 - restart_scale), rcy * (1.0 - restart_scale))
+            } else {
+                Transform::identity()
+            };
+
             if let Some(rp) = build_rounded_rect(restart_rect.left(), restart_rect.top(), restart_rect.width(), restart_rect.height(), 4.0) {
                 let mut p = Paint::default();
                 p.anti_alias = true;
-                if is_restart_hover {
-                    p.set_color_rgba8(255, 255, 255, (24.0 * c_alpha) as u8);
-                } else {
-                    p.set_color_rgba8(255, 255, 255, (10.0 * c_alpha) as u8);
+                let fill_a = 10.0 + 20.0 * restart_hover;
+                p.set_color_rgba8(255, 255, 255, (fill_a * c_alpha) as u8);
+                pixmap.fill_path(&rp, &p, FillRule::Winding, restart_transform, None);
+
+                if restart_hover > 0.02 {
+                    let mut sp = Paint::default();
+                    sp.anti_alias = true;
+                    sp.set_color_rgba8(255, 95, 85, (160.0 * restart_hover * c_alpha) as u8);
+                    let mut s = Stroke::default();
+                    s.width = 1.0;
+                    pixmap.stroke_path(&rp, &sp, &s, restart_transform, None);
                 }
-                pixmap.fill_path(&rp, &p, FillRule::Winding, Transform::identity(), None);
             }
-            let restart_color = if is_restart_hover {
-                Color::from_rgba8(255, 95, 85, (240.0 * c_alpha) as u8)
-            } else {
-                Color::from_rgba8(160, 175, 195, (180.0 * c_alpha) as u8)
-            };
-            f.draw_text(pixmap, "[RESTART]", left_x + 8.0, restart_rect.top() + 16.0, 9.0, restart_color, true);
+            let restart_color = Color::from_rgba8(
+                (160.0 + 95.0 * restart_hover).min(255.0) as u8,
+                (175.0 - 80.0 * restart_hover).max(95.0) as u8,
+                (195.0 - 110.0 * restart_hover).max(85.0) as u8,
+                ((180.0 + 60.0 * restart_hover).min(255.0) * c_alpha) as u8,
+            );
+            f.draw_text(pixmap, "[RESTART]", active_left_x + 8.0, restart_rect.top() + 16.0, 9.0 * restart_scale, restart_color, true);
 
             let hint = if is_memory {
                 "Arrows / Enter | Click"
@@ -758,13 +893,21 @@ impl Card for GameHostCard {
                 "Click / Space"
             } else if is_runner {
                 "Space / Up / Tap"
+            } else if is_tictactoe {
+                "Click / 1-9 / Space to Reset"
+            } else if is_flappy {
+                "Space / Up / Tap to Flap"
+            } else if is_tetris {
+                "Arrows / W Rotate / Space Drop"
+            } else if is_minesweeper {
+                "Click / F Flag Mode"
             } else {
                 "Arrows / WASD / Swipe"
             };
             f.draw_text_right(
                 pixmap,
                 hint,
-                right_x,
+                active_right_x,
                 restart_rect.top() + 16.0,
                 9.0,
                 Color::from_rgba8(130, 145, 165, (160.0 * c_alpha) as u8),
@@ -783,7 +926,17 @@ impl Card for GameHostCard {
         if self.is_in_picker {
             let tile_w = card_w - 24.0;
             let tile_rects = compute_tile_rects(left_x, card_y, tile_w);
-            let names = ["2048", "Snake", "Memory", "Reaction", "Runner"];
+            let names = [
+                "2048",
+                "Snake",
+                "Memory",
+                "Reaction",
+                "Runner",
+                "TicTacToe",
+                "FlappyBird",
+                "Tetris",
+                "Minesweeper",
+            ];
 
             for (tile_rect, &name) in tile_rects.iter().zip(names.iter()) {
                 if rect_contains(tile_rect, cx, cy) {
@@ -792,17 +945,19 @@ impl Card for GameHostCard {
             }
         } else {
             // Active game view
-            let back_rect = compute_back_button_rect(left_x, card_y);
+            let board_x = card_x + (card_w - board::BOARD_SIZE) / 2.0;
+            let active_left_x = board_x;
+            let back_rect = compute_back_button_rect(active_left_x, card_y);
             if rect_contains(&back_rect, cx, cy) {
                 return Some(WidgetAction::GameBack);
             }
 
-            let restart_rect = compute_restart_button_rect(left_x, card_y);
+            let restart_rect = compute_restart_button_rect(active_left_x, card_y);
             if rect_contains(&restart_rect, cx, cy) {
                 return Some(WidgetAction::GameRestart);
             }
 
-            let board_rect = compute_board_rect(left_x, card_y);
+            let board_rect = compute_board_rect(board_x, card_y);
 
             // Check overlay buttons if win banner or game over
             if let Some(ref game) = self.active_game {
@@ -810,11 +965,11 @@ impl Card for GameHostCard {
                     let board_w = board_rect.width();
                     let b_y = board_rect.top() + board_w / 2.0 + 8.0;
                     if g2048.show_win_banner {
-                        let b1_rect = Rect::from_xywh(left_x + board_w / 2.0 - 96.0 - 6.0, b_y, 96.0, 26.0).unwrap();
+                        let b1_rect = Rect::from_xywh(board_rect.left() + board_w / 2.0 - 96.0 - 6.0, b_y, 96.0, 26.0).unwrap();
                         if rect_contains(&b1_rect, cx, cy) {
                             return Some(WidgetAction::GameKeepGoing);
                         }
-                        let b2_rect = Rect::from_xywh(left_x + board_w / 2.0 + 6.0, b_y, 80.0, 26.0).unwrap();
+                        let b2_rect = Rect::from_xywh(board_rect.left() + board_w / 2.0 + 6.0, b_y, 80.0, 26.0).unwrap();
                         if rect_contains(&b2_rect, cx, cy) {
                             return Some(WidgetAction::GameRetry);
                         }
@@ -886,6 +1041,22 @@ impl Card for GameHostCard {
                             let best_dist = self.scores.get_best("Runner");
                             Box::new(GameRunner::new(best_dist))
                         }
+                        "TicTacToe" => {
+                            let best_t = self.scores.get_best("TicTacToe");
+                            Box::new(GameTicTacToe::new(best_t))
+                        }
+                        "FlappyBird" => {
+                            let best_f = self.scores.get_best("FlappyBird");
+                            Box::new(GameFlappy::new(best_f))
+                        }
+                        "Tetris" => {
+                            let best_tet = self.scores.get_best("Tetris").unwrap_or(0);
+                            Box::new(GameTetris::new(best_tet))
+                        }
+                        "Minesweeper" => {
+                            let best_min = self.scores.get_best("Minesweeper").unwrap_or(0);
+                            Box::new(GameMinesweeper::new(best_min))
+                        }
                         _ => {
                             let best = self.scores.get_best("2048").unwrap_or(0);
                             Box::new(Game2048::new(best))
@@ -912,6 +1083,7 @@ impl Card for GameHostCard {
                 self.wake_due = None;
             }
             WidgetAction::GameRestart | WidgetAction::GameRetry => {
+                self.has_keyboard_focus = true;
                 if let Some(ref mut game) = self.active_game {
                     game.restart();
                     self.update_schedule(Instant::now());
@@ -919,6 +1091,7 @@ impl Card for GameHostCard {
                 self.pending_save_scores = true;
             }
             WidgetAction::GameKeepGoing => {
+                self.has_keyboard_focus = true;
                 if let Some(ref mut game) = self.active_game {
                     if let Some(g2048) = game.as_any_mut_2048() {
                         g2048.dismiss_win_banner();
@@ -957,6 +1130,7 @@ impl Card for GameHostCard {
                 self.pending_save_scores = true;
             }
             if handled {
+                self.has_keyboard_focus = true;
                 self.update_schedule(Instant::now());
             }
             handled
@@ -1062,6 +1236,30 @@ impl<T: Game + ?Sized> Game for Box<T> {
     fn as_any_mut_runner(&mut self) -> Option<&mut GameRunner> {
         (**self).as_any_mut_runner()
     }
+    fn as_any_tictactoe(&self) -> Option<&GameTicTacToe> {
+        (**self).as_any_tictactoe()
+    }
+    fn as_any_mut_tictactoe(&mut self) -> Option<&mut GameTicTacToe> {
+        (**self).as_any_mut_tictactoe()
+    }
+    fn as_any_flappy(&self) -> Option<&GameFlappy> {
+        (**self).as_any_flappy()
+    }
+    fn as_any_mut_flappy(&mut self) -> Option<&mut GameFlappy> {
+        (**self).as_any_mut_flappy()
+    }
+    fn as_any_tetris(&self) -> Option<&GameTetris> {
+        (**self).as_any_tetris()
+    }
+    fn as_any_mut_tetris(&mut self) -> Option<&mut GameTetris> {
+        (**self).as_any_mut_tetris()
+    }
+    fn as_any_minesweeper(&self) -> Option<&GameMinesweeper> {
+        (**self).as_any_minesweeper()
+    }
+    fn as_any_mut_minesweeper(&mut self) -> Option<&mut GameMinesweeper> {
+        (**self).as_any_mut_minesweeper()
+    }
 }
 
 impl GameHostCard {
@@ -1069,7 +1267,8 @@ impl GameHostCard {
         if self.is_in_picker {
             return false;
         }
-        let board_rect = compute_board_rect(rect.left() + 12.0, rect.top());
+        let board_x = rect.left() + (rect.width() - board::BOARD_SIZE) / 2.0;
+        let board_rect = compute_board_rect(board_x, rect.top());
         if let Some(ref mut game) = self.active_game {
             let handled = game.on_pointer(action, pos, &board_rect);
             let name = game.name();
@@ -1088,6 +1287,7 @@ impl GameHostCard {
                 self.pending_save_scores = true;
             }
             if handled {
+                self.has_keyboard_focus = true;
                 self.update_schedule(Instant::now());
             }
             handled
@@ -1347,19 +1547,19 @@ mod tests {
         use crate::widgets::layout::MIN_DRAWER_HEIGHT;
 
         let mut card = GameHostCard::new();
-        // 1. In picker mode: height is 300px (5 compact tiles)
+        // 1. In picker mode: height is 350px (6 compact tiles)
         assert!(card.is_in_picker);
-        assert_eq!(card.height(), 300.0);
+        assert_eq!(card.height(), 442.0);
 
         // 2. Active game mode: height is 342px
         card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &Rect::from_xywh(0.0, 0.0, 246.0, 300.0).unwrap());
         assert!(!card.is_in_picker);
         assert_eq!(card.height(), 342.0);
 
-        // 3. Dynamic drawer height respects MIN_DRAWER_HEIGHT
+        // 3. Dynamic drawer height grows for 9-game picker (442 + 66 chrome = 508)
         let mut drawer = WidgetsDrawer::new();
         drawer.switch_page(Page::Fun);
-        assert_eq!(drawer.compute_page_height(Page::Fun), MIN_DRAWER_HEIGHT);
+        assert_eq!(drawer.compute_page_height(Page::Fun), 508.0);
 
         // 4. Scrolling with a short drawer (e.g. content 342, viewport 200)
         let max_scroll = Layout::clamp_scroll(500.0, 342.0, 200.0);
@@ -1377,38 +1577,48 @@ mod tests {
     #[test]
     fn test_hit_testing_uses_layout_rects() {
         let mut card = GameHostCard::new();
-        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 300.0).unwrap();
+        let rect = Rect::from_xywh(60.0, 100.0, 246.0, 350.0).unwrap();
 
-        // Picker hit-testing with compute_tile_rects:
-        // Tile 0 (2048): y=126..174
+        // Picker hit-testing with compute_tile_rects (7 tiles, h=41, gap=5):
+        // Tile 0 (2048): y=125..166
         assert_eq!(
-            card.hit_test(&rect, (100.0, 150.0)),
+            card.hit_test(&rect, (100.0, 145.0)),
             Some(WidgetAction::LaunchGame("2048"))
         );
-        // Tile 1 (Snake): y=180..228
+        // Tile 1 (Snake): y=171..212
         assert_eq!(
-            card.hit_test(&rect, (100.0, 200.0)),
+            card.hit_test(&rect, (100.0, 190.0)),
             Some(WidgetAction::LaunchGame("Snake"))
         );
-        // Tile 2 (Memory): y=234..282
+        // Tile 2 (Memory): y=217..258
         assert_eq!(
-            card.hit_test(&rect, (100.0, 250.0)),
+            card.hit_test(&rect, (100.0, 235.0)),
             Some(WidgetAction::LaunchGame("Memory"))
         );
-        // Tile 3 (Reaction): y=288..336
+        // Tile 3 (Reaction): y=263..304
         assert_eq!(
-            card.hit_test(&rect, (100.0, 300.0)),
+            card.hit_test(&rect, (100.0, 280.0)),
             Some(WidgetAction::LaunchGame("Reaction"))
         );
-        // Tile 4 (Runner): y=342..390
+        // Tile 4 (Runner): y=309..350
         assert_eq!(
-            card.hit_test(&rect, (100.0, 360.0)),
+            card.hit_test(&rect, (100.0, 325.0)),
             Some(WidgetAction::LaunchGame("Runner"))
+        );
+        // Tile 5 (TicTacToe): y=355..396
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 375.0)),
+            Some(WidgetAction::LaunchGame("TicTacToe"))
+        );
+        // Tile 6 (FlappyBird): y=401..442
+        assert_eq!(
+            card.hit_test(&rect, (100.0, 420.0)),
+            Some(WidgetAction::LaunchGame("FlappyBird"))
         );
         // Outside tile returns None
         assert_eq!(card.hit_test(&rect, (65.0, 110.0)), None);
-        // Gap between Tile 0 and 1: y=177
-        assert_eq!(card.hit_test(&rect, (100.0, 177.0)), None);
+        // Gap between Tile 0 and 1: y=168
+        assert_eq!(card.hit_test(&rect, (100.0, 168.0)), None);
 
         // Switch to active game view
         card.on_event(WidgetAction::LaunchGame("2048"), 0.0, &rect);
@@ -1428,22 +1638,26 @@ mod tests {
     }
 
     #[test]
-    fn test_five_tile_picker_layout_and_hit_testing() {
+    fn test_seven_tile_picker_layout_and_hit_testing() {
         let card = GameHostCard::new();
-        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 300.0).unwrap();
-        // Gap between Tile 0 and 1: y = 177 (tile 0 ends at 174, tile 1 starts at 180)
-        assert_eq!(card.hit_test(&rect, (100.0, 177.0)), None);
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 350.0).unwrap();
+        // Gap between Tile 0 and 1: y = 168 (tile 0 ends at 166, tile 1 starts at 171)
+        assert_eq!(card.hit_test(&rect, (100.0, 168.0)), None);
 
         // Hit Tile 0 (2048)
-        assert_eq!(card.hit_test(&rect, (120.0, 150.0)), Some(WidgetAction::LaunchGame("2048")));
+        assert_eq!(card.hit_test(&rect, (120.0, 145.0)), Some(WidgetAction::LaunchGame("2048")));
         // Hit Tile 1 (Snake)
-        assert_eq!(card.hit_test(&rect, (120.0, 200.0)), Some(WidgetAction::LaunchGame("Snake")));
+        assert_eq!(card.hit_test(&rect, (120.0, 190.0)), Some(WidgetAction::LaunchGame("Snake")));
         // Hit Tile 2 (Memory)
-        assert_eq!(card.hit_test(&rect, (120.0, 250.0)), Some(WidgetAction::LaunchGame("Memory")));
+        assert_eq!(card.hit_test(&rect, (120.0, 235.0)), Some(WidgetAction::LaunchGame("Memory")));
         // Hit Tile 3 (Reaction)
-        assert_eq!(card.hit_test(&rect, (120.0, 300.0)), Some(WidgetAction::LaunchGame("Reaction")));
+        assert_eq!(card.hit_test(&rect, (120.0, 280.0)), Some(WidgetAction::LaunchGame("Reaction")));
         // Hit Tile 4 (Runner)
-        assert_eq!(card.hit_test(&rect, (120.0, 360.0)), Some(WidgetAction::LaunchGame("Runner")));
+        assert_eq!(card.hit_test(&rect, (120.0, 325.0)), Some(WidgetAction::LaunchGame("Runner")));
+        // Hit Tile 5 (TicTacToe)
+        assert_eq!(card.hit_test(&rect, (120.0, 375.0)), Some(WidgetAction::LaunchGame("TicTacToe")));
+        // Hit Tile 6 (FlappyBird)
+        assert_eq!(card.hit_test(&rect, (120.0, 420.0)), Some(WidgetAction::LaunchGame("FlappyBird")));
     }
 
     #[test]
@@ -1540,5 +1754,93 @@ mod tests {
         // Win banner and Game Over overlay buttons: 96x26 px (height >= 24px requirement)
         let overlay_btn_h = 26.0;
         assert!(overlay_btn_h >= 24.0, "Overlay action button hit area must be >= 24px high");
+    }
+
+    #[test]
+    fn test_active_game_board_centered_in_drawer_container() {
+        use crate::widgets::{layout::DRAWER_PADDING, DRAWER_WIDTH};
+
+        let drawer_x = 60.0;
+        let card_x = drawer_x + DRAWER_PADDING;
+        let card_w = DRAWER_WIDTH - 2.0 * DRAWER_PADDING; // 250.0
+
+        let board_x = card_x + (card_w - board::BOARD_SIZE) / 2.0;
+        let board_right = board_x + board::BOARD_SIZE;
+        let drawer_right = drawer_x + DRAWER_WIDTH;
+
+        let left_margin = board_x - drawer_x;
+        let right_margin = drawer_right - board_right;
+
+        assert_eq!(left_margin, 12.0, "Game board left margin in drawer must be 12px");
+        assert_eq!(right_margin, 12.0, "Game board right margin in drawer must be 12px");
+        assert_eq!(left_margin, right_margin, "Game board must be horizontally centered in drawer");
+
+        // Verify hit-test and pointer forwarding agree with centered board_x
+        let mut card = GameHostCard::new();
+        let runtime_card_rect = Rect::from_xywh(card_x, 100.0, card_w, 348.0).unwrap();
+        card.on_event(WidgetAction::LaunchGame("Runner"), 0.0, &runtime_card_rect);
+
+        // Back button on centered active game
+        let back_rect = compute_back_button_rect(board_x, 100.0);
+        assert_eq!(back_rect.left(), board_x);
+        assert_eq!(card.hit_test(&runtime_card_rect, (board_x + 10.0, 118.0)), Some(WidgetAction::GameBack));
+
+        // Restart button on centered active game
+        let restart_rect = compute_restart_button_rect(board_x, 100.0);
+        assert_eq!(restart_rect.left(), board_x);
+        assert_eq!(card.hit_test(&runtime_card_rect, (board_x + 10.0, restart_rect.top() + 10.0)), Some(WidgetAction::GameRestart));
+    }
+
+    #[test]
+    fn test_host_launch_tictactoe() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 350.0).unwrap();
+
+        // Launch TicTacToe
+        card.on_event(WidgetAction::LaunchGame("TicTacToe"), 0.0, &rect);
+        assert!(!card.is_in_picker);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "TicTacToe");
+
+        // Forward a click to center cell (cell 4)
+        let board_x = 50.0 + (250.0 - board::BOARD_SIZE) / 2.0;
+        let board_rect = compute_board_rect(board_x, 100.0);
+        let cell4_rect = GameTicTacToe::compute_cell_rect(&board_rect, 4);
+        let cx = cell4_rect.left() + 5.0;
+        let cy = cell4_rect.top() + 5.0;
+
+        assert!(card.forward_pointer(PointerAction::Down, (cx, cy), &rect));
+        let ttt = card.active_game.as_ref().unwrap().as_any_tictactoe().unwrap();
+        assert_eq!(ttt.board[4], Some(game_tictactoe::Player::X));
+        assert_eq!(ttt.current_turn, game_tictactoe::Player::O);
+
+        // Step game: establish last_update baseline, then advance past thinking timer
+        let now = Instant::now();
+        card.step_game(now);
+        card.step_game(now + Duration::from_millis(200));
+        let ttt = card.active_game.as_ref().unwrap().as_any_tictactoe().unwrap();
+        assert_eq!(ttt.current_turn, game_tictactoe::Player::X);
+        let ai_moves = ttt.board.iter().filter(|c| **c == Some(game_tictactoe::Player::O)).count();
+        assert_eq!(ai_moves, 1);
+    }
+
+    #[test]
+    fn test_host_launch_flappy() {
+        let mut card = GameHostCard::new();
+        let rect = Rect::from_xywh(50.0, 100.0, 250.0, 350.0).unwrap();
+
+        // Launch FlappyBird
+        card.on_event(WidgetAction::LaunchGame("FlappyBird"), 0.0, &rect);
+        assert!(!card.is_in_picker);
+        assert_eq!(card.active_game.as_ref().unwrap().name(), "FlappyBird");
+
+        // Forward a click to flap
+        let board_x = 50.0 + (250.0 - board::BOARD_SIZE) / 2.0;
+        let cx = board_x + 50.0;
+        let cy = 100.0 + 50.0;
+
+        assert!(card.forward_pointer(PointerAction::Down, (cx, cy), &rect));
+        let flappy = card.active_game.as_ref().unwrap().as_any_flappy().unwrap();
+        assert_eq!(flappy.state, game_flappy::FlappyState::Playing);
+        assert_eq!(flappy.bird_vy, game_flappy::FLAP_VELOCITY);
     }
 }

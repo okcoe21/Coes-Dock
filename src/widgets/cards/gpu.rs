@@ -33,6 +33,7 @@ impl GpuCard {
         self.busy_pct = busy_pct;
 
         if let Some(pct) = busy_pct {
+            self.animated_busy = (pct / 100.0).clamp(0.0, 1.0);
             if push_sparkline {
                 self.sparkline_buffer.push(pct);
                 self.generation = self.generation.wrapping_add(1);
