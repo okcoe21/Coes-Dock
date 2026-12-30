@@ -1,0 +1,68 @@
+{
+  "ui": {
+    "close_after_action": false
+  },
+  "pinned_apps": [
+    {
+      "id": "browser",
+      "name": "Browser",
+      "icon": "firefox",
+      "command": ["firefox"],
+      "classes": ["firefox", "org.mozilla.firefox"]
+    },
+    {
+      "id": "files",
+      "name": "Files",
+      "icon": "system-file-manager",
+      "command": ["dolphin"],
+      "classes": ["dolphin", "org.kde.dolphin", "org.gnome.nautilus", "thunar"]
+    },
+    {
+      "id": "terminal",
+      "name": "Terminal",
+      "icon": "utilities-terminal",
+      "command": ["kitty"],
+      "classes": ["kitty", "alacritty", "foot", "konsole"]
+    }
+  ],
+  "quick": {
+    "actions": [
+      { "icon": "screenshot", "label": "SCREENSHOT", "command": ["grim"] },
+      { "icon": "search", "label": "LAUNCHER", "command": ["fuzzel"] },
+      { "icon": "terminal", "label": "TERMINAL", "command": ["kitty"] },
+      { "icon": "lock", "label": "LOCK", "command": ["loginctl", "lock-session"] }
+    ]
+  },
+  "cards": {
+    "hidden": [],
+    "toggles": ["wifi", "bluetooth", "nightlight", "airplane"]
+  },
+  "thresholds": {
+    "cpu": { "elevated": 60.0, "high": 85.0 },
+    "ram": { "elevated": 60.0, "high": 85.0 },
+    "battery": { "elevated": 30.0, "high": 15.0 },
+    "temp": { "elevated": 75.0, "high": 85.0 }
+  },
+  "stats": {
+    "interval_ms": 1000
+  },
+  "notif": {
+    "max_history": 50,
+    "persist": true,
+    "max_age_days": 7
+  },
+  "weather": {
+    "latitude": null,
+    "longitude": null,
+    "units": "metric",
+    "location": null
+  },
+  "calendar": {
+    "ics_path": null,
+    "source": null
+  },
+  "games": {
+    "frame_cap": 30,
+    "snake_wrap": false
+  }
+}
