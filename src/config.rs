@@ -377,11 +377,16 @@ impl Config {
             })
             .unwrap_or_default();
 
-        let pinned_apps: Option<Vec<PinnedAppConfig>> = value.get("pinned_apps").and_then(|v| {
-            serde_json::from_value(v.clone())
-                .map_err(|e| eprintln!("[CONFIG] Type error in 'pinned_apps' section: {e}; using auto-detected defaults"))
-                .ok()
-        });
+        let pinned_apps: Option<Vec<PinnedAppConfig>> = value
+            .get("pinned_apps")
+            .filter(|v| !v.is_null())
+            .and_then(|v| {
+                serde_json::from_value(v.clone())
+                    .map_err(|e| {
+                        eprintln!("[CONFIG] Type error in 'pinned_apps' section: {e}; using auto-detected defaults")
+                    })
+                    .ok()
+            });
 
         let mut config = Config {
             ui,
