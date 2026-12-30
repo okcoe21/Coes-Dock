@@ -1087,28 +1087,143 @@ fn matches_pinned(window_class: &str, match_classes: &[String]) -> bool {
     })
 }
 
-fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
-    let direct = PathBuf::from(app_class);
-    if direct.is_file() {
-        return Some(direct);
-    }
+struct DesktopIconEntry {
+    stem_lower: String,
+    last_seg_lower: String,
+    wm_class_lower: String,
+    name_lower: String,
+    icon: String,
+}
 
+fn desktop_icon_index() -> &'static [DesktopIconEntry] {
+    static INDEX: std::sync::OnceLock<Vec<DesktopIconEntry>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(home_dir) = paths::home_dir() {
+            let data_home = std::env::var_os("XDG_DATA_HOME")
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home_dir.join(".local/share"));
+            dirs.push(data_home.join("applications"));
+            dirs.push(data_home.join("flatpak/exports/share/applications"));
+        }
+        let data_dirs_raw = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+        for base in data_dirs_raw.split(':').filter(|s| !s.is_empty()) {
+            dirs.push(PathBuf::from(base).join("applications"));
+        }
+        // Always include Flatpak system exports and Snap even if XDG_DATA_DIRS is stripped
+        for extra in [
+            "/var/lib/flatpak/exports/share/applications",
+            "/var/lib/snapd/desktop/applications",
+            "/usr/local/share/applications",
+            "/usr/share/applications",
+        ] {
+            let p = PathBuf::from(extra);
+            if !dirs.contains(&p) {
+                dirs.push(p);
+            }
+        }
+
+        let mut entries = Vec::new();
+        for dir in dirs {
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let path = ent.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Ok(content) = std::fs::read_to_string(&path) else {
+                    continue;
+                };
+                let stem_lower = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let last_seg_lower = stem_lower
+                    .split('.')
+                    .last()
+                    .unwrap_or(&stem_lower)
+                    .to_string();
+                let mut in_entry = false;
+                let mut icon = None;
+                let mut wm_class = String::new();
+                let mut name = String::new();
+                for line in content.lines() {
+                    let t = line.trim();
+                    if t == "[Desktop Entry]" {
+                        in_entry = true;
+                        continue;
+                    }
+                    if t.starts_with('[') && t.ends_with(']') {
+                        if in_entry {
+                            break;
+                        }
+                        continue;
+                    }
+                    if !in_entry {
+                        continue;
+                    }
+                    if let Some(val) = t.strip_prefix("Icon=") {
+                        let v = val.trim();
+                        if !v.is_empty() {
+                            icon = Some(v.to_string());
+                        }
+                    } else if let Some(val) = t.strip_prefix("StartupWMClass=") {
+                        wm_class = val.trim().to_lowercase();
+                    } else if let Some(val) = t.strip_prefix("Name=") {
+                        if name.is_empty() {
+                            name = val.trim().to_lowercase();
+                        }
+                    }
+                }
+                if let Some(icon) = icon {
+                    entries.push(DesktopIconEntry {
+                        stem_lower,
+                        last_seg_lower,
+                        wm_class_lower: wm_class,
+                        name_lower: name,
+                        icon,
+                    });
+                }
+            }
+        }
+        entries
+    })
+}
+
+fn resolve_icons_from_desktop(app_class: &str) -> Vec<String> {
     let lower = app_class.to_lowercase();
-    let candidates = [
-        app_class.to_string(),
-        lower.clone(),
-        lower.replace("org.kde.", ""),
-        lower.replace("org.gnome.", ""),
-        format!("org.kde.{}", lower),
-        lower.split('-').next().unwrap_or(&lower).to_string(),
-        lower.split('.').last().unwrap_or(&lower).to_string(),
-    ];
+    let last_seg = lower.split('.').last().unwrap_or(&lower);
+    let idx = desktop_icon_index();
+    let mut exact = Vec::new();
+    let mut wm = Vec::new();
+    let mut seg = Vec::new();
+    for e in idx {
+        if e.stem_lower == lower {
+            exact.push(e.icon.clone());
+        } else if !e.wm_class_lower.is_empty() && e.wm_class_lower == lower {
+            wm.push(e.icon.clone());
+        } else if e.last_seg_lower == lower || e.last_seg_lower == last_seg || e.name_lower == lower {
+            seg.push(e.icon.clone());
+        }
+    }
+    exact.extend(wm);
+    exact.extend(seg);
+    exact
+}
 
+fn collect_icon_dirs() -> Vec<PathBuf> {
     let mut icon_dirs: Vec<PathBuf> = Vec::new();
     // 1. User-overridable icons directory (drop `<name>.svg` or `<name>.png` here to replace any icon)
     icon_dirs.push(paths::icons_dir());
 
-    // 2. XDG_DATA_HOME / ~/.local/share icons (including Flatpak exports)
+    // 2. XDG_DATA_HOME / ~/.local/share icons (including Flatpak user exports)
     if let Some(home_dir) = paths::home_dir() {
         let data_home = std::env::var_os("XDG_DATA_HOME")
             .filter(|p| !p.is_empty())
@@ -1125,6 +1240,7 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
             "flatpak/exports/share/icons/hicolor/scalable/apps",
             "flatpak/exports/share/icons/hicolor/256x256/apps",
             "flatpak/exports/share/icons/hicolor/128x128/apps",
+            "flatpak/exports/share/icons/hicolor/64x64/apps",
             "flatpak/exports/share/icons/hicolor/48x48/apps",
         ] {
             icon_dirs.push(data_home.join(sub));
@@ -1132,87 +1248,195 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
         icon_dirs.push(home_dir.join(".config/heroic/icons"));
     }
 
-    // 3. XDG_DATA_DIRS (supports NixOS, Flatpak, Guix, Fedora, Debian, Arch, etc.)
-    let data_dirs_raw = std::env::var("XDG_DATA_DIRS")
+    // 3. XDG_DATA_DIRS + unconditional Flatpak system & Snap export dirs
+    let mut base_dirs: Vec<String> = std::env::var("XDG_DATA_DIRS")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string())
+        .split(':')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+    for extra in [
+        "/var/lib/flatpak/exports/share",
+        "/var/lib/snapd/desktop",
+        "/usr/local/share",
+        "/usr/share",
+    ] {
+        if !base_dirs.iter().any(|b| b == extra) {
+            base_dirs.push(extra.to_string());
+        }
+    }
+
     let theme_subdirs = [
+        "icons/hicolor/scalable/apps",
+        "icons/hicolor/128x128/apps",
+        "icons/hicolor/256x256/apps",
+        "icons/hicolor/64x64/apps",
         "icons/hicolor/48x48/apps",
         "icons/breeze/apps/48",
         "icons/breeze-dark/apps/48",
-        "icons/Adwaita/48x48/apps",
         "icons/Adwaita/scalable/apps",
+        "icons/Adwaita/48x48/apps",
         "icons/Papirus/48x48/apps",
         "icons/Papirus-Dark/48x48/apps",
-        "icons/hicolor/scalable/apps",
         "icons/hicolor/32x32/apps",
-        "icons/hicolor/64x64/apps",
-        "icons/hicolor/128x128/apps",
-        "icons/hicolor/256x256/apps",
+        "icons",
         "pixmaps",
     ];
-    for base in data_dirs_raw.split(':').filter(|s| !s.is_empty()) {
+    for base in &base_dirs {
         let base_path = PathBuf::from(base);
         for sub in &theme_subdirs {
             icon_dirs.push(base_path.join(sub));
         }
     }
+    icon_dirs
+}
 
+fn find_app_icon_paths(app_class: &str) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let direct = PathBuf::from(app_class);
+    if direct.is_file() {
+        found.push(direct);
+        return found;
+    }
+
+    let lower = app_class.to_lowercase();
+    let mut candidates: Vec<String> = Vec::new();
+    // 1. Always check user override name directly first
+    candidates.push(app_class.to_string());
+    // 2. Resolve exact Icon= name/path from .desktop entries (fixes Flatpak/case/StartupWMClass mismatch)
+    for icon in resolve_icons_from_desktop(app_class) {
+        let p = PathBuf::from(&icon);
+        if p.is_file() {
+            if !found.contains(&p) {
+                found.push(p);
+            }
+        } else if !candidates.contains(&icon) {
+            candidates.push(icon);
+        }
+    }
+    // 3. Common normalized name variants
+    for v in [
+        lower.clone(),
+        lower.replace("org.kde.", ""),
+        lower.replace("org.gnome.", ""),
+        format!("org.kde.{}", lower),
+        lower.split('-').next().unwrap_or(&lower).to_string(),
+        lower.split('.').last().unwrap_or(&lower).to_string(),
+    ] {
+        if !v.is_empty() && !candidates.contains(&v) {
+            candidates.push(v);
+        }
+    }
+
+    let icon_dirs = collect_icon_dirs();
+
+    // Fast exact match across all dirs (SVG/PNG preferred)
     for name in &candidates {
         for dir in &icon_dirs {
             for ext in &[".svg", ".png", ".jpg", ".jpeg", ".ico"] {
                 let p = dir.join(format!("{name}{ext}"));
-                if p.exists() {
-                    return Some(p);
+                if p.is_file() && !found.contains(&p) {
+                    found.push(p);
                 }
             }
             let direct_p = dir.join(name);
-            if direct_p.exists() && direct_p.is_file() {
-                return Some(direct_p);
+            if direct_p.is_file() && !found.contains(&direct_p) {
+                found.push(direct_p);
             }
         }
     }
-    None
+
+    // Case-insensitive fallback if exact lookup found nothing (e.g. "sober" vs "org.vinegarhq.Sober.svg")
+    if found.is_empty() {
+        let target_lower: Vec<String> = candidates.iter().map(|c| c.to_lowercase()).collect();
+        for dir in &icon_dirs {
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| e.to_lowercase())
+                    .unwrap_or_default();
+                if !matches!(ext.as_str(), "svg" | "png" | "jpg" | "jpeg" | "ico") {
+                    continue;
+                }
+                let stem = p
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_lowercase();
+                let last_seg = stem.split('.').last().unwrap_or(&stem);
+                if target_lower.iter().any(|t| t == &stem || t == last_seg) && !found.contains(&p) {
+                    found.push(p);
+                }
+            }
+            if !found.is_empty() {
+                break;
+            }
+        }
+    }
+
+    found
+}
+
+#[cfg(test)]
+fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
+    find_app_icon_paths(app_class).into_iter().next()
 }
 
 fn load_app_pixmap(app_class: &str) -> Option<tiny_skia::Pixmap> {
-    let path = find_app_icon_path(app_class)?;
-    let ext = path.extension()?.to_str()?.to_lowercase();
-
-    if ext == "svg" {
-        if let Ok(data) = std::fs::read(&path) {
-            let opt = resvg::usvg::Options::default();
-            if let Ok(tree) = resvg::usvg::Tree::from_data(&data, &opt) {
-                let target_w = 28;
-                let target_h = 28;
-                let mut pixmap = tiny_skia::Pixmap::new(target_w, target_h)?;
-                let sx = target_w as f32 / tree.size().width();
-                let sy = target_h as f32 / tree.size().height();
-                let transform = Transform::from_scale(sx, sy);
-                resvg::render(&tree, transform, &mut pixmap.as_mut());
-                return Some(pixmap);
-            }
-        }
-    } else if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "ico" {
-        let decoded = if let Ok(reader) = image::ImageReader::open(&path) {
-            reader.with_guessed_format().ok().and_then(|r| r.decode().ok())
-        } else {
-            None
+    for path in find_app_icon_paths(app_class) {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()) else {
+            continue;
         };
 
-        if let Some(img) = decoded {
-            let resized = img.resize_exact(28, 28, image::imageops::FilterType::Triangle).to_rgba8();
-            let mut pixmap = tiny_skia::Pixmap::new(28, 28)?;
-            for (x, y, pixel) in resized.enumerate_pixels() {
-                let p = PremultipliedColorU8::from_rgba(pixel[0], pixel[1], pixel[2], pixel[3])
-                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
-                pixmap.pixels_mut()[(y * 28 + x) as usize] = p;
+        if ext == "svg" {
+            if let Ok(data) = std::fs::read(&path) {
+                let opt = resvg::usvg::Options::default();
+                if let Ok(tree) = resvg::usvg::Tree::from_data(&data, &opt) {
+                    let target_w = 28;
+                    let target_h = 28;
+                    if let Some(mut pixmap) = tiny_skia::Pixmap::new(target_w, target_h) {
+                        let w = tree.size().width();
+                        let h = tree.size().height();
+                        if w > 0.0 && h > 0.0 {
+                            let sx = target_w as f32 / w;
+                            let sy = target_h as f32 / h;
+                            let transform = Transform::from_scale(sx, sy);
+                            resvg::render(&tree, transform, &mut pixmap.as_mut());
+                            return Some(pixmap);
+                        }
+                    }
+                }
             }
-            return Some(pixmap);
+        } else if ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "ico" {
+            let decoded = if let Ok(reader) = image::ImageReader::open(&path) {
+                reader.with_guessed_format().ok().and_then(|r| r.decode().ok())
+            } else {
+                None
+            };
+
+            if let Some(img) = decoded {
+                let resized = img.resize_exact(28, 28, image::imageops::FilterType::Triangle).to_rgba8();
+                if let Some(mut pixmap) = tiny_skia::Pixmap::new(28, 28) {
+                    for (x, y, pixel) in resized.enumerate_pixels() {
+                        let p = PremultipliedColorU8::from_rgba(pixel[0], pixel[1], pixel[2], pixel[3])
+                            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+                        pixmap.pixels_mut()[(y * 28 + x) as usize] = p;
+                    }
+                    return Some(pixmap);
+                }
+            }
         }
     }
-
     None
 }
 
@@ -4995,6 +5219,14 @@ mod tests {
             let px = pixmap.unwrap();
             assert_eq!(px.width(), 28);
             assert_eq!(px.height(), 28);
+        }
+        if std::path::Path::new("/var/lib/flatpak/exports/share/applications/org.vinegarhq.Sober.desktop").exists() {
+            for alias in ["sober", "org.vinegarhq.Sober"] {
+                let p = find_app_icon_path(alias);
+                println!("{alias} icon path: {:?}", p);
+                assert!(p.is_some(), "{alias} icon path should resolve via .desktop / Flatpak exports");
+                assert!(load_app_pixmap(alias).is_some(), "{alias} pixmap should render");
+            }
         }
     }
 
