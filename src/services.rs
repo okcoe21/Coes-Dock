@@ -2586,7 +2586,21 @@ mod tests {
         let services = Services::new().expect("Failed to initialize services");
         let (tx, rx) = std::sync::mpsc::channel();
 
-        // Spawn multiple jobs with the same key rapidly
+        // Hold the worker busy on the first job so subsequent queued jobs deterministically coalesce
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        {
+            let tx_clone = tx.clone();
+            services.spawn("coalesce_blocker", move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                let _ = tx_clone;
+                Box::new(0i32)
+            });
+        }
+        let _ = started_rx.recv_timeout(Duration::from_secs(2));
+
+        // Spawn multiple jobs with the same key while worker is busy
         for i in 0..5 {
             let tx_clone = tx.clone();
             services.spawn("coalesce_test", move || {
@@ -2594,6 +2608,7 @@ mod tests {
                 Box::new(i)
             });
         }
+        let _ = release_tx.send(());
 
         // Wait a short time for workers to process
         std::thread::sleep(Duration::from_millis(100));
