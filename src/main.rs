@@ -1408,15 +1408,14 @@ fn tint_pixmap_to_palette(src: &tiny_skia::Pixmap, palette: &NeobrutalistPalette
     let sg = palette.accent_secondary.green();
     let sb = palette.accent_secondary.blue();
 
-    // Subtle lifted highlight keeps icons crisp on dark docks
-    let hr = pr * 0.55 + 0.45;
-    let hg = pg * 0.55 + 0.45;
-    let hb = pb * 0.55 + 0.45;
+    // Keep full contrast so internal icon details (eyes, swirls, logos) never wash out into blobs
+    let hr = (pr * 0.85 + 0.15).clamp(0.0, 1.0);
+    let hg = (pg * 0.85 + 0.15).clamp(0.0, 1.0);
+    let hb = (pb * 0.85 + 0.15).clamp(0.0, 1.0);
 
-    // Deepened shadow preserves internal contrast inside icons
-    let dr = sr * 0.35;
-    let dg = sg * 0.35;
-    let db = sb * 0.35;
+    let dr = sr * 0.18;
+    let dg = sg * 0.18;
+    let db = sb * 0.18;
 
     for (dst_px, src_px) in out.pixels_mut().iter_mut().zip(src.pixels().iter()) {
         let a = src_px.alpha();
@@ -1429,15 +1428,15 @@ fn tint_pixmap_to_palette(src: &tiny_skia::Pixmap, palette: &NeobrutalistPalette
         let g = (src_px.green() as f32 / 255.0 / af).clamp(0.0, 1.0);
         let b = (src_px.blue() as f32 / 255.0 / af).clamp(0.0, 1.0);
 
-        // Perceptual luminance with gentle lift so dark app icons stay visible
+        // Contrast-preserving perceptual luminance
         let lum = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 1.0);
-        let t = (0.22 + 0.78 * lum.powf(0.85)).clamp(0.0, 1.0);
+        let t = lum.powf(1.35).clamp(0.0, 1.0);
 
-        let (tr, tg, tb) = if t < 0.55 {
-            let k = t / 0.55;
+        let (tr, tg, tb) = if t < 0.65 {
+            let k = t / 0.65;
             (dr + (pr - dr) * k, dg + (pg - dg) * k, db + (pb - db) * k)
         } else {
-            let k = (t - 0.55) / 0.45;
+            let k = (t - 0.65) / 0.35;
             (pr + (hr - pr) * k, pg + (hg - pg) * k, pb + (hb - pb) * k)
         };
 
@@ -2483,6 +2482,9 @@ impl CurvedSidebar {
         if app_class == "widgets" || self.icon_cache.contains_key(app_class) {
             return;
         }
+        // In default "dynamic" mode, pinned apps use the crisp built-in vector glyphs
+        // (which already match the live wallpaper palette), while unpinned running apps
+        // are tinted dynamically to match. "system" uses full-color real icons for all.
         let pixmap = load_app_pixmap(app_class).map(|pm| {
             if self.icon_style == "dynamic" {
                 tint_pixmap_to_palette(&pm, &self.palette)
@@ -2497,9 +2499,8 @@ impl CurvedSidebar {
         if self.icon_style == "dynamic" {
             self.icon_cache.clear();
             let icons: Vec<String> = self
-                .pinned_items
+                .unpinned_items
                 .iter()
-                .chain(self.unpinned_items.iter())
                 .filter(|i| !i.is_menu)
                 .map(|i| i.icon.clone())
                 .collect();
@@ -5101,7 +5102,7 @@ fn main() {
     event_queue.roundtrip(&mut sidebar).expect("roundtrip error");
 
     // Bind coes-dock to the primary monitor
-    if sidebar.icon_style != "vector" {
+    if sidebar.icon_style == "system" {
         let initial_icons: Vec<String> = sidebar
             .pinned_items
             .iter()
