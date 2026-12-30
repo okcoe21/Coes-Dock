@@ -4027,7 +4027,7 @@ impl CurvedSidebar {
                     }
                 }
             }
-            "firefox" => {
+            "firefox" | "browser" => {
                 let mut pb = PathBuilder::new();
                 pb.move_to(cx - 3.0, cy - 8.0);
                 pb.cubic_to(cx + 6.0, cy - 8.5, cx + 8.5, cy - 2.5, cx + 7.5, cy + 2.5);
@@ -4040,7 +4040,7 @@ impl CurvedSidebar {
                 let core = Rect::from_xywh(cx - 3.0, cy - 3.0, 6.0, 6.0).unwrap();
                 pixmap.fill_rect(core, &paint, transform, None);
             }
-            "dolphin" => {
+            "dolphin" | "files" | "system-file-manager" | "nautilus" | "org.gnome.Nautilus" | "thunar" | "nemo" | "pcmanfm" => {
                 let mut pb = PathBuilder::new();
                 pb.move_to(cx - 7.5, cy - 4.5);
                 pb.line_to(cx - 3.0, cy - 4.5);
@@ -4055,7 +4055,7 @@ impl CurvedSidebar {
                 let line = Rect::from_xywh(cx - 5.5, cy, 11.0, 1.8).unwrap();
                 pixmap.fill_rect(line, &paint, transform, None);
             }
-            "konsole" => {
+            "konsole" | "terminal" | "utilities-terminal" | "kitty" | "alacritty" | "foot" | "wezterm" | "ghostty" | "gnome-terminal" | "xfce4-terminal" => {
                 let mut pb = PathBuilder::new();
                 pb.move_to(cx - 6.5, cy - 5.5);
                 pb.line_to(cx - 1.0, cy);
@@ -4134,7 +4134,7 @@ impl CurvedSidebar {
                 let hub = Rect::from_xywh(cx - 3.5, cy - 3.0, 3.0, 3.0).unwrap();
                 pixmap.fill_rect(hub, &paint, transform, None);
             }
-            "settings" => {
+            "settings" | "systemsettings" | "gnome-settings" | "org.gnome.Settings" | "xfce-settings" | "org.xfce.settings.manager" | "preferences-system" => {
                 let tracks = [cy - 4.5, cy, cy + 4.5];
                 let knobs = [cx - 2.5, cx + 3.0, cx - 1.0];
                 for (i, &y) in tracks.iter().enumerate() {
