@@ -234,6 +234,28 @@ impl Default for GamesConfig {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinnedAppConfig {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub command: Vec<String>,
+    pub classes: Vec<String>,
+}
+
+impl Default for PinnedAppConfig {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            icon: String::new(),
+            command: Vec::new(),
+            classes: Vec::new(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -246,6 +268,7 @@ pub struct Config {
     pub weather: WeatherConfig,
     pub calendar: CalendarConfig,
     pub games: GamesConfig,
+    pub pinned_apps: Option<Vec<PinnedAppConfig>>,
 }
 
 impl Config {
@@ -343,6 +366,12 @@ impl Config {
             })
             .unwrap_or_default();
 
+        let pinned_apps: Option<Vec<PinnedAppConfig>> = value.get("pinned_apps").and_then(|v| {
+            serde_json::from_value(v.clone())
+                .map_err(|e| eprintln!("[CONFIG] Type error in 'pinned_apps' section: {e}; using auto-detected defaults"))
+                .ok()
+        });
+
         let mut config = Config {
             ui,
             quick,
@@ -353,6 +382,7 @@ impl Config {
             weather,
             calendar,
             games,
+            pinned_apps,
         };
         config.validate_and_clamp();
         config

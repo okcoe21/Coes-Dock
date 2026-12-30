@@ -54,6 +54,7 @@ pub struct WidgetsDrawer {
     pub scrollbar_opacity: f32,
     pub scrollbar_fade_at: Option<Instant>,
     pub current_drawer_height: f32,
+    pub screen_height: f32,
     pub target_drawer_height: f32,
     pub page_fade: f32,
     pub nav_pill_rel_x: f32,
@@ -170,6 +171,7 @@ impl WidgetsDrawer {
             scrollbar_opacity: 0.0,
             scrollbar_fade_at: None,
             current_drawer_height: initial_height,
+            screen_height: 1080.0,
             target_drawer_height: initial_height,
             page_fade: 1.0,
             nav_pill_rel_x: match active_page {
@@ -787,9 +789,15 @@ impl WidgetsDrawer {
         self.scrollbar_fade_at = Some(Instant::now() + std::time::Duration::from_millis(800));
     }
 
+    pub fn set_screen_height(&mut self, height: f32) {
+        if height > 0.0 {
+            self.screen_height = height;
+        }
+    }
+
     pub fn compute_page_height(&self, page: Page) -> f32 {
         if let Some(cards) = self.cards.get(&page) {
-            Layout::compute_ideal_drawer_height(cards, 1080.0)
+            Layout::compute_ideal_drawer_height(cards, self.screen_height)
         } else {
             layout::MIN_DRAWER_HEIGHT
         }

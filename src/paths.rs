@@ -20,6 +20,37 @@ pub fn config_path() -> PathBuf {
     config_dir().join("config.json")
 }
 
+/// User-overridable icon directory (`$XDG_CONFIG_HOME/curved-sidebar/icons`).
+/// Dropping `<name>.svg` or `<name>.png` here overrides any dock/app icon.
+pub fn icons_dir() -> PathBuf {
+    config_dir().join("icons")
+}
+
+/// Resolve a font file across common distro paths, falling back to `fc-match`.
+pub fn resolve_font_bytes(candidates: &[&str], fc_patterns: &[&str]) -> Option<Vec<u8>> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            return Some(bytes);
+        }
+    }
+    for pattern in fc_patterns {
+        if let Ok(out) = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", pattern])
+            .output()
+        {
+            if out.status.success() {
+                let file_path = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !file_path.is_empty() {
+                    if let Ok(bytes) = std::fs::read(&file_path) {
+                        return Some(bytes);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[allow(dead_code)]
 pub fn menu_apps_path() -> PathBuf {
     config_dir().join("menu_apps.json")

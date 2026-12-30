@@ -1104,42 +1104,72 @@ fn find_app_icon_path(app_class: &str) -> Option<PathBuf> {
         lower.split('.').last().unwrap_or(&lower).to_string(),
     ];
 
-    let mut icon_dirs: Vec<String> = Vec::new();
+    let mut icon_dirs: Vec<PathBuf> = Vec::new();
+    // 1. User-overridable icons directory (drop `<name>.svg` or `<name>.png` here to replace any icon)
+    icon_dirs.push(paths::icons_dir());
+
+    // 2. XDG_DATA_HOME / ~/.local/share icons (including Flatpak exports)
     if let Some(home_dir) = paths::home_dir() {
-        let home = home_dir.to_string_lossy();
-        icon_dirs.extend([
-            format!("{home}/.local/share/icons"),
-            format!("{home}/.local/share/icons/hicolor/256x256/apps"),
-            format!("{home}/.local/share/icons/hicolor/128x128/apps"),
-            format!("{home}/.local/share/icons/hicolor/64x64/apps"),
-            format!("{home}/.local/share/icons/hicolor/48x48/apps"),
-            format!("{home}/.local/share/icons/hicolor/32x32/apps"),
-            format!("{home}/.config/heroic/icons"),
-        ]);
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir.join(".local/share"));
+        for sub in [
+            "icons",
+            "icons/hicolor/256x256/apps",
+            "icons/hicolor/128x128/apps",
+            "icons/hicolor/64x64/apps",
+            "icons/hicolor/48x48/apps",
+            "icons/hicolor/32x32/apps",
+            "icons/hicolor/scalable/apps",
+            "flatpak/exports/share/icons/hicolor/scalable/apps",
+            "flatpak/exports/share/icons/hicolor/256x256/apps",
+            "flatpak/exports/share/icons/hicolor/128x128/apps",
+            "flatpak/exports/share/icons/hicolor/48x48/apps",
+        ] {
+            icon_dirs.push(data_home.join(sub));
+        }
+        icon_dirs.push(home_dir.join(".config/heroic/icons"));
     }
-    icon_dirs.extend([
-        "/usr/share/icons/hicolor/48x48/apps".to_string(),
-        "/usr/share/icons/breeze/apps/48".to_string(),
-        "/usr/share/icons/breeze-dark/apps/48".to_string(),
-        "/usr/share/icons/hicolor/scalable/apps".to_string(),
-        "/usr/share/icons/hicolor/32x32/apps".to_string(),
-        "/usr/share/icons/hicolor/64x64/apps".to_string(),
-        "/usr/share/icons/hicolor/128x128/apps".to_string(),
-        "/usr/share/icons/hicolor/256x256/apps".to_string(),
-        "/usr/share/pixmaps".to_string(),
-    ]);
+
+    // 3. XDG_DATA_DIRS (supports NixOS, Flatpak, Guix, Fedora, Debian, Arch, etc.)
+    let data_dirs_raw = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".to_string());
+    let theme_subdirs = [
+        "icons/hicolor/48x48/apps",
+        "icons/breeze/apps/48",
+        "icons/breeze-dark/apps/48",
+        "icons/Adwaita/48x48/apps",
+        "icons/Adwaita/scalable/apps",
+        "icons/Papirus/48x48/apps",
+        "icons/Papirus-Dark/48x48/apps",
+        "icons/hicolor/scalable/apps",
+        "icons/hicolor/32x32/apps",
+        "icons/hicolor/64x64/apps",
+        "icons/hicolor/128x128/apps",
+        "icons/hicolor/256x256/apps",
+        "pixmaps",
+    ];
+    for base in data_dirs_raw.split(':').filter(|s| !s.is_empty()) {
+        let base_path = PathBuf::from(base);
+        for sub in &theme_subdirs {
+            icon_dirs.push(base_path.join(sub));
+        }
+    }
 
     for name in &candidates {
         for dir in &icon_dirs {
-            for ext in &[".png", ".svg", ".jpg", ".jpeg", ".ico"] {
-                let p = PathBuf::from(dir).join(format!("{name}{ext}"));
+            for ext in &[".svg", ".png", ".jpg", ".jpeg", ".ico"] {
+                let p = dir.join(format!("{name}{ext}"));
                 if p.exists() {
                     return Some(p);
                 }
-                let direct_p = PathBuf::from(dir).join(name);
-                if direct_p.exists() && direct_p.is_file() {
-                    return Some(direct_p);
-                }
+            }
+            let direct_p = dir.join(name);
+            if direct_p.exists() && direct_p.is_file() {
+                return Some(direct_p);
             }
         }
     }
@@ -3972,11 +4002,12 @@ impl LayerShellHandler for CurvedSidebar {
         }
 
         let w = NonZeroU32::new(configure.new_size.0).map_or(SURFACE_WIDTH, NonZeroU32::get);
-        let h = NonZeroU32::new(configure.new_size.1).map_or(1080, NonZeroU32::get);
+        let h = NonZeroU32::new(configure.new_size.1).map_or(self.height, NonZeroU32::get);
 
         if self.width != w || self.height != h {
             self.width = w;
             self.height = h;
+            self.widgets.set_screen_height(h as f32);
             self.target_tab_height = self.compute_target_tab_height();
             self.current_tab_height = self.target_tab_height;
             self.retained_layers.free_caches();
@@ -4536,7 +4567,8 @@ fn main() {
         load_sys_theme_palette().unwrap_or_else(NeobrutalistPalette::default)
     };
 
-    let pool = SlotPool::new(1920 * 1080 * 4, &shm).expect("Failed to create SHM pool");
+    let pool = SlotPool::new((SURFACE_WIDTH * 1080 * 4) as usize, &shm)
+        .expect("Failed to create SHM pool");
 
     let poller_state = Arc::new((Mutex::new(PollerCadence::Slow2s), Condvar::new()));
     let poller_worker_state = poller_state.clone();
@@ -4591,46 +4623,65 @@ fn main() {
         eprintln!("[TASKBAR] No supported window-tracking backend found (kdotool/hyprctl/swaymsg/niri); running as launcher only");
     }
 
-    // Auto-detect installed cross-DE pinned apps (with Widgets drawer toggle at top)
+    // Pinned apps: use config.json `pinned_apps` if provided (easily replaceable),
+    // otherwise auto-detect installed cross-DE defaults.
+    let loaded_cfg = config::Config::load_or_create();
     let mut pinned_items = vec![
         DockItem::new_pinned("widgets", "Dashboard Widgets", "widgets", &[], &[], true),
     ];
-    let pin_first_installed = |items: &mut Vec<DockItem>, candidates: &[(&str, &str, &str, &str, &[&str])]| {
-        for (id, name, icon, bin, classes) in candidates {
-            if window_backend::command_exists(bin) {
-                items.push(DockItem::new_pinned(id, name, icon, &[bin], classes, false));
-                break;
+    if let Some(custom_apps) = loaded_cfg.pinned_apps.filter(|a| !a.is_empty()) {
+        for app in custom_apps {
+            if app.id.is_empty() || app.command.is_empty() {
+                continue;
             }
+            let cmd_refs: Vec<&str> = app.command.iter().map(|s| s.as_str()).collect();
+            let class_refs: Vec<&str> = if app.classes.is_empty() {
+                vec![app.id.as_str()]
+            } else {
+                app.classes.iter().map(|s| s.as_str()).collect()
+            };
+            let icon = if app.icon.is_empty() { &app.id } else { &app.icon };
+            let name = if app.name.is_empty() { &app.id } else { &app.name };
+            pinned_items.push(DockItem::new_pinned(&app.id, name, icon, &cmd_refs, &class_refs, false));
         }
-    };
-    pin_first_installed(&mut pinned_items, &[
-        ("firefox", "Firefox", "firefox", "firefox", &["firefox", "org.mozilla.firefox"]),
-        ("chromium", "Chromium", "chromium", "chromium", &["chromium", "chromium-browser"]),
-        ("brave", "Brave", "brave-browser", "brave", &["brave-browser", "brave"]),
-        ("google-chrome", "Chrome", "google-chrome", "google-chrome", &["google-chrome"]),
-    ]);
-    pin_first_installed(&mut pinned_items, &[
-        ("dolphin", "Dolphin", "dolphin", "dolphin", &["dolphin", "org.kde.dolphin"]),
-        ("nautilus", "Files", "org.gnome.Nautilus", "nautilus", &["org.gnome.nautilus", "nautilus"]),
-        ("thunar", "Thunar", "thunar", "thunar", &["thunar"]),
-        ("nemo", "Nemo", "nemo", "nemo", &["nemo"]),
-        ("pcmanfm", "PCManFM", "system-file-manager", "pcmanfm", &["pcmanfm", "pcmanfm-qt"]),
-    ]);
-    pin_first_installed(&mut pinned_items, &[
-        ("konsole", "Konsole", "konsole", "konsole", &["konsole", "org.kde.konsole"]),
-        ("kitty", "Kitty", "kitty", "kitty", &["kitty"]),
-        ("alacritty", "Alacritty", "Alacritty", "alacritty", &["alacritty"]),
-        ("foot", "Foot", "foot", "foot", &["foot"]),
-        ("wezterm", "WezTerm", "org.wezfurlong.wezterm", "wezterm", &["org.wezfurlong.wezterm", "wezterm"]),
-        ("ghostty", "Ghostty", "com.mitchellh.ghostty", "ghostty", &["com.mitchellh.ghostty", "ghostty"]),
-        ("gnome-terminal", "Terminal", "org.gnome.Terminal", "gnome-terminal", &["gnome-terminal-server", "gnome-terminal"]),
-        ("xfce4-terminal", "Terminal", "org.xfce.terminal", "xfce4-terminal", &["xfce4-terminal"]),
-    ]);
-    pin_first_installed(&mut pinned_items, &[
-        ("settings", "System Settings", "settings", "systemsettings", &["systemsettings", "org.kde.systemsettings"]),
-        ("gnome-settings", "Settings", "org.gnome.Settings", "gnome-control-center", &["gnome-control-center", "org.gnome.settings"]),
-        ("xfce-settings", "Settings", "org.xfce.settings.manager", "xfce4-settings-manager", &["xfce4-settings-manager"]),
-    ]);
+    } else {
+        let pin_first_installed = |items: &mut Vec<DockItem>, candidates: &[(&str, &str, &str, &str, &[&str])]| {
+            for (id, name, icon, bin, classes) in candidates {
+                if window_backend::command_exists(bin) {
+                    items.push(DockItem::new_pinned(id, name, icon, &[bin], classes, false));
+                    break;
+                }
+            }
+        };
+        pin_first_installed(&mut pinned_items, &[
+            ("firefox", "Firefox", "firefox", "firefox", &["firefox", "org.mozilla.firefox"]),
+            ("chromium", "Chromium", "chromium", "chromium", &["chromium", "chromium-browser"]),
+            ("brave", "Brave", "brave-browser", "brave", &["brave-browser", "brave"]),
+            ("google-chrome", "Chrome", "google-chrome", "google-chrome", &["google-chrome"]),
+        ]);
+        pin_first_installed(&mut pinned_items, &[
+            ("dolphin", "Dolphin", "dolphin", "dolphin", &["dolphin", "org.kde.dolphin"]),
+            ("nautilus", "Files", "org.gnome.Nautilus", "nautilus", &["org.gnome.nautilus", "nautilus"]),
+            ("thunar", "Thunar", "thunar", "thunar", &["thunar"]),
+            ("nemo", "Nemo", "nemo", "nemo", &["nemo"]),
+            ("pcmanfm", "PCManFM", "system-file-manager", "pcmanfm", &["pcmanfm", "pcmanfm-qt"]),
+        ]);
+        pin_first_installed(&mut pinned_items, &[
+            ("konsole", "Konsole", "konsole", "konsole", &["konsole", "org.kde.konsole"]),
+            ("kitty", "Kitty", "kitty", "kitty", &["kitty"]),
+            ("alacritty", "Alacritty", "Alacritty", "alacritty", &["alacritty"]),
+            ("foot", "Foot", "foot", "foot", &["foot"]),
+            ("wezterm", "WezTerm", "org.wezfurlong.wezterm", "wezterm", &["org.wezfurlong.wezterm", "wezterm"]),
+            ("ghostty", "Ghostty", "com.mitchellh.ghostty", "ghostty", &["com.mitchellh.ghostty", "ghostty"]),
+            ("gnome-terminal", "Terminal", "org.gnome.Terminal", "gnome-terminal", &["gnome-terminal-server", "gnome-terminal"]),
+            ("xfce4-terminal", "Terminal", "org.xfce.terminal", "xfce4-terminal", &["xfce4-terminal"]),
+        ]);
+        pin_first_installed(&mut pinned_items, &[
+            ("settings", "System Settings", "settings", "systemsettings", &["systemsettings", "org.kde.systemsettings"]),
+            ("gnome-settings", "Settings", "org.gnome.Settings", "gnome-control-center", &["gnome-control-center", "org.gnome.settings"]),
+            ("xfce-settings", "Settings", "org.xfce.settings.manager", "xfce4-settings-manager", &["xfce4-settings-manager"]),
+        ]);
+    }
 
     let items = pinned_items.clone();
     let initial_tab_height = 9.0 * ITEM_SIZE + 8.0 * ITEM_GAP + 8.0 + 24.0;

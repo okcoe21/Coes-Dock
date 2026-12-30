@@ -2,7 +2,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
 use fontdue::{Font, FontSettings, Metrics};
 
@@ -521,10 +520,19 @@ pub struct FontEngine {
 impl FontEngine {
     pub fn load() -> Option<Self> {
         let regular_candidates = [
+            // Arch / Manjaro
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
             "/usr/share/fonts/liberation/LiberationSans-Regular.ttf",
+            // Debian / Ubuntu
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            // Fedora / openSUSE
+            "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Regular.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
         ];
 
         let bold_candidates = [
@@ -532,26 +540,23 @@ impl FontEngine {
             "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Bold.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/google-noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/liberation-sans/LiberationSans-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans-Bold.ttf",
         ];
 
-        let mut reg_bytes = None;
-        for c in &regular_candidates {
-            if let Ok(b) = fs::read(c) {
-                reg_bytes = Some(b);
-                break;
-            }
-        }
-
-        let mut bold_bytes = None;
-        for c in &bold_candidates {
-            if let Ok(b) = fs::read(c) {
-                bold_bytes = Some(b);
-                break;
-            }
-        }
-
-        let reg_data = reg_bytes?;
-        let bold_data = bold_bytes.unwrap_or_else(|| reg_data.clone());
+        let reg_data = crate::paths::resolve_font_bytes(
+            &regular_candidates,
+            &["Noto Sans:regular", "sans-serif:regular", "monospace:regular"],
+        )?;
+        let bold_data = crate::paths::resolve_font_bytes(
+            &bold_candidates,
+            &["Noto Sans:bold", "sans-serif:bold", "monospace:bold"],
+        )
+        .unwrap_or_else(|| reg_data.clone());
 
         let regular = Font::from_bytes(reg_data, FontSettings::default()).ok()?;
         let bold = Font::from_bytes(bold_data, FontSettings::default()).ok()?;

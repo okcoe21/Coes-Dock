@@ -80,11 +80,20 @@ pub struct FontEngine {
 impl FontEngine {
     pub fn load() -> Option<Self> {
         let regular_candidates = [
+            // Arch / Manjaro
             "/usr/share/fonts/TTF/JetBrainsMonoNerdFont-Regular.ttf",
             "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
             "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
             "/usr/share/fonts/noto/NotoSans-Regular.ttf",
             "/usr/share/fonts/liberation/LiberationMono-Regular.ttf",
+            // Debian / Ubuntu
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+            // Fedora / openSUSE
+            "/usr/share/fonts/google-noto/NotoSansMono-Regular.ttf",
+            "/usr/share/fonts/liberation-mono/LiberationMono-Regular.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono.ttf",
         ];
 
         let bold_candidates = [
@@ -93,26 +102,23 @@ impl FontEngine {
             "/usr/share/fonts/noto/NotoSansMono-Bold.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSansMono-Bold.ttf",
+            "/usr/share/fonts/google-noto/NotoSansMono-Bold.ttf",
+            "/usr/share/fonts/liberation-mono/LiberationMono-Bold.ttf",
+            "/usr/share/fonts/dejavu-sans-mono-fonts/DejaVuSansMono-Bold.ttf",
         ];
 
-        let mut reg_bytes = None;
-        for c in &regular_candidates {
-            if let Ok(b) = fs::read(c) {
-                reg_bytes = Some(b);
-                break;
-            }
-        }
-
-        let mut bold_bytes = None;
-        for c in &bold_candidates {
-            if let Ok(b) = fs::read(c) {
-                bold_bytes = Some(b);
-                break;
-            }
-        }
-
-        let reg_data = reg_bytes?;
-        let bold_data = bold_bytes.unwrap_or_else(|| reg_data.clone());
+        let reg_data = crate::paths::resolve_font_bytes(
+            &regular_candidates,
+            &["JetBrains Mono:regular", "monospace:regular", "sans-serif:regular"],
+        )?;
+        let bold_data = crate::paths::resolve_font_bytes(
+            &bold_candidates,
+            &["JetBrains Mono:bold", "monospace:bold", "sans-serif:bold"],
+        )
+        .unwrap_or_else(|| reg_data.clone());
 
         let regular = Font::from_bytes(reg_data, FontSettings::default()).ok()?;
         let bold = Font::from_bytes(bold_data, FontSettings::default()).ok()?;
